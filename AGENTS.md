@@ -1,0 +1,3 @@
+# Tarnik Community development policy
+
+This repository is PUBLIC. Only public, reviewed code and data may enter it. Never fetch or merge private commercial branches here. Push only explicit reviewed refs to `origin` (skygunner/Tarnik); upstream and legacy are fetch-only. Never use push --all, --mirror or force-push. Do not publish credentials, local logs, private benchmark data or model weights. Review staged changes and run relevant tests before publishing. Preserve original copyright, licenses, third-party notices and prominent modification notices in modified inherited files. Keep existing runtime compatibility until a tested migration is approved. Do not claim untested model support or performance. Keep only one previous deployment where applicable.
