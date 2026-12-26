@@ -1,4 +1,7 @@
+# Tarnik modifications: check CLI compatibility with Windows JSON, consoles and shim paths.
 """Verify launcher state and ownership with mocked daemon I/O."""
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -50,6 +53,35 @@ class LauncherTests(unittest.TestCase):
         with patch.object(sys, "argv", ["qwen4", *args]), \
              patch.object(scaffold, "collect_choices_interactive", return_value=choices):
             scaffold.main()
+
+    def test_powershell_choices_with_bom_are_applied(self):
+        choices = self.root / "choices.json"
+        choices.write_text('{"harness":"api","project":"from powershell"}', encoding="utf-8-sig")
+        with patch.object(scaffold, "resolve_project_dir", return_value=self.root) as resolve, \
+             patch.object(scaffold, "scaffold_project_files", return_value=[]):
+            self.run_main("--apply-choices", str(choices), "--dry-run")
+        self.assertEqual(resolve.call_args.args[0], "from powershell")
+
+    def test_status_on_legacy_console(self):
+        self.probe.return_value = ("qwen4_fast", self.health)
+        with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as console, \
+             contextlib.redirect_stdout(console), patch.object(scaffold, "probe_qwen4_telemetry", return_value={}):
+            self.run_main("--status")
+            console.flush()
+            self.assertIn(b"daemon is RUNNING", console.buffer.getvalue())
+
+    def test_stop_hint_points_to_installed_shim_even_when_another_command_shadows_it(self):
+        home = self.root / "home with spaces"
+        self.mock(patch.object(Path, "home", return_value=home))
+        self.mock(patch.object(scaffold, "STATE_DIR", home / ".qwen4_fast"))
+        shim = scaffold.install_qwen4_cli_shim(self.root, sys.executable)
+        quoted = f'cmd /c "{shim}"' if os.name == "nt" else f"'{shim}'"
+        for found, hint in ((None, quoted), (str(self.root / "other"), quoted), (str(shim), "qwen4")):
+            with self.subTest(found=found), patch.object(scaffold.shutil, "which", return_value=found), \
+                 patch.object(scaffold, "scaffold_project_files", return_value=[]), \
+                 contextlib.redirect_stdout(io.StringIO()) as output:
+                scaffold.launch_harness_session("api", self.root, 8080, self.health, False, "")
+                self.assertIn(f"{hint} stop", output.getvalue())
 
     def test_reuses_only_matching_health(self):
         self.probe.return_value = ("qwen4_fast", self.health)

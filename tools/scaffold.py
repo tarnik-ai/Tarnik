@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Tarnik modifications: pin public releases and share verified upgrades with deploy.sh.
+# Tarnik modifications: verified Community updates, portable CLI and Windows process checks.
 """
 Interactive CLI harness launcher, Day-2 daemon manager (`qwen4`), phone QR helper,
 and project scaffolder for qwen4_fast.
@@ -32,6 +32,7 @@ import platform
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -58,6 +59,7 @@ RELEASE_FILES = {
     },
 }
 STATE_DIR = Path.home() / ".qwen4_fast"
+USER_PATH = os.environ.get("PATH", os.defpath)  # Before harness discovery adds directories for this process.
 STATE_FILE = STATE_DIR / "state.json"
 SERVER_FILE = STATE_DIR / "server.json"
 SERVER_LOG = STATE_DIR / "server.log"
@@ -123,7 +125,7 @@ def _load_json(path: Path) -> Dict[str, Any]:
     if not path.exists():
         return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
@@ -1009,7 +1011,7 @@ def show_daemon_status(port_override: Optional[int] = None) -> None:
     key = str(_load_json(STATE_FILE).get("phone_api_key") or "")
     st, data = probe_qwen4_health(host, port, api_key=key)
     if st != "qwen4_fast":
-        print(f"qwen4_fast server daemon is NOT running (checked {host}:{port}). Start anytime with: qwen4")
+        print(f"qwen4_fast server daemon is NOT running (checked {host}:{port}). Start anytime with: {_qwen4_hint()}")
         return
 
     telem = probe_qwen4_telemetry(host, port, api_key=key)
@@ -1284,6 +1286,7 @@ def launch_harness_session(
     base_url = f"http://127.0.0.1:{port}/v1"
     root_url = f"http://127.0.0.1:{port}"
     ctx_window = int(health_data.get("max_seq") or 65536)
+    cli = _qwen4_hint()
 
     if harness == "browser":
         print(f"\n=== Tarnik Browser Chat ready at {root_url} ===", flush=True)
@@ -1295,7 +1298,7 @@ def launch_harness_session(
         if can_open:
             import webbrowser
             webbrowser.open(root_url)
-        print(f"  Daemon stays warm in background (stop anytime with: qwen4 stop · logs: {SERVER_LOG})", flush=True)
+        print(f"  Daemon stays warm in background (stop anytime with: {cli} stop · logs: {SERVER_LOG})", flush=True)
         return
 
     created = scaffold_project_files(project_dir, harness, base_url, ctx_window)
@@ -1309,7 +1312,7 @@ def launch_harness_session(
     if harness in ("api", "cline"):
         print(
             f"\n  Server is warm at {root_url} (OpenAI /v1 · Anthropic /v1/messages · OpenAI /v1/responses).\n"
-            f"  Use `qwen4 status` to inspect or `qwen4 stop` to free GPU memory.",
+            f"  Use `{cli} status` to inspect or `{cli} stop` to free GPU memory.",
             flush=True,
         )
         return
@@ -1357,8 +1360,8 @@ def launch_harness_session(
         pass
     print(
         f"\n  Exited {harness}. Local Qwen4 server is still warm on http://127.0.0.1:{port}!\n"
-        f"  Re-enter instantly: `qwen4` (or `cd {project_dir} && {Path(bin_path).name}`)\n"
-        f"  Free GPU memory   : `qwen4 stop`",
+        f"  Re-enter instantly: `{cli}` (or `cd {project_dir} && {Path(bin_path).name}`)\n"
+        f"  Free GPU memory   : `{cli} stop`",
         flush=True,
     )
 
@@ -2027,9 +2030,9 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
         rows.append(("Engine Binary", f"✗ missing ({expected_bins[0].name})"))
 
     # 7. CLI Shim
-    shim_p = (STATE_DIR / "bin" / "qwen4.cmd") if os.name == "nt" else (Path.home() / ".local" / "bin" / "qwen4")
+    shim_p = _shim_path()
     if shim_p.exists():
-        in_path = shutil.which("qwen4") is not None
+        in_path = _qwen4_hint() == "qwen4"
         rows.append(("CLI Shim", f"✓ {shim_p}" + ("" if in_path else " (add parent dir to PATH)")))
     else:
         rows.append(("CLI Shim", f"! not installed (run: python3 tools/scaffold.py --install-shim)"))
@@ -2076,7 +2079,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
                 t_parts.append(v_str)
             rows.append(("Telemetry", " · ".join(t_parts)))
     else:
-        rows.append(("Server Health", f"· not running on port {port} (start anytime with: qwen4)"))
+        rows.append(("Server Health", f"· not running on port {port} (start anytime with: {_qwen4_hint()})"))
 
     print("=== Tarnik Doctor ===", flush=True)
     for k, v in rows:
@@ -2261,7 +2264,7 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
         if up_to_date:
             print(f"  Status          : ✓ Up to date ({latest_tag}).", flush=True)
         else:
-            print(f"  Status          : ↑ Update available ({current_tag or 'untracked'} -> {latest_tag}). Run: qwen4 update", flush=True)
+            print(f"  Status          : ↑ Update available ({current_tag or 'untracked'} -> {latest_tag}). Run: {_qwen4_hint()} update", flush=True)
         return
 
     if up_to_date and not args.force:
@@ -2375,7 +2378,7 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
         if failures:
             print(f"ERROR: Rollback incomplete. Recovery files in {recovery}: {failures}", file=sys.stderr)
         elif was_running:
-            print("  Daemon was stopped. Restart with: qwen4", file=sys.stderr)
+            print(f"  Daemon was stopped. Restart with: {_qwen4_hint()}", file=sys.stderr)
         raise ConfigError(f"Update failed: {exc}") from exc
     finally:
         if not failures:
@@ -2388,28 +2391,40 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
             cap = " (GEN_S sampling ✓)" if _binary_supports_sampling(p) else " (greedy)"
         print(f"    - {p}{cap}", flush=True)
     if backed_up:
-        print("  For a tracked rollback, set QWEN4_RELEASE_TAG to the previous tag and run qwen4 update --force.", flush=True)
-        print("  Emergency offline restore after qwen4 stop (use --force on the next update):", flush=True)
+        cli = _qwen4_hint()
+        print(f"  For a tracked rollback, set QWEN4_RELEASE_TAG to the previous tag and run {cli} update --force.", flush=True)
+        print(f"  Emergency offline restore after {cli} stop (use --force on the next update):", flush=True)
         for prev_bak, dest in backed_up:
             if os.name == "nt":
                 print(f'    Move-Item -Force "{prev_bak}" "{dest}"', flush=True)
             else:
                 print(f'    mv -f "{prev_bak}" "{dest}"', flush=True)
     if was_running:
-        print("  Daemon was stopped for the update. Restart anytime with: qwen4", flush=True)
+        print(f"  Daemon was stopped for the update. Restart anytime with: {_qwen4_hint()}", flush=True)
+
+
+def _shim_path() -> Path:
+    return STATE_DIR / "bin" / "qwen4.cmd" if os.name == "nt" else Path.home() / ".local" / "bin" / "qwen4"
+
+
+def _qwen4_hint() -> str:
+    shim = _shim_path()
+    found = shutil.which("qwen4", path=USER_PATH)
+    if found and Path(found) == shim:
+        return "qwen4"
+    cmd = [str(shim)] if shim.is_file() else [sys.executable, str(Path(__file__).resolve())]
+    return subprocess.list2cmdline(["cmd", "/c", *cmd]) if os.name == "nt" else shlex.join(cmd)
 
 
 def install_qwen4_cli_shim(repo_root: Path, py_bin: str) -> Path:
     """Install a lightweight Day-2 `qwen4` command, backing up changed launchers."""
+    shim = _shim_path()
     if os.name == "nt":
-        shim = STATE_DIR / "bin" / "qwen4.cmd"
         text = (
             "@echo off\r\n"
-            "rem qwen4 Day-2 CLI: connect | doctor | update | status | stop | opencode | chat | --phone\r\n"
             f'"{py_bin}" "{repo_root / "tools" / "scaffold.py"}" %*\r\n'
         )
     else:
-        shim = Path.home() / ".local" / "bin" / "qwen4"
         text = (
             "#!/usr/bin/env bash\n"
             "# qwen4 Day-2 CLI: connect | doctor | update | status | stop | opencode | chat | --phone\n"
@@ -2427,6 +2442,9 @@ def install_qwen4_cli_shim(repo_root: Path, py_bin: str) -> Path:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure") and stream.encoding != "utf-8":
+            stream.reconfigure(errors="backslashreplace")
     repo_root = Path(__file__).resolve().parent.parent
 
     # Support friendly Day-2 subcommands:
