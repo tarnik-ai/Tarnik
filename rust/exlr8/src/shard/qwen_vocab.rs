@@ -1,7 +1,9 @@
-//! The Qwen4 v3-32g vocab override has v4 matrix descriptions in a v2 container.
-use super::{halves, invalid, File, Header, Layout, Path, Read, Result, Seek, SeekFrom};
-use crate::Manifest;
-use xxhash_rust::xxh64::xxh64;
+//! The Qwen4 v3 vocab overrides have v4 matrix descriptions in a v2 container.
+use super::{
+    accumulate, halves, invalid, rotate, File, Header, Layout, Path, Read, Result, Seek, SeekFrom,
+};
+use crate::{Codebook, Encoding, Manifest};
+use xxhash_rust::xxh64::{xxh64, Xxh64};
 
 const ROWS: usize = 248320;
 const H: usize = 2048;
@@ -12,6 +14,7 @@ const HEAD: &str = "lm_head";
 struct Table {
     codes: u64,
     scales: u64,
+    suh: Option<u64>,
     checksums: Vec<u8>,
 }
 
@@ -21,7 +24,7 @@ fn read(file: &mut File, at: u64, dst: &mut [u8]) -> Result<()> {
 }
 
 impl Table {
-    fn open(file: &mut File, header: &Header, name: &str) -> Result<Self> {
+    fn open(file: &mut File, header: &Header, name: &str, trellis: bool) -> Result<Self> {
         let start = |part: &str, dtype: &str, shape: &[usize]| {
             header.start(&format!("{name}.{part}"), dtype, shape)
         };
@@ -32,21 +35,31 @@ impl Table {
             std::array::from_fn(|i| i64::from_le_bytes(fields[i]));
         // With a description, each legacy field is zero or agrees with that entry.
         // int8 g32 has no legacy format code.
-        if [out, input, k, side, unit, rotation] != [ROWS as i64, H as i64, 0, 0, 0, 0]
-            || (format != 0 && !(name == EMB && format == 5))
+        let kind = if name == EMB { 5 } else { i64::from(trellis) };
+        if [out, input, side, unit, rotation] != [ROWS as i64, H as i64, 0, 0, 0]
+            || (format != 0 && format != kind)
+            || (k != 0 && !(trellis && k == 6))
             || (solve != 0 && !(name == HEAD && solve == 1))
         {
             return Err(invalid(format!("invalid Qwen4 vocab record for {name}")));
         }
-        let (codes, scales) = if name == EMB {
+        let (codes, scales, suh) = if name == EMB {
             (
                 start("fp8", "U8", &[ROWS, H])?,
                 start("scale", "F32", &[ROWS])?,
+                None,
+            )
+        } else if trellis {
+            (
+                start("trellis.mul1-f16", "U8", &[ROWS / BLOCK, BLOCK * H * 6 / 8])?,
+                start("svh", "F16", &[ROWS])?,
+                Some(start("suh", "F16", &[H])?),
             )
         } else {
             (
                 start("q8", "I8", &[ROWS, H])?,
                 start("s8", "F16", &[ROWS, H / 32])?,
+                None,
             )
         };
         let mut checksums = vec![0; ROWS / BLOCK * 8];
@@ -58,6 +71,7 @@ impl Table {
         Ok(Self {
             codes,
             scales,
+            suh,
             checksums,
         })
     }
@@ -86,7 +100,7 @@ fn e4m3(code: u8) -> f32 {
     f32::from_bits(sign | bits)
 }
 
-/// A local Qwen4 v3-32g FP8 embedding and INT8 g32 vocabulary head.
+/// A local Qwen4 v3 FP8 embedding and K6 trellis (24g) or INT8 g32 (32g) head.
 pub struct Vocab {
     file: File,
     embedding: Table,
@@ -96,10 +110,20 @@ pub struct Vocab {
 impl Vocab {
     /// Validate both matrix descriptions, records and spans before reading rows.
     pub fn open(root: &Path, manifest: &Manifest) -> Result<Self> {
-        if manifest.qwen_dense != Some("v3-healed-32g") {
-            return Err(invalid("expected Qwen4 v3-32g vocab override"));
-        }
-        let mut file = File::open(root.join("dense/v3-healed-32g/exlr8-vocab.safetensors"))?;
+        let profile = manifest
+            .qwen_dense
+            .ok_or_else(|| invalid("expected Qwen4 v3 vocab override"))?;
+        let trellis = profile == "v3-healed-24g";
+        let head = if trellis {
+            serde_json::json!({"format":"trellis k6","side":"replicated","rotation":"own","solve":"hessian"})
+        } else {
+            serde_json::json!({"format":"int8 g32","side":"replicated","solve":"hessian"})
+        };
+        let mut file = File::open(
+            root.join("dense")
+                .join(profile)
+                .join("exlr8-vocab.safetensors"),
+        )?;
         let (header, len) = Header::read(&mut file, 65536)?;
         let matrices: serde_json::Value = serde_json::from_str(header.field("matrices")?)?;
         if header.field("format")? != "exlr8-v2"
@@ -107,18 +131,18 @@ impl Vocab {
             || header.field("scheme")? != "exlr8-e4m3-v2"
             || header.field("model_type")? != "qwen4_moe"
             || header.field("tensor_prefix")? != "model.language_model.layers."
-            || header.tensors.len() != 8
+            || header.tensors.len() != 8 + usize::from(trellis)
             || matrices
                 != serde_json::json!({
                     EMB: {"format":"fp8 row","side":"replicated","solve":"rtn"},
-                    HEAD: {"format":"int8 g32","side":"replicated","solve":"hessian"}
+                    HEAD: head
                 })
         {
-            return Err(invalid("wrong Qwen4 v3-32g vocabulary layout"));
+            return Err(invalid("wrong Qwen4 v3 vocabulary layout"));
         }
         header.validate_spans(len - header.data_start, Layout::QwenDense)?;
-        let embedding = Table::open(&mut file, &header, EMB)?;
-        let head = Table::open(&mut file, &header, HEAD)?;
+        let embedding = Table::open(&mut file, &header, EMB, false)?;
+        let head = Table::open(&mut file, &header, HEAD, trellis)?;
         Ok(Self {
             file,
             embedding,
@@ -152,6 +176,9 @@ impl Vocab {
         if hidden.len() != H || hidden.iter().any(|x| !x.is_finite()) {
             return Err(invalid("expected 2048 finite Qwen4 output values"));
         }
+        if let Some(suh) = self.head.suh {
+            return self.trellis_logits(suh, hidden);
+        }
         let mut output = Vec::with_capacity(ROWS);
         let mut buf = vec![0; BLOCK * (H + H / 32 * 2)];
         for n in 0..ROWS / BLOCK {
@@ -177,5 +204,43 @@ impl Vocab {
             }
         }
         Ok(output)
+    }
+
+    fn trellis_logits(&mut self, suh: u64, hidden: &[f32]) -> Result<Vec<f32>> {
+        let encoding = Encoding::new(Codebook::Mul1F16, 12)?;
+        let mut input = vec![0; H * 2];
+        let mut output = vec![0; ROWS * 2];
+        read(&mut self.file, suh, &mut input)?;
+        read(&mut self.file, self.head.scales, &mut output)?;
+        let mut x = halves(&input)?;
+        for (v, a) in x.iter_mut().zip(hidden) {
+            *v *= a;
+        }
+        rotate(&mut x);
+        let mut y = vec![0.; ROWS];
+        let mut bytes = vec![0; BLOCK * H * 6 / 8];
+        self.file.seek(SeekFrom::Start(self.head.codes))?;
+        for (u, sum) in self.head.checksums.as_chunks::<8>().0.iter().enumerate() {
+            self.file.read_exact(&mut bytes)?;
+            // A replicated matrix hashes the output slice followed by all input scales.
+            let mut hash = Xxh64::new(0);
+            hash.update(&bytes);
+            hash.update(&output[u * BLOCK * 2..(u + 1) * BLOCK * 2]);
+            hash.update(&input);
+            if hash.digest().to_le_bytes() != *sum {
+                return Err(invalid(format!(
+                    "Qwen4 trellis checksum mismatch at block {u}"
+                )));
+            }
+            accumulate(encoding, &bytes, u, false, &x, &mut y)?;
+        }
+        rotate(&mut y);
+        for (v, scale) in y.iter_mut().zip(halves(&output)?) {
+            *v *= scale;
+            if !v.is_finite() {
+                return Err(invalid("nonfinite Qwen4 output logit"));
+            }
+        }
+        Ok(y)
     }
 }

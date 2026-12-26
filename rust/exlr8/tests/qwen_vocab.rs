@@ -29,14 +29,19 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new(root: &Path) -> Result<Self> {
-        let dir = root.join("dense/v3-healed-32g");
+    fn new(root: &Path, size: &str) -> Result<Self> {
+        let dir = root.join(format!("dense/v3-healed-{size}"));
         fs::create_dir_all(&dir)?;
         let mut file = File::create_new(dir.join("exlr8-vocab.safetensors"))?;
-        let matrices = json!({
+        let mut matrices = json!({
             EMB: {"format":"fp8 row","side":"replicated","solve":"rtn"},
             HEAD: {"format":"int8 g32","side":"replicated","solve":"hessian"}
         });
+        if size == "24g" {
+            matrices[HEAD] = json!({
+                "format":"trellis k6","side":"replicated","rotation":"own","solve":"hessian"
+            });
+        }
         let mut header = json!({"__metadata__":{
             "format":"exlr8-v2","contents":"vocab","model_type":"qwen4_moe",
             "scheme":"exlr8-e4m3-v2","tensor_prefix":"model.language_model.layers.",
@@ -52,6 +57,12 @@ impl Fixture {
             };
             add("record", "I64", &[8], 8);
             add("checksum", "U64", &[ROWS / 128], 8);
+            if size == "24g" && name == HEAD {
+                add("trellis.mul1-f16", "U8", &[ROWS / 128, 196608], 1);
+                add("suh", "F16", &[H], 2);
+                add("svh", "F16", &[ROWS], 2);
+                continue;
+            }
             add(codes, if name == EMB { "U8" } else { "I8" }, &[ROWS, H], 1);
             if name == EMB {
                 add(scales, "F32", &[ROWS], 4);
@@ -71,6 +82,10 @@ impl Fixture {
             f.put(name, "record", 16, &(H as i64).to_le_bytes())?;
         }
         f.put(EMB, "record", 0, &5i64.to_le_bytes())?;
+        if size == "24g" {
+            f.put(HEAD, "record", 0, &1i64.to_le_bytes())?;
+            f.put(HEAD, "record", 24, &6i64.to_le_bytes())?;
+        }
         f.put(HEAD, "record", 56, &1i64.to_le_bytes())?;
         Ok(f)
     }
@@ -100,7 +115,7 @@ impl Fixture {
 #[test]
 fn embeddings_and_streamed_head() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut f = Fixture::new(root.path())?;
+    let mut f = Fixture::new(root.path(), "32g")?;
     let manifest = profile("32g")?;
     assert!(Vocab::open(root.path(), &profile("24g")?).is_err());
     let mut emb = vec![0; 128 * (H + 4)];
@@ -132,13 +147,18 @@ fn embeddings_and_streamed_head() -> Result<()> {
     assert!(v.embedding(127).is_err());
     f.put(HEAD, "s8", 0, &[1])?;
     assert!(v.logits(&x).is_err());
+    fs::rename(
+        root.path().join("dense/v3-healed-32g"),
+        root.path().join("dense/v3-healed-24g"),
+    )?;
+    assert!(Vocab::open(root.path(), &profile("24g")?).is_err());
     Ok(())
 }
 
 #[test]
 fn invalid_records_and_values() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let mut f = Fixture::new(root.path())?;
+    let mut f = Fixture::new(root.path(), "32g")?;
     let manifest = profile("32g")?;
     let mut x = vec![0; 128 * (H + 128)];
     let mut bad = vec![0; 128 * (H + 4)];
@@ -165,5 +185,43 @@ fn invalid_records_and_values() -> Result<()> {
     f.put(HEAD, "record", 0, &0i64.to_le_bytes())?;
     f.put(EMB, "record", 8, &1i64.to_le_bytes())?;
     assert!(Vocab::open(root.path(), &manifest).is_err());
+    Ok(())
+}
+
+#[test]
+fn trellis_head_checks_scales_record_and_profile() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut f = Fixture::new(root.path(), "24g")?;
+    let manifest = profile("24g")?;
+    // All-zero K6 codes decode to a constant. Two normalized Hadamards leave
+    // only the first element of each 128-channel block, multiplied by 128.
+    let mut suh = vec![0; 2 * H];
+    suh[256..258].copy_from_slice(&0xbc00u16.to_le_bytes());
+    let mut svh = vec![0; 256];
+    svh[..2].copy_from_slice(&0x3800u16.to_le_bytes());
+    let hash = xxh64(&[vec![0; 196608], svh.clone(), suh.clone()].concat(), 0);
+    f.put(HEAD, "checksum", 0, &hash.to_le_bytes().repeat(ROWS / 128))?;
+    f.put(HEAD, "suh", 0, &suh)?;
+    f.put(HEAD, "svh", 0, &svh.repeat(ROWS / 128))?;
+    let mut v = Vocab::open(root.path(), &manifest)?;
+    let mut x = vec![0.; H];
+    x[128] = 1.;
+    let y = v.logits(&x)?;
+    assert_eq!(y.len(), ROWS);
+    for row in y.as_chunks::<128>().0 {
+        assert!((row[0] - 510. * 887. / 2048.).abs() < 0.001);
+        assert!(row[1..].iter().all(|&v| v == 0.));
+    }
+    f.put(HEAD, "suh", 0, &[1])?;
+    assert!(v.logits(&x).unwrap_err().to_string().contains("checksum"));
+    f.put(HEAD, "record", 24, &5i64.to_le_bytes())?;
+    assert!(Vocab::open(root.path(), &manifest).is_err());
+    f.put(HEAD, "record", 24, &0i64.to_le_bytes())?;
+    Vocab::open(root.path(), &manifest)?;
+    fs::rename(
+        root.path().join("dense/v3-healed-24g"),
+        root.path().join("dense/v3-healed-32g"),
+    )?;
+    assert!(Vocab::open(root.path(), &profile("32g")?).is_err());
     Ok(())
 }

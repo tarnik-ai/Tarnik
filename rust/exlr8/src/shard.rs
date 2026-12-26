@@ -282,6 +282,30 @@ fn rotate(vector: &mut [f32]) {
     }
 }
 
+// EXLR8 dense and expert trellis entries share the same 128-channel tile order.
+fn accumulate(
+    encoding: Encoding,
+    bytes: &[u8],
+    u: usize,
+    down: bool,
+    x: &[f32],
+    y: &mut [f32],
+) -> Result<()> {
+    for (t, raw) in bytes.chunks_exact(encoding.tile_bytes()).enumerate() {
+        let tile = encoding.decode_tile(raw)?;
+        let (b, r, c) = (t / 64, t / 8 % 8, t % 8);
+        let (a, z) = if down { (u, b) } else { (b, u) };
+        let src = 128 * a + 16 * r;
+        let dst = 128 * z + 16 * c;
+        for (v, row) in x[src..src + 16].iter().zip(tile.as_chunks::<16>().0) {
+            for (out, weight) in y[dst..dst + 16].iter_mut().zip(row) {
+                *out += v * weight;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One checked projection for a caller that needs all units at once.
 /// Scales are signed, expanded to the input and output dimensions.
 /// Padding follows the shard stride but is always filled with zeroes.
@@ -533,18 +557,7 @@ impl Matrix<'_> {
         let mut bytes = vec![0; self.unit_bytes()];
         for u in 0..self.intermediate / 128 {
             data.read_unit(codes, u, &mut bytes)?;
-            for (t, raw) in bytes.chunks_exact(self.encoding.tile_bytes()).enumerate() {
-                let tile = self.encoding.decode_tile(raw)?;
-                let (b, r, c) = (t / 64, t / 8 % 8, t % 8);
-                let (a, z) = if down { (u, b) } else { (b, u) };
-                let src = 128 * a + 16 * r;
-                let dst = 128 * z + 16 * c;
-                for (v, row) in x[src..src + 16].iter().zip(tile.as_chunks::<16>().0) {
-                    for (out, weight) in y[dst..dst + 16].iter_mut().zip(row) {
-                        *out += v * weight;
-                    }
-                }
-            }
+            accumulate(self.encoding, &bytes, u, down, &x, &mut y)?;
         }
         rotate(&mut y);
         for (v, scale) in y.iter_mut().zip(data.output_scale) {

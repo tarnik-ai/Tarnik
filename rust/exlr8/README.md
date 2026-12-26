@@ -131,10 +131,10 @@ The tests use sparse synthetic files at the stated dimensions and compare
 with dense f64 products over the same decoded tiles. The optional timer measures
 a warm single CPU thread and excludes shard opening and dense input preparation.
 
-### Qwen4 v3-32g vocabulary
+### Qwen4 v3 vocabulary
 
-`qwen4::Vocab::open(root, &manifest)` opens the [selected vocabulary file](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/dense/v3-healed-32g)
-at `dense/v3-healed-32g/exlr8-vocab.safetensors`. This release labels the
+`qwen4::Vocab::open(root, &manifest)` opens the [selected vocabulary file](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/dense)
+at `dense/v3-healed-{24g,32g}/exlr8-vocab.safetensors`. This release labels the
 container `exlr8-v2` and includes v4 `matrices` descriptions. The generic
 [Python loader](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/loader/exlr8.py#L635-L642)
 rejects this combination. This entry point checks the two exact layouts
@@ -144,8 +144,9 @@ to the descriptions.
 * `vocab.embedding(token_id)` returns 2048 f32 values from one E4M3FN row
   multiplied by its f32 scale. The caller handles stream expansion.
 * `vocab.logits(&mixed)` takes 2048 final mixed values and returns 248320
-  logits in token ID order. It streams the [INT8 g32 head](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L492-L508)
-  with one fp16 scale per 32 inputs and f64 accumulation.
+  logits in token ID order. The 32g profile streams the [INT8 g32 head](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L492-L508)
+  with one fp16 scale per 32 inputs and f64 accumulation. The 24g profile
+  uses K6 `mul1-f16`, its own signed scales and 128-channel rotations.
 
 Both methods check [XXH64 over each accessed 128-row block](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L470-L474)
 before decoding. Run `cargo test --locked --offline --release --test qwen_vocab`
@@ -161,7 +162,7 @@ combines four residual streams, [BF16 PLE](https://github.com/huggingface/transf
 at zero-based layer 1, 30 gated DeltaNet layers, ten full attention layers
 and 40 MoE blocks. The shared and routed branches consume the same mixed input.
 A final mixer feeds the INT8 vocabulary head. The 24g profile is limited to
-the isolated MoE and projection APIs above.
+the isolated MoE, projection and vocabulary APIs above.
 
 The [attention selector](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L1111-L1201)
 retains up to 512 complete groups of four plus the unfinished tail. It ranks
