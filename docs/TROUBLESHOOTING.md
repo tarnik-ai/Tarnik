@@ -1,5 +1,8 @@
 # Tarnik troubleshooting
 
+Check the [native engine and model compatibility table](native-compatibility.md)
+before choosing a binary, quantization or PLE format.
+
 Start every diagnosis with the built-in health check and daemon log:
 
 ```bash
