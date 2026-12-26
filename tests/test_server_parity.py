@@ -130,6 +130,9 @@ def worker(trace):
             reply = [ord("k"), serve.STOP_TOKEN_IM_END]
         elif prompt == "loop":
             reply = [ord("x")] * 98
+        elif prompt in ("burst-close", "burst-eos"):
+            tail = [serve.TOK_THINK_END, *reply] if prompt == "burst-close" else [serve.STOP_TOKEN_IM_END]
+            reply = [ord("x")] * 96 + tail
         elif prompt == "eos":
             reply = [ord("!"), serve.STOP_TOKEN_EOS]
         elif prompt == "tool":
@@ -139,7 +142,10 @@ def worker(trace):
             reply = [*map(ord, prompt[4:]), serve.STOP_TOKEN_IM_END]
         reply = reply[:int(limit)]
         cut = 96 if prompt == "loop" else 2 if prompt.startswith("echo") else 1
-        for offset, batch in ((0, reply[:cut]), (cut, reply[cut:])):
+        # A speculative worker emits the first token alone, then whole committed batches.
+        width = 4 if prompt.startswith("burst-") else max(1, len(reply))
+        for offset in (0, *range(cut, len(reply), width)):
+            batch = reply[offset:offset + width] if offset else reply[:cut]
             if batch:
                 # The first token in a resumed-sampling trace consumes no draw.
                 mask = "".join("1" if offset + i else "0" for i in range(len(batch)))
@@ -415,6 +421,26 @@ class ServerParity(_ServerCase):
         self.assertEqual((timings["timed_tokens"], timings["untimed_tokens"], timings["injected_tokens"]), (3, 96, 1))
         first = timings["phase_details"][0]
         self.assertEqual((first["end"], first["tokens"], first["native_tokens"]), ("loop_guard", 96, 98))
+
+    def test_natural_close_or_eos_in_loop_threshold_batch(self):
+        # The same native T line carries repeat 96 and </think> or EOS.
+        for prompt, count in (("burst-close", 100), ("burst-eos", 97)):
+            for path in (CHAT, RESPONSES, MESSAGES):
+                for stream in (False, True):
+                    with self.subTest(prompt=prompt, path=path, stream=stream):
+                        body = {"input": prompt} if path == RESPONSES else chat(prompt)
+                        body.update(mode="dflash2", reasoning_effort="high", max_tokens=512, stream=stream)
+                        if stream and path == CHAT:
+                            body["stream_options"] = {"include_usage": True}
+                        before = len(self.commands())
+                        result = self.request(path, body)
+                        self.assertEqual([r[1:] for r in self.commands()[before:]], [["dflash2", 342, prompt]])
+                        if stream:
+                            result = result[-2 if path == MESSAGES else -1]
+                            if path == RESPONSES:
+                                result = result["response"]
+                        key = "completion_tokens" if path == CHAT else "output_tokens"
+                        self.assertEqual(result["usage"][key], count)
 
     def test_tool_gate(self):
         fn = {"name": "demo", "parameters": {"type": "object", "properties": {}}}

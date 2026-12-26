@@ -412,11 +412,12 @@ impl Worker {
         Ok((line, resume))
     }
 
+    /// Deliver (token ID, RNG draw, end of the accepted native record).
     pub async fn generate<F: Future<Output = bool> + Send>(
         &mut self,
         request: Generation<'_>,
         cancel: &CancellationToken,
-        mut on_token: impl FnMut(u32, bool) -> F + Send,
+        mut on_token: impl FnMut(u32, bool, bool) -> F + Send,
     ) -> Result<Stats, EngineError> {
         let mut retry_pipe = true;
         loop {
@@ -500,7 +501,7 @@ impl Worker {
         max_new: usize,
         resume: bool,
         cancel: &CancellationToken,
-        on_token: &mut (impl FnMut(u32, bool) -> F + Send),
+        on_token: &mut (impl FnMut(u32, bool, bool) -> F + Send),
     ) -> Result<Stats, EngineError> {
         let mut buf = Vec::new();
         let mut count = 0;
@@ -577,6 +578,7 @@ impl Worker {
                     {
                         return Err(bad());
                     }
+                    let accepted = ids.len().min(max_new - count);
                     for (index, id) in ids.into_iter().enumerate() {
                         let drew = resume && mask.as_bytes()[index] == b'1';
                         let keep = if count < max_new {
@@ -584,7 +586,7 @@ impl Worker {
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => false,
-                                keep = on_token(id, drew) => keep,
+                                keep = on_token(id, drew, index + 1 == accepted) => keep,
                             }
                         } else {
                             false
@@ -680,8 +682,8 @@ assert input() == 'QUIT'
                 ..request(&prompt)
             };
             let stats = worker
-                .generate(req, &CancellationToken::new(), |id, drew| {
-                    got.push((id, drew));
+                .generate(req, &CancellationToken::new(), |id, drew, last| {
+                    got.push((id, drew, last));
                     ready(true)
                 })
                 .await
@@ -692,7 +694,10 @@ assert input() == 'QUIT'
                 prompt.extend([65, 66]);
             }
         }
-        assert_eq!(got, [(65, false), (66, true), (67, true)]);
+        assert_eq!(
+            got,
+            [(65, false, false), (66, true, true), (67, true, true)]
+        );
         worker.stop().await;
     }
 
@@ -720,13 +725,13 @@ assert input() == 'QUIT'
         .await;
         let token = CancellationToken::new();
         let stats = worker
-            .generate(request(&[42; 70]), &token, |_, _| ready(false))
+            .generate(request(&[42; 70]), &token, |_, _, _| ready(false))
             .await
             .unwrap();
         assert_eq!(stats.completion_tokens, 1);
         assert_eq!(stats.decode_tps, 0.0);
         let result = worker
-            .generate(request(&[42; 70]), &token, |_, _| {
+            .generate(request(&[42; 70]), &token, |_, _, _| {
                 token.cancel();
                 std::future::pending()
             })
@@ -737,7 +742,7 @@ assert input() == 'QUIT'
             ..request(&[42; 70])
         };
         worker
-            .generate(req, &CancellationToken::new(), |id, _| {
+            .generate(req, &CancellationToken::new(), |id, _, _| {
                 assert_eq!(id, 7);
                 ready(true)
             })
@@ -767,7 +772,7 @@ for cmd in sys.stdin:
         worker.timeout = Duration::from_millis(150);
         for prompt in [1, 2, 3, 4] {
             let result = worker
-                .generate(request(&[prompt]), &cancel, |_, _| ready(true))
+                .generate(request(&[prompt]), &cancel, |_, _, _| ready(true))
                 .await;
             match prompt {
                 1 | 2 => assert!(matches!(result, Err(Server(_)))),
@@ -811,7 +816,7 @@ for cmd in sys.stdin:
                     ..request(&prompt)
                 };
                 let stats = worker
-                    .generate(req, &CancellationToken::new(), |id, drew| {
+                    .generate(req, &CancellationToken::new(), |id, drew, _| {
                         draws += drew as usize;
                         ids.push(id);
                         ready(true)
@@ -850,7 +855,7 @@ for cmd in sys.stdin:
                     timer.cancel();
                 });
                 let result = worker
-                    .generate(request(&[88; 70]), &token, |_, _| async {
+                    .generate(request(&[88; 70]), &token, |_, _, _| async {
                         panic!("cancelled prefill emitted a token")
                     })
                     .await;

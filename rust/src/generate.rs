@@ -400,29 +400,39 @@ impl Runtime<'_> {
                 images: &images,
             };
             let mut written = vec![];
+            let mut batch_start = 0;
             let mut loop_hit = false;
             let mut answer_loop = false;
             let mut decode_error = None;
             let stats = worker
-                .generate(req, cancel, |id, drew| {
+                .generate(req, cancel, |id, drew, last| {
                     written.push(id);
                     draws += drew as usize;
                     if let Err(err) = decoder.token(id) {
                         decode_error = Some(err);
                     }
-                    if !decoder.eos
+                    if guard
+                        && decoder.think
+                        && injected == 0
+                        && !decoder.eos
                         && decoder.tool.is_none()
+                        && id != tokens.tool
                         && id != tokens.tool_end
                         && id != tokens.think
                         && id != tokens.end
                     {
-                        if guard && decoder.think && injected == 0 {
-                            thinking.push(id);
-                            loop_hit = cycle(&thinking, 6, 128, 96);
-                        } else if guarded_answer && !decoder.think {
-                            answer.push(id);
+                        thinking.push(id);
+                    }
+                    // DFlash can commit a natural close or EOS in the same
+                    // record as a repeated tail. Judge only the accepted batch.
+                    if last && !decoder.eos {
+                        loop_hit =
+                            guard && decoder.think && injected == 0 && cycle(&thinking, 6, 128, 96);
+                        if guarded_answer && !decoder.think && decoder.tool.is_none() {
+                            answer.extend_from_slice(&written[batch_start..]);
                             answer_loop = cycle(&answer, 1, 256, 512);
                         }
+                        batch_start = written.len();
                     }
                     let keep = !loop_hit
                         && !answer_loop
