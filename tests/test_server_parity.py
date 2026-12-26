@@ -291,6 +291,21 @@ class ServerParity(_ServerCase):
             self.request(path, {}, 401, {"Host": "external.invalid"})
         self.assertEqual(self.commands(), before)
 
+    def test_context_errors_before_generation(self):
+        before = self.commands()
+        text = "x" * (65536 - 16)
+        for path in (CHAT, RESPONSES, MESSAGES):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    body = {"input": text} if path == RESPONSES else chat(text)
+                    result = self.request(path, dict(body, max_tokens=1, stream=stream), 400)
+                    self.assertEqual(result["error"]["code"], "context_length_exceeded")
+                    if path == MESSAGES:
+                        self.assertEqual(result["type"], "error")
+                    else:
+                        self.assertEqual(result["error"]["param"], "input" if path == RESPONSES else "messages")
+        self.assertEqual(self.commands(), before)
+
     def test_messages_count_sync_and_stream(self):
         body = chat([{"type": "text", "text": "hello"}], thinking={"type": "disabled"}, max_tokens=8)
         before = self.commands()

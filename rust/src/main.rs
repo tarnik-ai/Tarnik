@@ -322,17 +322,15 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
             "This model's maximum context length is {} tokens. However, your {param} resulted in {prompt} tokens.",
             app.launch.max_seq
         );
+        let mut body = json!({"error": {
+            "message": reason, "type": "invalid_request_error", "code": "context_length_exceeded"
+        }});
         if api.anthropic() {
-            return invalid(api, &reason);
+            body["type"] = json!("error");
+        } else {
+            body["error"]["param"] = json!(param);
         }
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(
-                json!({"error":{"message":reason,"type":"invalid_request_error",
-            "param":param,"code":"context_length_exceeded"}}),
-            ),
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, Json(body)).into_response();
     }
     let limited = input.options.max_tokens > available;
     input.options.max_tokens = input.options.max_tokens.min(available);
