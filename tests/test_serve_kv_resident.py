@@ -1,4 +1,7 @@
+# Tarnik modifications: exercise IQ launch controls and side-effect-free previews.
 import io
+import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -54,6 +57,65 @@ class KvResidentTests(unittest.TestCase):
             with self.subTest(kv_mode=kv_mode):
                 cmd, _ = self.build(kv_mode=kv_mode, kv_resident=0)
                 self.assertEqual(cmd[cmd.index("--kv-resident") + 1], "0")
+
+    def test_iq_launch_options(self):
+        cmd, _ = self.build()
+        for flag in ("--pf-chunk", "--vram-reserve-mb"):
+            self.assertNotIn(flag, cmd)
+        for size in (4096, 8192):
+            cmd, _ = self.build(pf_chunk=size, vram_reserve_mb=0)
+            self.assertEqual(cmd[cmd.index("--pf-chunk") + 1], str(size))
+            self.assertEqual(cmd[cmd.index("--vram-reserve-mb") + 1], "0")
+        for track in ("metal", "nvfp4"):
+            for opts in (dict(pf_chunk=4096), dict(vram_reserve_mb=0)):
+                with self.assertRaisesRegex(ValueError, "CUDA IQ"):
+                    self.build(track=track, kv_mode="bf16", **opts)
+
+    def test_dry_run_matches_worker_and_does_not_log_or_start(self):
+        log = self.repo / "no.log"
+        opts = ["serve.py", "--log-file", str(log), "--tokenizer", str(self.repo),
+                "--api-key", "secret", "--models-dir", str(self.models), "--track", "iq3_xxs",
+                "--pf-chunk", "8192", "--prefix-cache-slots", "3"]
+        with patch.object(serve, "__file__", str(self.repo / "tools" / "serve.py")), \
+                patch.object(sys, "platform", "linux"), patch.object(serve, "detect_nvidia_gpu", return_value=("", 0, 0)), \
+                patch.dict(os.environ, QWEN4_VRAM_RESERVE_MB="128"), \
+                patch.object(sys, "stdout", io.StringIO()) as out, patch.object(sys, "stderr", io.StringIO()) as err, \
+                patch.object(serve.ThreadingHTTPServer, "__init__", return_value=None) as http, \
+                patch.object(serve.ThreadingHTTPServer, "server_close"), patch.object(serve, "EngineWorker") as worker, \
+                patch.object(serve, "load_qwen4_tokenizer") as tok:
+            serve._exe(self.repo / "qwen4_fast_iq").write_bytes(b"GEN_S --prefix-cache-slots")
+            with patch.object(sys, "argv", opts + ["--dry-run", "--json"]):
+                serve.main()
+            http.assert_not_called()
+            tok.assert_not_called()
+            worker.assert_not_called()
+            self.assertFalse(log.exists())
+            self.assertNotIn("secret", out.getvalue() + err.getvalue())
+            cmd = json.loads(out.getvalue())["argv"]
+            self.assertIn("--allow-sampling", cmd)
+            for flag, value in (("--prefix-cache-slots", "3"), ("--vram-reserve-mb", "128"), ("--pf-chunk", "8192")):
+                self.assertEqual(cmd[cmd.index(flag) + 1], value)
+            worker.side_effect = RuntimeError("stop")
+            with patch.object(sys, "argv", opts), self.assertRaisesRegex(RuntimeError, "stop"):
+                serve.main()
+            self.assertEqual(worker.call_args.args[0], cmd)
+
+    def test_dry_run_does_not_disclose_custom_worker(self):
+        with patch.dict(os.environ, QWEN4_VRAM_RESERVE_MB=" "):
+            r = self.run_cli("--dry-run", "--json", "--engine-cmd", "private-bin --token private-key",
+                             "--tokenizer", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("private-", r.stderr + r.stdout)
+        self.assertIsNone(json.loads(r.stdout)["argv"])
+
+    def test_cli_invalid_options(self):
+        for args in (("--pf-chunk", "123"), ("--vram-reserve-mb", "-1"), ("--vram-reserve-mb", "2147483648"),
+                     ("--engine-cmd", "custom", "--pf-chunk", "4096"),
+                     ("--engine-cmd", "custom", "--vram-reserve-mb", "0")):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_cli(*args).returncode, 2)
+        with patch.dict(os.environ, QWEN4_VRAM_RESERVE_MB="1.0"):
+            self.assertEqual(self.run_cli("--dry-run").returncode, 2)
 
     def test_cli_preserves_omitted_and_zero(self):
         base = ["serve.py", "--no-log-file", "--api-key", "test", "--models-dir", str(self.models),

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
-Tarnik modifications: service identification and tokenizers 1.x compatibility.
+Tarnik modifications: service identity, tokenizers 1.x, launch preview and IQ settings.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -609,11 +609,16 @@ def build_default_engine_cmd(
     expert_profile: Optional[str],
     iq_model: Optional[Any] = None,
     kv_resident: Optional[int] = None,
+    pf_chunk: Optional[int] = None,
+    vram_reserve_mb: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
+    iq_only = pf_chunk is not None or vram_reserve_mb is not None
     if iq_model_path is None and (sys.platform == "darwin" or track == "metal"):
         _validate_kv(kv_mode, "metal")
+        if iq_only:
+            raise ValueError("--pf-chunk and --vram-reserve-mb require the CUDA IQ backend")
         if kv_resident:
             raise ValueError("--kv-resident is only supported on the CUDA IQ backend, not Metal (--track metal / macOS)")
         chip, mem_gb = detect_apple_silicon()
@@ -674,6 +679,8 @@ def build_default_engine_cmd(
 
     _validate_kv(kv_mode, track)
     if track == "nvfp4":
+        if iq_only:
+            raise ValueError("--pf-chunk and --vram-reserve-mb require the CUDA IQ backend")
         if kv_resident:
             raise ValueError("--kv-resident is only supported on the CUDA IQ backend, not the Blackwell NVFP4 backend (--track nvfp4)")
         binary = nvfp4_bin
@@ -729,6 +736,10 @@ def build_default_engine_cmd(
     ]
     if kv_resident is not None:
         cmd.extend(["--kv-resident", str(kv_resident)])
+    if pf_chunk is not None:
+        cmd.extend(["--pf-chunk", str(pf_chunk)])
+    if vram_reserve_mb is not None:
+        cmd.extend(["--vram-reserve-mb", str(vram_reserve_mb)])
     prof = expert_profile
     if not prof and 0 < vram_mb < (22000 if is_ud_iq4 else 15000):
         cand_a = repo_root / "profiles" / "expert_profile_q4ep.bin"
@@ -4932,9 +4943,21 @@ def _main(cleanup: ExitStack) -> None:
     ap.add_argument("--kv-stream", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--kv-stream-slots", type=int, default=None, help=argparse.SUPPRESS)
     ap.add_argument("--kv-resident", type=int, metavar="N", help="Resident KV tokens per QSA layer (auto CUDA IQ only; nonzero requires INT8 KV; 0 disables; default 65536 for INT8 windows >=65536, otherwise 0)")
+    ap.add_argument("--pf-chunk", type=int, choices=(4096, 8192), help="CUDA IQ prefill chunk size (default: engine auto)")
+    ap.add_argument("--vram-reserve-mb", type=int, default=os.environ.get("QWEN4_VRAM_RESERVE_MB", "").strip() or None,
+                    help="CUDA IQ VRAM reserve in MiB (QWEN4_VRAM_RESERVE_MB, default: engine auto)")
+    ap.add_argument("--dry-run", action="store_true", help="Preview resolved settings without binding, loading the tokenizer or starting the worker")
+    ap.add_argument("--json", action="store_true", help="Emit compact JSON with --dry-run")
     ap.add_argument("--log-file", default=None, help="Mirror all server+engine diagnostics to this file (default: ./logs/serve-<port>-<timestamp>.log; '' disables)")
     ap.add_argument("--no-log-file", action="store_true", help="Disable the diagnostic log mirror")
     args = ap.parse_args()
+    if args.json and not args.dry_run:
+        ap.error("--json requires --dry-run")
+    # The native IQ worker also adds 256 MiB to this signed int for a diagnostic.
+    if args.vram_reserve_mb is not None and not 0 <= args.vram_reserve_mb <= 2**31 - 257:
+        ap.error("--vram-reserve-mb must be a nonnegative integer at most 2147483391")
+    if args.engine_cmd and (args.pf_chunk is not None or args.vram_reserve_mb is not None):
+        ap.error("put --pf-chunk or --vram-reserve-mb inside --engine-cmd instead")
     if args.kv_stream or args.kv_stream_slots is not None:
         ap.error("--kv-stream/--kv-stream-slots are no longer supported; use --kv-resident N (with --kv int8 on the CUDA IQ backend) instead")
     if args.kv_resident is not None and args.engine_cmd:
@@ -4943,7 +4966,7 @@ def _main(cleanup: ExitStack) -> None:
     MMPROJ_PATH = args.mmproj
 
     log_path = None
-    if not args.no_log_file and args.log_file != "":
+    if not args.dry_run and not args.no_log_file and args.log_file != "":
         log_path = Path(args.log_file) if args.log_file else (
             repo_root / "logs" / f"serve-{args.port}-{time.strftime('%Y%m%d_%H%M%S')}.log")
     try:
@@ -4957,7 +4980,8 @@ def _main(cleanup: ExitStack) -> None:
         err.write(f"[serve] WARNING: log mirror disabled, cannot open {log_path}: {e}\n")
     else:
         if log_path is None:
-            err.write("[serve] log mirror disabled\n")
+            if not args.dry_run:
+                err.write("[serve] log mirror disabled\n")
         else:
             # Only log parsed, non-secret options. Raw argv includes abbreviated
             # and repeated --api-key flags and opaque --engine-cmd strings.
@@ -5028,6 +5052,8 @@ def _main(cleanup: ExitStack) -> None:
             cmd = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in raw_parts]
         else:
             cmd = shlex.split(args.engine_cmd)
+        if not cmd:
+            ap.error("--engine-cmd must name an executable")
         # Known IQ binaries have no --kv-stream (native rejects it too); other
         # custom commands are passed verbatim and may legitimately support it.
         if cmd and Path(cmd[0]).name in ("qwen4_fast_iq", "qwen4_fast_iq.exe") and any(
@@ -5047,8 +5073,10 @@ def _main(cleanup: ExitStack) -> None:
                 expert_profile=args.expert_profile,
                 iq_model=args.iq_model,
                 kv_resident=args.kv_resident,
+                pf_chunk=args.pf_chunk,
+                vram_reserve_mb=args.vram_reserve_mb,
             )
-        except ValueError as e:
+        except (ValueError, FileNotFoundError) as e:
             ap.error(str(e))
 
     eff_max_seq = 65536
@@ -5084,30 +5112,6 @@ def _main(cleanup: ExitStack) -> None:
                           "--presence-penalty", "--frequency-penalty", "--repetition-penalty"):
                 ap.error(message)
 
-    # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
-    class _ReuseHTTPServer(ThreadingHTTPServer):
-        address_family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
-        allow_reuse_address = True
-
-    bind_port = args.port
-    httpd = None
-    max_tries = 16 if args.auto_port else 1
-    for attempt in range(max_tries):
-        try:
-            httpd = cleanup.enter_context(_ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler))
-            break
-        except OSError as e:
-            if attempt + 1 < max_tries:
-                bind_port += 1
-                continue
-            sys.exit(f"ERROR: Port {bind_port} on {args.host} is already in use ({e}). Pass --port <num> or --auto-port.")
-    assert httpd is not None
-    httpd.daemon_threads = True
-
-    url_host = f"[{args.host}]" if ":" in args.host else args.host
-    print(f"[serve] Reserved http://{url_host}:{bind_port} — loading tokenizer from {tok_dir}...", flush=True)
-    tokenizer = load_qwen4_tokenizer(tok_dir)
-
     bin_has_gen_s = binary_supports_sampling(cmd[0]) if cmd else False
     if args.no_sampling or eff_track == "metal":
         sampling_enabled = False
@@ -5136,6 +5140,40 @@ def _main(cleanup: ExitStack) -> None:
             eff_pc_slots = int(cmd[cmd.index("--prefix-cache-slots") + 1])
         except Exception:
             eff_pc_slots = 0
+
+    if args.dry_run:
+        # An opaque custom command may contain credentials, even in argv[0].
+        print(json.dumps({
+            "backend": "custom" if args.engine_cmd else eff_track,
+            "tokenizer": str(tok_dir), "max_seq": eff_max_seq,
+            "sampling": sampling_enabled, "prefix_cache_slots": eff_pc_slots,
+            "argv": None if args.engine_cmd else cmd,
+        }, indent=None if args.json else 2))
+        return
+
+    # Reserve the TCP port BEFORE loading 15-45 GiB weights into VRAM!
+    class _ReuseHTTPServer(ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+        allow_reuse_address = True
+
+    bind_port = args.port
+    httpd = None
+    max_tries = 16 if args.auto_port else 1
+    for attempt in range(max_tries):
+        try:
+            httpd = cleanup.enter_context(_ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler))
+            break
+        except OSError as e:
+            if attempt + 1 < max_tries:
+                bind_port += 1
+                continue
+            sys.exit(f"ERROR: Port {bind_port} on {args.host} is already in use ({e}). Pass --port <num> or --auto-port.")
+    assert httpd is not None
+    httpd.daemon_threads = True
+
+    url_host = f"[{args.host}]" if ":" in args.host else args.host
+    print(f"[serve] Reserved http://{url_host}:{bind_port} — loading tokenizer from {tok_dir}...", flush=True)
+    tokenizer = load_qwen4_tokenizer(tok_dir)
 
     worker = EngineWorker(cmd, default_mode=args.mode, sampling_enabled=sampling_enabled)
     cleanup.callback(worker.stop)
