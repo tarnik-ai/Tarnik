@@ -13,6 +13,12 @@ import sys
 import tempfile
 import time
 
+# Tarnik modification: use the same tokenizer fallback as the parity harness.
+if __package__:
+    from .eval_engine import load_tokenizer
+else:
+    from eval_engine import load_tokenizer
+
 HAYSTACK_PARAGRAPHS = [
     "In distributed storage engines, write-ahead logging ensures crash consistency by persisting sequential mutation records before updating in-place B-tree pages. Group commit amortizes fsync latency across concurrent transactions while maintaining strict serializability.",
     "Modern GPU memory hierarchies balance high-bandwidth GDDR7 or HBM channels against multi-megabyte on-chip L2 caches and per-SM shared memory. Achieving peak roofline utilization requires coalesced 128-byte transactions and hiding global memory latency behind tensor core MMA pipelines.",
@@ -23,18 +29,6 @@ HAYSTACK_PARAGRAPHS = [
     "Networking stacks achieve line-rate packet processing by bypassing the kernel via user-space ring buffers, zero-copy DMA descriptors, and poll-mode drivers. Lock-free single-producer single-consumer queues avoid cache-line bouncing across NUMA sockets.",
     "Numerical linear algebra routines rely on blocked Householder reflections and panel factorizations to recast memory-bound Level-2 BLAS updates into compute-bound Level-3 matrix multiplications that run near peak hardware FLOP/s.",
 ]
-
-def load_tokenizer(path="/root/models/qwen4_nvfp4"):
-    try:
-        from transformers import AutoTokenizer
-        return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
-    except Exception:
-        from tokenizers import Tokenizer
-        t = Tokenizer.from_file(f"{path}/tokenizer.json")
-        class _Wrap:
-            def encode(self, s, add_special_tokens=False): return t.encode(s).ids
-            def decode(self, ids): return t.decode(ids)
-        return _Wrap()
 
 def build_niah_prompt_ids(tok, target_len, passkey, depth=0.5, task="code"):
     header = (

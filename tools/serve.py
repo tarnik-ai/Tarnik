@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
+Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
+Tarnik modifications: service identification and tokenizers 1.x compatibility.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -2731,6 +2732,8 @@ class LightweightQwen4Tokenizer:
         import jinja2
 
         self._tok = Tokenizer.from_file(str(tok_dir / "tokenizer.json"))
+        if hasattr(self._tok, "compile"):  # tokenizers 1.x separates configuration and inference.
+            self._tok = self._tok.compile()
         tpl_text = (tok_dir / "chat_template.jinja").read_text(encoding="utf-8")
         # Strip HF training-only {% generation %} markers for inference rendering
         tpl_text = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tpl_text)
@@ -4891,7 +4894,7 @@ def main() -> None:
 
 def _main(cleanup: ExitStack) -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="qwen4_fast OpenAI-compatible HTTP/SSE server (OpenCode ready)")
+    ap = argparse.ArgumentParser(description="Tarnik OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
@@ -5193,7 +5196,7 @@ def _main(cleanup: ExitStack) -> None:
     else:
         samp_desc = "greedy (legacy/Metal)"
     print(
-        f"\n=== qwen4_fast fastcache ready ===\n"
+        f"\n=== Tarnik fastcache ready ===\n"
         f"  Chat UI  : {ui_url}\n"
         f"  API / v1 : {base_url}\n"
         f"  Telemetry: {ui_url}/v1/telemetry\n"

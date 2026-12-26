@@ -2,6 +2,7 @@
 """
 End-to-end exactness & speed verification harness for qwen4_fast (zero-Python C++/CUDA).
 Checks nospec against dflash2 and, with --all, hybrid on every selected prompt.
+Tarnik modification: share the tokenizers 0.x/1.x fallback with eval_longctx.
 """
 import os
 import re
@@ -96,8 +97,11 @@ def load_tokenizer(path="/root/models/qwen4_nvfp4"):
     except Exception:
         from tokenizers import Tokenizer
         t = Tokenizer.from_file(f"{path}/tokenizer.json")
+        if hasattr(t, "compile"):
+            t = t.compile()
         class _Wrap:
-            def encode(self, s): return t.encode(s).ids
+            def encode(self, s, add_special_tokens=True):
+                return t.encode(s, add_special_tokens=add_special_tokens).ids
             def decode(self, ids): return t.decode(ids)
         return _Wrap()
 

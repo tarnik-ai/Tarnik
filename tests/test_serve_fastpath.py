@@ -1,3 +1,4 @@
+# Tarnik modification: exercise the installed tokenizer API without model weights.
 import struct
 import sys
 import tempfile
@@ -6,7 +7,7 @@ import unittest
 import zlib
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from tools.serve import (
     EngineWorker,
@@ -131,6 +132,24 @@ class _FakeHFTokenizer:
 
 
 class TestServeFastpath(unittest.TestCase):
+    def test_local_tokenizer_serving_and_evaluation(self):
+        try:
+            import tokenizers
+            import jinja2
+        except ImportError:
+            self.skipTest("requires tokenizers and jinja2")
+        from tools import eval_engine, eval_longctx
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, transformers=None):
+            root = Path(tmp)
+            (root / "tokenizer.json").write_text(
+                '{"version":"1.0","model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}}')
+            (root / "chat_template.jinja").write_text("{{ messages[0].content }}")
+            tok = LightweightQwen4Tokenizer(root)
+            self.assertEqual(tok.convert_tokens_to_ids("a"), 0)
+            self.assertEqual(tok.apply_chat_template([{"content": "ab"}]), [0, 1])
+            for load in (eval_engine.load_tokenizer, eval_longctx.load_tokenizer):
+                self.assertEqual(load(root).encode("ab", add_special_tokens=False), [0, 1])
+
     def test_tcp_nodelay_enabled(self):
         handler_cls = make_handler(Mock())
         self.assertTrue(getattr(handler_cls, "disable_nagle_algorithm", False))
