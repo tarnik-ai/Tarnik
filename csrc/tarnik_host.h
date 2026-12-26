@@ -74,6 +74,10 @@ const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
 typedef uint8_t* (*TarnikPleAllocate)(void* ctx, size_t bytes);
 const char* tarnik_load_fp8_ple(const char* dir, void* ctx, TarnikPleAllocate allocate);
 
+// Two disjoint arrays of len uint32_t. Replace request IDs by their slots in
+// the sorted unique blocks. Return the block count, zero on empty or invalid input.
+size_t tarnik_ple_block_slots(uint32_t* requests, uint32_t* blocks, size_t len);
+
 // Synchronous pread into len exclusive bytes. Return 0 on success, -1 on
 // early EOF, or a positive errno on error. The caller owns fd and dst.
 int tarnik_pread_exact(int fd, uint64_t offset, void* dst, size_t len);

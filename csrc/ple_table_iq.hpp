@@ -1,7 +1,7 @@
 // ple_table_iq.hpp — external PLE n-gram GGUF table: metadata parse/validation, CPU row
 // resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and Linux O_DIRECT
 // reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
-// Tarnik modification: optionally read direct-I/O blocks through Rust on Linux.
+// Tarnik modification: optionally order and read direct-I/O blocks through Rust on Linux.
 //
 // The PLE table is the first GGUF tensor: per_layer_token_embd.weight [128, rows]
 // (ne0 = 128 fast axis => one row per n-gram head entry, row_bytes = 4 blocks):
@@ -539,8 +539,23 @@ struct PleDirect {
             blocks_v.push_back((uint32_t)(off / alg));
             if (off % alg + row_bytes > alg) blocks_v.push_back((uint32_t)(off / alg + 1));
         }
+#ifdef TARNIK_RUST_HOST
+        if (blocks_v.empty()) {
+            for (size_t i = 0; i < n; ++i)
+                memcpy(dst + i * row_bytes, cache_data.data() + (size_t)row_slots[i] * row_bytes, row_bytes);
+            return true;
+        }
+        std::vector<uint32_t> block_slots;
+        block_slots.swap(blocks_v);
+        blocks_v.resize(block_slots.size());
+        const size_t count = tarnik_ple_block_slots(block_slots.data(), blocks_v.data(), block_slots.size());
+        if (!count) { err = "invalid PLE block request"; return false; }
+        blocks_v.resize(count);
+        size_t request = 0;
+#else
         std::sort(blocks_v.begin(), blocks_v.end());
         blocks_v.erase(std::unique(blocks_v.begin(), blocks_v.end()), blocks_v.end());
+#endif
         if (!blocks_v.empty()) {
             // 2. ensure arena
             if (arena_blocks < blocks_v.size()) {
@@ -591,9 +606,14 @@ struct PleDirect {
                 continue;
             }
             uint64_t off = tensor_off + (uint64_t)r * row_bytes;
+            size_t in = (size_t)(off % alg);
+#ifdef TARNIK_RUST_HOST
+            size_t slot = block_slots[request];
+            request += 1 + (in + row_bytes > alg);  // crossing rows requested two consecutive blocks
+#else
             uint64_t b0 = off / alg;
-            size_t   in  = (size_t)(off % alg);
             size_t   slot = (size_t)(std::lower_bound(blocks_v.begin(), blocks_v.end(), (uint32_t)b0) - blocks_v.begin());
+#endif
             const uint8_t* src = arena + slot * alg + in;
             if (in + row_bytes <= alg) {
                 memcpy(d, src, row_bytes);

@@ -1,4 +1,4 @@
-// CPU-only exercise of the persistent Linux PLE workers, with real direct and tail reads.
+// CPU-only exercise of the persistent Linux PLE workers, including duplicate and cached blocks.
 #include "ple_table_iq.hpp"
 #include <cassert>
 
@@ -24,6 +24,13 @@ extern "C" int __wrap_tarnik_pread_exact(int fd, uint64_t off, void* dst, size_t
 
 int main(int argc, char** argv) {
     assert(argc == 2);
+#ifdef TARNIK_RUST_HOST
+    uint32_t requests[] = {9, 4, 9, 5}, unique[4]{};
+    assert(tarnik_ple_block_slots(requests, unique, 4) == 3);
+    assert(unique[0] == 4 && unique[1] == 5 && unique[2] == 9);
+    assert(requests[0] == 2 && requests[1] == 0 && requests[2] == 2 && requests[3] == 1);
+    assert(tarnik_ple_block_slots(requests, requests + 1, 3) == 0);
+#endif
     q4iq::PleGgufInfo info;
     info.ggml_type = q4iq::GGML_TYPE_IQ4_NL;
     info.rows = 4001;
@@ -80,6 +87,29 @@ int main(int argc, char** argv) {
     assert(!read(1) && (err.find("pread failed at block ") == 0 || err.find("pread hit EOF") == 0));
     assert(pwrite(fd, data.data(), data.size(), info.data_off) == ssize_t(data.size()));
     assert(read(1));
+    // Largest prefill, in token order with duplicate and crossing rows.
+    std::vector<int64_t> ids(8192 * q4iq::PLE_NUM_HEADS);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (i * 197) % 1024;
+    std::vector<uint8_t> out(ids.size() * info.row_bytes);
+    assert(reader.set_row_cache(1024, err));
+    auto batch = [&](size_t hits) {
+        q4iq::PleReadStats stats{};
+        reader.stats = &stats;
+        calls = 0;
+        assert(reader.read_rows(ids.data(), ids.size(), out.data(), err));
+        reader.stats = nullptr;
+        assert(stats.hits == hits && stats.blocks == size_t(calls.load()));
+        for (size_t i = 0; i < ids.size(); ++i)
+            assert(!memcmp(out.data() + i * sizeof(row), data.data() + ids[i] * sizeof(row), sizeof(row)));
+    };
+    batch(0);
+    batch(ids.size());
+    for (size_t i = 1; i < ids.size(); i += 2) ids[i] += 1024;
+    batch(ids.size() / 2);
+    assert(reader.set_row_cache(0, err));
+    std::fill(ids.begin(), ids.end(), 0);  // two block requests per row, only two distinct blocks
+    batch(0);
+    assert(calls == 2);
     assert(lseek(reader.fd, 0, SEEK_CUR) == 0 && lseek(reader.fd_buf, 0, SEEK_CUR) == 0);
     close(fd);
     puts("Direct PLE: >4 GiB offsets, crossing, tail, EINTR, short read, EIO and truncation recovery passed");

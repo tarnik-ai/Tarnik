@@ -1,6 +1,52 @@
 //! Synchronous, position-independent reads into native host memory on Linux.
 use std::ffi::{c_char, c_int, c_void};
-use std::{io, ptr};
+use std::{io, ptr, slice};
+
+/// Sort unique PLE blocks and replace each request ID by its arena slot.
+///
+/// # Safety
+/// Null, unaligned and overlapping ranges are rejected before access. Otherwise
+/// provide exclusive access to two initialized arrays of `len` u32 values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarnik_ple_block_slots(
+    requests: *mut u32,
+    blocks: *mut u32,
+    len: usize,
+) -> usize {
+    if len == 0
+        || len > u32::MAX as usize
+        || len > isize::MAX as usize / size_of::<u32>()
+        || requests.is_null()
+        || blocks.is_null()
+        || !requests.is_aligned()
+        || !blocks.is_aligned()
+        || requests.addr().abs_diff(blocks.addr()) < len * size_of::<u32>()
+    {
+        return 0;
+    }
+    // SAFETY: the caller provides the storage. Both checked ranges are disjoint.
+    let (requests, blocks) = unsafe {
+        (
+            slice::from_raw_parts_mut(requests, len),
+            slice::from_raw_parts_mut(blocks, len),
+        )
+    };
+    for (i, slot) in blocks.iter_mut().enumerate() {
+        *slot = i as u32;
+    }
+    blocks.sort_unstable_by_key(|&i| requests[i as usize]);
+    // Each request index occurs once. Compact block IDs only over consumed indices.
+    let mut count = 0;
+    for i in 0..len {
+        let slot = &mut requests[blocks[i] as usize];
+        if count == 0 || blocks[count - 1] != *slot {
+            blocks[count] = *slot;
+            count += 1;
+        }
+        *slot = (count - 1) as u32;
+    }
+    count
+}
 
 /// Read a contiguous extent. Preserve early EOF and errno for the PLE workers.
 ///

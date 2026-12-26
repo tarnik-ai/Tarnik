@@ -69,8 +69,10 @@ All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
 * IQ borrows open descriptors for positional Q4IQ and GGUF reads. Rust scatters
   packed rows into the existing expert slots. The RAM PLE path revalidates
   the table on its own descriptor before filling the caller's host buffer.
-  Direct PLE workers use the same Rust read loop as contiguous tensors.
-  C++ owns block selection, alignment, staging and the buffered tail fallback.
+  For direct PLE, Rust sorts and deduplicates the requested blocks and returns
+  their staging slots in request order. Workers use the same Rust read loop
+  as contiguous tensors. C++ owns cache hits, alignment, the staging arena
+  and buffered tail reads.
   On Linux, the CPU check exercises both paths with a sparse file above 4 GiB
   and reports a skip if the test filesystem does not support direct I/O.
 * For NVFP4, Rust validates and maps each Q4B file. The C++ callback copies
