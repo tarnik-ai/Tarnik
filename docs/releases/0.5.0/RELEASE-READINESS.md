@@ -2,6 +2,21 @@
 
 The proposed tag is `v0.5.0-rc.1`. Check [Tarnik Releases](https://github.com/tarnik-ai/Tarnik/releases) for publication. A candidate is eligible for trials only after the corresponding archive and checksums are available. Until then, use the [source build guide](../../../install.md). The commands below that reference a tag require a published release.
 
+## Candidate evidence
+
+The frozen source is `868934fac2aa5d3b82f55d4181b978b12d5805a3`. Later changes on the 0.5.x line have a separate version. Run the checks below from the frozen source to reproduce this candidate.
+
+| Check | Result |
+| --- | --- |
+| Linux CPU suite, CPython 3.12, tokenizers 1.0, NumPy and Pillow installed | 460 passed, including offline installer tests |
+| Budget tests from a source export | 33 passed, Git history comparison skipped |
+| Linux CUDA 12.8 and 13.5, GCC 13 | Both binaries compiled. IQ includes sm_80/86/89/90/120. The Blackwell build targets sm_120a. Version checks passed. |
+| Local Linux archives | Verified contents, SHA-256, replacement and previous binary pair in an isolated directory |
+| Windows and macOS native builds, real-device inference and performance | NOT TESTED |
+| Published tag, hosted artifacts, download, installation and rollback | Pending publication and independent verification |
+
+The local Linux builds used the host toolkits. The release workflow's container and hosted runners still require verification. Retain the matching source alongside each downloaded binary.
+
 ## Changes
 
 - Installers, binary updates and reporting links use `tarnik-ai/Tarnik`. The executable names, model cache, `QWEN4_*` variables, `qwen4` command and HTTP model aliases remain compatible.

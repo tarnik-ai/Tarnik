@@ -1,5 +1,16 @@
 # FastCache 更新记录 / Changelog
 
+## Tarnik Community 0.5.1-rc.1 · candidate
+
+The [0.5.0 candidate](docs/releases/0.5.0/RELEASE-READINESS.md) moved distribution to Tarnik, added a common version stamp and supported both tokenizer APIs. The following changes retain the Python launcher, model paths, native names and default inference settings.
+
+- Preview the resolved command with `qwen4 serve --dry-run --json` or run `qwen4 serve` in the foreground. Preview requires the installed executable and tokenizer directory. It can query device information. It neither binds a port nor loads weights. The argument list is hidden for custom commands.
+- For CUDA IQ, use `--pf-chunk 4096` or `--pf-chunk 8192` and optionally `--vram-reserve-mb N` (`QWEN4_VRAM_RESERVE_MB`). Omit both for native sizing. Custom commands specify their own flags. Check memory use on the target device before reducing the reserve.
+- Windows probes use a wait handle, background processes avoid new consoles and the CLI accepts BOM-prefixed JSON. Startup hints account for the installed launcher path. Chat shows measured decode rates and no longer treats SSE events as tokens.
+- Compare both server implementations using `python3 -m unittest tests.test_server_parity` and the same command with `TARNIK_TEST_SERVER` pointing to the candidate executable. Its scripted worker validates protocol behavior only.
+
+These changes follow the public upstream [launch discussion](https://github.com/chenwainuo/qwen4_fast/issues/37), [preview](https://github.com/chenwainuo/qwen4_fast/pull/40), [prefill](https://github.com/chenwainuo/qwen4_fast/pull/41), [serve](https://github.com/chenwainuo/qwen4_fast/pull/42) and [memory reserve](https://github.com/chenwainuo/qwen4_fast/pull/102) proposals. No new GPU performance or hardware support is claimed.
+
 ## 交叉核对整改 · 2026-12-21
 
 两份独立审计交叉核对、剔除误判后批准的整改（`dabd71d`、`848a42a`、`2095628`、`e26da70`）。沿用现有权重与启动参数；IQ 引擎需重新构建。
