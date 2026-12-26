@@ -26,6 +26,15 @@ class BuildVersionTest(unittest.TestCase):
                 self.assertIn(f'-DQWEN4_BUILD_VERSION="example-{version}-source"', out)
                 self.assertNotIn("TARNIK_RUST_HOST", out)
                 self.assertIn("-gencode=arch=compute_120a,code=sm_120a" if args else "-arch=sm_86", out)
+            for cc in ("120f", "121a"):
+                override = dict(env, ARCH=f"sm_{cc}")
+                out = subprocess.check_output(["bash", "tools/build_iq.sh", "--blackwell"],
+                                              cwd=tree, env=override, text=True)
+                self.assertIn(f"-gencode=arch=compute_{cc},code=sm_{cc}", out)
+                self.assertNotIn(f"-arch=sm_{cc}", out)
+                iq = subprocess.check_output(["bash", "tools/build_iq.sh"],
+                                             cwd=tree, env=override, text=True)
+                self.assertIn(f"-arch=sm_{cc}", iq)
             cargo = tree / "cargo"
             cargo.write_text('#!/bin/sh\necho "cargo $*"\n')
             cargo.chmod(0o700)

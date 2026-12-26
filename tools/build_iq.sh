@@ -8,8 +8,8 @@
 #   tools/build_iq.sh --blackwell      # Blackwell   -> ./qwen4_fast     (sm_120a)
 #   tools/build_iq.sh --rust-host      # opt-in Host -> rust/target/release/
 #   tools/build_iq.sh /tmp/engine      # custom output path
-# Tarnik modification: optionally link the local Rust Host on Linux.
-#
+# Tarnik modification: optional Linux Rust Host and explicit Blackwell targets.
+# CUDA 13.5 with --blackwell: set NVCC=nvcc and ARCH=sm_120f or ARCH=sm_121a.
 # Overrides: QWEN4_FORK_OWNER (legacy stamp prefix), NVCC, CCBIN, ARCH.
 # Binary names qwen4_fast_iq / qwen4_fast are kept as legacy compatibility
 # entries; the product brand is Tarnik (see VERSION / README).
@@ -47,12 +47,13 @@ else
     name=qwen4_fast_iq
 fi
 
-# CUDA 13 also emits a generic PTX target for -arch=sm_120a. Block-scaled
-# MMA needs the architecture-specific target used by the release build.
+# CUDA 13 adds generic PTX for -arch, which cannot encode block-scaled MMA.
+# Request just the selected cubin. Older toolkits reject unknown targets.
 codegen="-arch=$arch"
-if [[ $arch == sm_120a ]]; then
-    codegen="-gencode=arch=compute_120a,code=sm_120a"
-fi
+case "$engine:$arch" in
+    *:sm_120a|blackwell:sm_120f|blackwell:sm_121a)
+        codegen="-gencode=arch=compute_${arch#sm_},code=$arch" ;;
+esac
 version=$(bash tools/build_version.sh)
 host_libs=()
 if (( rust_host )); then
