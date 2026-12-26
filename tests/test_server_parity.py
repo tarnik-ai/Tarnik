@@ -391,6 +391,7 @@ class ServerParity(_ServerCase):
     def test_thinking_limits_on_wire(self):
         for options, expected in [({}, 32256), (dict(max_tokens=512), 342),
                                   (dict(max_tokens=16384, thinking_budget=8192), 8192),
+                                  (dict(max_tokens=16384, thinking_budget=1 << 70), 14336),
                                   (dict(max_tokens=32768, reasoning={"max_tokens": 16384}), 16384)]:
             body = dict(messages=[{"role": "user", "content": "think"}], **options)
             result = self.request(CHAT, body)
@@ -490,6 +491,21 @@ class ServerParity(_ServerCase):
         choice = self.request(CHAT, body)["choices"][0]
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(choice["message"]["content"], serve.TAG_TC_START + CALL + serve.TAG_TC_END)
+
+    def test_nonfinite_budgets_do_not_reach_worker(self):
+        before = self.commands()
+        for path in (CHAT, RESPONSES, MESSAGES, COUNT):
+            for name in ("thinking_budget", "thinking_token_budget", "reasoning_budget_tokens",
+                         "reasoning.max_tokens", "thinking.budget_tokens",
+                         "chat_template_kwargs.thinking_budget", "chat_template_kwargs.reasoning_budget_tokens"):
+                body = {"input": "hi"} if path == RESPONSES else chat("hi")
+                parent, _, key = name.rpartition(".")
+                (body.setdefault(parent, {}) if parent else body)[key] = "overflow"
+                payload = json.dumps(body).replace('"overflow"', "1e600").encode()
+                with self.subTest(path=path, name=name):
+                    result = self.request(path, payload, 400)
+                    self.assertIn("finite", result["error"]["message"])
+        self.assertEqual(self.commands(), before)
 
     def test_invalid_requests_do_not_reach_worker(self):
         before = self.commands()

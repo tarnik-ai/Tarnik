@@ -1922,7 +1922,9 @@ def _validate_body(body: Any, kind: str) -> Optional[str]:
             v = body.get(f)
             if isinstance(v, float) and not math.isfinite(v):
                 return f"{f} must be finite"
-        for nest, key in (("reasoning", "max_tokens"), ("thinking", "budget_tokens")):
+        for nest, key in (("reasoning", "max_tokens"), ("thinking", "budget_tokens"),
+                          ("chat_template_kwargs", "thinking_budget"),
+                          ("chat_template_kwargs", "reasoning_budget_tokens")):
             v = body.get(nest, {}).get(key) if isinstance(body.get(nest), dict) else None
             if isinstance(v, float) and not math.isfinite(v):
                 return f"{nest}.{key} must be finite"

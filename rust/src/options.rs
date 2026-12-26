@@ -115,19 +115,41 @@ impl Options {
             _ => (None, Some(args.reasoning_effort.as_str())),
         };
         let thinking = enable_thinking != Some(false);
-        let budget = if thinking {
-            [
-                &body["thinking_budget"],
-                &body["thinking_token_budget"],
-                &body["reasoning_budget_tokens"],
-                &body["reasoning"]["max_tokens"],
+        let mut budget = None;
+        for (key, value) in [
+            ("thinking_budget", &body["thinking_budget"]),
+            ("thinking_token_budget", &body["thinking_token_budget"]),
+            ("reasoning_budget_tokens", &body["reasoning_budget_tokens"]),
+            ("reasoning.max_tokens", &body["reasoning"]["max_tokens"]),
+            (
+                "chat_template_kwargs.thinking_budget",
                 &template["thinking_budget"],
+            ),
+            (
+                "chat_template_kwargs.reasoning_budget_tokens",
                 &template["reasoning_budget_tokens"],
-                &body["thinking"]["budget_tokens"],
-            ]
-            .into_iter()
-            .find(|v| !v.is_null())
-            .map_or(args.thinking_budget, |v| v.as_u64().unwrap_or(0) as usize)
+            ),
+            ("thinking.budget_tokens", &body["thinking"]["budget_tokens"]),
+        ] {
+            if value.is_null() {
+                continue;
+            }
+            // Only positive JSON integers enable a budget. A large integer
+            // still takes the explicit-budget path, capped by first_limit.
+            let tokens = match value.as_number() {
+                Some(n) if n.as_str().contains(['.', 'e', 'E']) => {
+                    if !n.is_f64() {
+                        return Err(format!("{key} must be finite"));
+                    }
+                    0
+                }
+                Some(n) if !n.as_str().starts_with('-') => n.as_str().parse().unwrap_or(usize::MAX),
+                _ => 0,
+            };
+            budget.get_or_insert(tokens);
+        }
+        let budget = if thinking {
+            budget.unwrap_or(args.thinking_budget)
         } else {
             0
         };
