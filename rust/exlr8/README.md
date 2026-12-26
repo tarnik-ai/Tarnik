@@ -429,8 +429,19 @@ reports generated IDs, selected logits and a SHA-256 of the last complete
 logit vector. `--logits-out FILE` writes those f32 values in little-endian
 order to a new file. Raw ID mode runs a fixed count without assuming any
 special IDs. Chat mode uses [Tekken v15 text prompts](../tekken/README.md)
-and stops on EOS. Only the example links the tokenizer. No worker, server
-registration, automatic model download or device initialization is involved.
+and stops on EOS. The raw ID and stdin modes require no tokenizer file.
+
+The persistent worker accepts the same text-only `GEN nospec` requests
+as the Qwen4 reference. It uses Nano's 262144-entry vocabulary and EOS
+ID 2 by default. The worker returns stop IDs in the generated stream and
+clears the sequence after every request. Use raw token IDs prepared for
+the selected Nano checkpoint.
+
+```sh
+printf 'GEN nospec 1 - 17,29\nQUIT\n' | \
+  cargo run --release --locked --offline --example nano_text -- \
+  "$MODEL" "$profile" --serve-stdin --max-seq 256
+```
 
 For a full prefill, cached step and reset comparison, set the two variables
 explicitly. This ignored test performs five CPU token evaluations.

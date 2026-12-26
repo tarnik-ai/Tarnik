@@ -1,6 +1,7 @@
 //! Shared greedy decoding and final-logit export for the CPU examples.
 #[cfg(feature = "native-projection")]
 mod native;
+mod worker;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,6 +13,12 @@ use tarnik_exlr8::Manifest;
 
 #[derive(clap::Args)]
 pub struct Decode {
+    /// Serve independent greedy GEN nospec requests over stdin
+    #[arg(long, conflicts_with_all = ["max_new_tokens", "logits_out"])]
+    pub serve_stdin: bool,
+    /// Worker context including the 16-token native reserve
+    #[arg(long, requires = "serve_stdin", default_value_t=65536, value_parser=clap::value_parser!(u32).range(18..=super::MAX_CONTEXT as i64))]
+    max_seq: u32,
     #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u32).range(1..))]
     pub max_new_tokens: u32,
     /// Save the final logits in a new file as little-endian f32 values
@@ -87,6 +94,8 @@ mod tests {
     #[test]
     fn ties_stop_at_first_and_eos_skips_the_next_step() -> io::Result<()> {
         let opts = Decode {
+            serve_stdin: false,
+            max_seq: 256,
             max_new_tokens: 3,
             logits_out: None,
             #[cfg(feature = "native-projection")]

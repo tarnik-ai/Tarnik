@@ -1,7 +1,5 @@
 //! Offline greedy Qwen4 check. Input is a JSON array of token IDs on stdin.
 mod greedy;
-#[path = "qwen4/worker.rs"]
-mod worker;
 use clap::Parser;
 use sha2::{Digest, Sha256};
 use std::{
@@ -13,6 +11,8 @@ use tarnik_exlr8::{
     Manifest,
 };
 
+const DEFAULT_STOPS: &[u32] = &[248046, 248044];
+
 #[derive(Parser)]
 #[command(
     version,
@@ -21,12 +21,6 @@ use tarnik_exlr8::{
 struct Args {
     /// Local directory with config.json, manifests/, dense/, ple/ and experts/
     root: PathBuf,
-    /// Serve independent greedy GEN nospec requests over stdin
-    #[arg(long, conflicts_with_all = ["max_new_tokens", "logits_out"])]
-    serve_stdin: bool,
-    /// Worker context including the 16-token native reserve
-    #[arg(long, requires = "serve_stdin", default_value_t=65536, value_parser=clap::value_parser!(u32).range(18..=MAX_CONTEXT as i64))]
-    max_seq: u32,
     #[command(flatten)]
     decode: greedy::Decode,
 }
@@ -64,12 +58,10 @@ fn profile(root: &Path) -> io::Result<Manifest> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let open = || Qwen4::open(&args.root, args.decode.configure(profile(&args.root)?));
-    if args.serve_stdin {
-        return Ok(worker::serve(
-            open()?,
-            args.max_seq as usize,
-            args.decode.operator(),
-        )?);
+    if args.decode.serve_stdin {
+        return Ok(args
+            .decode
+            .serve("Qwen4 v3-32g", open()?, Qwen4::prefill, Qwen4::reset)?);
     }
     let ids: Vec<u32> = serde_json::from_reader(io::stdin().lock())?;
     if ids.is_empty()

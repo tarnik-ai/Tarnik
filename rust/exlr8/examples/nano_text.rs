@@ -2,29 +2,44 @@
 mod common;
 mod greedy;
 use clap::Parser;
-use serde_json::{json, Value};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::PathBuf};
 use tarnik_exlr8::mistral5::{Nano, MAX_CONTEXT, VOCAB};
 use tarnik_tekken::{chat::Chat, SpecialPolicy, Tekken};
 
+const DEFAULT_STOPS: &[u32] = &[2]; // </s> in the pinned Tekken v15 vocabulary
+
 #[derive(Parser)]
-#[command(about = "Text reference for a locally verified Mistral 5 Nano release")]
+#[command(
+    version,
+    about = "Text reference for a locally verified Mistral 5 Nano release"
+)]
 struct Args {
     /// Directory containing params.json, dense/, experts/ and optionally tekken.json
     root: PathBuf,
     /// Path to one of the six JSON expert profiles
     manifest: PathBuf,
     /// Read an array of token IDs from stdin instead of a text Chat object
-    #[arg(long)]
+    #[arg(long, conflicts_with = "serve_stdin")]
     ids: bool,
     #[command(flatten)]
     decode: greedy::Decode,
 }
 
-fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
     let (layout, manifest, profile) =
         common::metadata(&args.root.join("params.json"), &args.manifest)?;
+    let open = || Nano::open(&args.root, layout, args.decode.configure(manifest));
+    if args.decode.serve_stdin {
+        return Ok(args.decode.serve(
+            &format!("Mistral 5 Nano {profile}"),
+            open()?,
+            Nano::prefill,
+            Nano::reset,
+        )?);
+    }
     let input = io::stdin().lock();
     let (ids, tokenizer, eos) = if args.ids {
         (serde_json::from_reader::<_, Vec<u32>>(input)?, None, None)
@@ -52,7 +67,7 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
     {
         return Err("invalid Nano prompt or generation limit".into());
     }
-    let mut model = Nano::open(&args.root, layout, args.decode.configure(manifest))?;
+    let mut model = open()?;
     let logits = model.prefill(&ids)?;
     let (mut result, generated) = args
         .decode
@@ -60,11 +75,7 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
     if let Some(tok) = tokenizer {
         result["text"] = json!(tok.decode(&generated, SpecialPolicy::Ignore)?);
     }
-    Ok(result)
-}
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("{}", run(Args::parse())?);
+    println!("{result}");
     Ok(())
 }
 
@@ -88,6 +99,13 @@ mod tests {
         assert!(model.step(VOCAB as u32).is_err());
         assert_eq!(first, model.step(17)?);
         Ok(())
+    }
+
+    #[test]
+    fn stdin_worker_has_one_input_format() {
+        let base = ["nano_text", "root", "profile", "--serve-stdin"];
+        assert!(Args::try_parse_from(base).is_ok());
+        assert!(Args::try_parse_from(base.into_iter().chain(["--ids"])).is_err());
     }
 
     #[test]
