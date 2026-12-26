@@ -190,7 +190,16 @@ fn capabilities(path: &Path) -> io::Result<(bool, bool)> {
 }
 
 fn param<'a>(cmd: &'a [String], key: &str) -> Option<&'a str> {
-    cmd.windows(2).find(|p| p[0] == key).map(|p| p[1].as_str())
+    let mut args = cmd.iter().skip(1).map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg == key {
+            return args.next();
+        }
+        if let Some(value) = arg.strip_prefix(key).and_then(|s| s.strip_prefix('=')) {
+            return Some(value);
+        }
+    }
+    None
 }
 
 fn exe(root: &Path, name: &str) -> PathBuf {
@@ -538,6 +547,17 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_worker_context_accepts_both_clap_forms() {
+        for flag in ["--max-seq 256", "--max-seq=256"] {
+            let command = format!("qwen4_text model --serve-stdin {flag}");
+            let args =
+                Args::try_parse_from(["server", "--tokenizer", ".", "--engine-cmd", &command])
+                    .unwrap();
+            assert_eq!(args.resolve_for(Device::default()).unwrap().max_seq, 256);
+        }
+    }
 
     #[test]
     fn nano_limits_follow_the_explicit_worker() {
