@@ -62,6 +62,8 @@ pub struct Generation<'a> {
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
     pub completion_tokens: usize,
+    /// Number committed by the worker. A cancelled speculative batch can overshoot.
+    pub native_tokens: Option<usize>,
     pub prefill_tps: f64,
     pub decode_tps: f64,
     pub avg_accept: f64,
@@ -83,6 +85,7 @@ fn stats(record: &str) -> Option<Stats> {
         avg_accept: rate(fields.next().unwrap_or("1"))?,
         ..Stats::default()
     };
+    result.native_tokens = Some(result.completion_tokens);
     for (key, value) in fields.filter_map(|s| s.split_once('=')) {
         match key {
             "reused" => result.reused = value.parse().ok(),
@@ -519,12 +522,12 @@ impl Worker {
                     return Err(Cancelled);
                 }
                 // Speculative overshoot is not timed output for the accepted prefix.
-                return Ok(diagnostic
-                    .filter(|s| s.completion_tokens == count)
-                    .unwrap_or(Stats {
-                        completion_tokens: count,
-                        ..Stats::default()
-                    }));
+                let mut result = diagnostic.unwrap_or_default();
+                if result.completion_tokens != count {
+                    result.completion_tokens = count;
+                    result.decode_tps = 0.0;
+                }
+                return Ok(result);
             }
             match kind {
                 "DONE" => {

@@ -1,0 +1,561 @@
+//! One generation at a time on the native worker, including any budget continuation.
+use crate::engine::{EngineError, Generation, Stats, Worker};
+use crate::launch::Args;
+use crate::options::{Api, Options};
+use crate::reply::{Reply, Report};
+use crate::tokenizer::Tokenizer;
+use crate::toolcalls::{self, Reject};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+pub struct Input {
+    pub options: Options,
+    pub ids: Vec<u32>,
+    pub images: Vec<Vec<u8>>,
+    pub tools: Vec<Value>,
+}
+
+pub struct Tokens {
+    stops: Vec<u32>,
+    think: u32,
+    end: u32,
+    tool: u32,
+    tool_end: u32,
+    note: Vec<u32>,
+    loop_note: Vec<u32>,
+}
+
+impl Tokens {
+    pub fn new(tokenizer: &Tokenizer, args: &Args) -> Result<Self, String> {
+        let id = |s, n| tokenizer.token_id(s).unwrap_or(n);
+        let mut stops = vec![id("<|im_end|>", 248046), id("<|endoftext|>", 248044)];
+        stops.sort_unstable();
+        stops.dedup();
+        let note = if args.thinking_budget_note.is_empty() {
+            vec![]
+        } else {
+            tokenizer.encode(&format!("\n\n{}", args.thinking_budget_note))?
+        };
+        Ok(Self {
+            stops,
+            think: id("<think>", 248068),
+            end: id("</think>", 248069),
+            tool: id(toolcalls::START, 248058),
+            tool_end: id(toolcalls::END, 248059),
+            note,
+            loop_note: tokenizer.encode(
+                "\n\nI am repeating myself; let me stop thinking and give a direct answer now.",
+            )?,
+        })
+    }
+}
+
+fn cycle(ids: &[u32], min: usize, max: usize, total: usize) -> bool {
+    let n = ids.len();
+    if n < total {
+        return false;
+    }
+    (min..=max.min(n / 4)).any(|p| {
+        let len = p * 4.max(total.div_ceil(p));
+        len <= n
+            && ids[n - 1] == ids[n - 1 - p]
+            && ids[n - 1] == ids[n - 1 - 2 * p]
+            && ids[n - len..n - p] == ids[n - len + p..]
+    })
+}
+
+#[derive(Default)]
+struct Stop {
+    held: String,
+    matched: Option<String>,
+}
+
+impl Stop {
+    fn feed(&mut self, stops: &[String], piece: &str, last: bool) -> String {
+        if self.matched.is_some() {
+            return String::new();
+        }
+        let mut text = std::mem::take(&mut self.held);
+        text.push_str(piece);
+        if let Some((i, s)) = stops
+            .iter()
+            .filter_map(|s| text.find(s).map(|i| (i, s)))
+            .min_by_key(|p| p.0)
+        {
+            self.matched = Some(s.clone());
+            text.truncate(i);
+        } else if !last {
+            let mut hold = 0;
+            for stop in stops {
+                let max = text.len().min(stop.len().saturating_sub(1));
+                if let Some(n) = (hold + 1..=max)
+                    .rev()
+                    .find(|&n| text.as_bytes().ends_with(&stop.as_bytes()[..n]))
+                {
+                    hold = n;
+                }
+            }
+            if hold > 0 {
+                self.held = text.split_off(text.len() - hold);
+            }
+        }
+        text
+    }
+}
+
+struct Decoder<'a> {
+    tokenizer: &'a Tokenizer,
+    tokens: &'a Tokens,
+    opts: &'a Options,
+    tools: &'a [Value],
+    reply: Reply<'a>,
+    think: bool,
+    newline: bool,
+    partial: Vec<u32>,
+    tool: Option<Vec<u32>>,
+    eos: bool,
+    stop: Stop,
+    warnings: [usize; 3],
+}
+
+impl Decoder<'_> {
+    fn content(&mut self, mut piece: &str, final_piece: bool) {
+        if self.newline {
+            piece = piece.trim_start_matches('\n');
+            if !piece.is_empty() {
+                self.newline = false;
+            }
+        }
+        if self.opts.stops.is_empty() {
+            self.reply.push(false, piece);
+        } else {
+            let visible = self.stop.feed(&self.opts.stops, piece, final_piece);
+            self.reply.push(false, &visible);
+        }
+    }
+
+    fn flush(&mut self, force: bool) -> Result<(), String> {
+        if !self.partial.is_empty() {
+            let text = self.tokenizer.decode(&self.partial)?;
+            if !force && text.ends_with('\u{fffd}') && self.partial.len() < 8 {
+                return Ok(());
+            }
+            self.partial.clear();
+            if self.think {
+                self.reply.push(true, &text);
+            } else {
+                self.content(&text, false);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_tool(&mut self, closed: bool) -> Result<(), String> {
+        let Some(ids) = self.tool.take() else {
+            return Ok(());
+        };
+        let inner = self.tokenizer.decode(&ids)?;
+        let parsed = if closed {
+            toolcalls::classify(&inner, self.tools)
+        } else {
+            Err(Reject::Malformed)
+        };
+        match parsed {
+            Ok(call) => {
+                self.content("", true);
+                self.reply.tool(call);
+            }
+            Err(why) => {
+                self.warnings[if why == Reject::Malformed { 0 } else { 2 }] += 1;
+                let tail = if closed { toolcalls::END } else { "" };
+                self.content(&format!("{}{inner}{tail}", toolcalls::START), false);
+            }
+        }
+        Ok(())
+    }
+
+    fn token(&mut self, id: u32) -> Result<(), String> {
+        if self.eos {
+            return Ok(());
+        }
+        if self.tokens.stops.contains(&id) {
+            self.flush(true)?;
+            self.eos = true;
+        } else if let Some(tool) = &mut self.tool {
+            if id == self.tokens.tool_end {
+                self.finish_tool(true)?;
+            } else {
+                tool.push(id);
+            }
+        } else if id == self.tokens.think {
+            self.flush(true)?;
+            self.content("", true);
+            self.think = true;
+        } else if id == self.tokens.end && self.think {
+            self.flush(true)?;
+            self.think = false;
+            self.newline = true;
+        } else if id == self.tokens.tool && !self.tools.is_empty() {
+            self.flush(true)?;
+            self.tool = Some(vec![]);
+        } else {
+            if id == self.tokens.tool {
+                self.warnings[1] += 1;
+            }
+            self.partial.push(id);
+            self.flush(false)?;
+        }
+        Ok(())
+    }
+}
+
+struct Phase {
+    stats: Stats,
+    end: &'static str,
+}
+
+fn timings(prompt: usize, phases: &[Phase], injected: usize, stop: Option<String>) -> Report {
+    let first = &phases[0].stats;
+    let n: usize = phases.iter().map(|p| p.stats.completion_tokens).sum();
+    let mut report = Report {
+        prompt,
+        completion: n + injected,
+        details: json!({}),
+        stop,
+        ..Default::default()
+    };
+    let data = &mut report.details;
+    if report.stop.is_some() {
+        *data = json!({"timing_complete":false,"timed_tokens":0,"untimed_tokens":n,"injected_tokens":injected});
+        return report;
+    }
+    if phases.iter().all(|p| p.stats.reused.is_some()) {
+        report.cached = first.reused;
+        data["cache_n"] = json!(first.reused);
+    }
+    if let Some(count) = first.prefilled {
+        data["prompt_n"] = json!(count);
+    }
+    if let Some(ms) = first.prefill_ms {
+        data["prompt_ms"] = json!(ms);
+    }
+    if first.native_tokens.is_some() {
+        report.prefill = Some(first.prefill_tps);
+    }
+    if phases.len() == 1 && phases[0].end != "loop_guard" && first.native_tokens == Some(n) {
+        report.decode = Some(first.decode_tps);
+        report.accept = Some(first.avg_accept);
+        if let Some(ms) = first.decode_ms {
+            data["predicted_ms"] = json!(ms);
+        }
+        return report;
+    }
+    let (mut timed, mut decoded, mut seconds, mut accepted) = (0, 0, 0., 0.);
+    let mut details = Vec::new();
+    for phase in phases {
+        let s = &phase.stats;
+        let k = s.completion_tokens;
+        let steps = k.saturating_sub(1);
+        let valid = s.native_tokens == Some(k)
+            && (steps == 0 || s.decode_tps > 0. || s.decode_ms.unwrap_or_default() > 0.);
+        let mut item = json!({"tokens":k,"end":phase.end,"timed":valid});
+        let extra = s.native_tokens.is_some_and(|native| native != k);
+        if extra {
+            item["native_tokens"] = json!(s.native_tokens);
+        }
+        for (key, ms) in [("decode_ms", s.decode_ms), ("prefill_ms", s.prefill_ms)] {
+            if let Some(ms) = ms {
+                item[if extra {
+                    format!("native_{key}")
+                } else {
+                    key.to_owned()
+                }] = json!(ms);
+            }
+        }
+        if valid {
+            timed += k;
+            accepted += k as f64 * s.avg_accept;
+            if steps > 0 {
+                decoded += steps;
+                seconds += match s.decode_ms {
+                    Some(ms) if ms > 0. => ms / 1000.,
+                    _ => steps as f64 / s.decode_tps,
+                };
+            }
+        }
+        details.push(item);
+    }
+    data["timing_complete"] = json!(timed == n);
+    data["timed_tokens"] = json!(timed);
+    data["untimed_tokens"] = json!(n - timed);
+    data["injected_tokens"] = json!(injected);
+    data["phases"] = json!(phases.len());
+    data["phase_details"] = Value::Array(details);
+    if timed > 0 {
+        report.decode = Some(if seconds > 0. {
+            decoded as f64 / seconds
+        } else {
+            0.
+        });
+        report.accept = Some(accepted / timed as f64);
+    }
+    if timed == n
+        && let Some(ms) = phases
+            .iter()
+            .map(|p| p.stats.decode_ms)
+            .sum::<Option<f64>>()
+    {
+        data["predicted_ms"] = json!(ms);
+    }
+    if phases.len() > 1
+        && first.prefill_ms.is_some()
+        && let Some(ms) = phases[1..]
+            .iter()
+            .map(|p| p.stats.prefill_ms)
+            .sum::<Option<f64>>()
+    {
+        data["reprefill_ms"] = json!(ms);
+    }
+    report
+}
+
+/// A full channel backpressures the worker. A dropped or stalled reader cancels its request.
+pub type Sender = mpsc::Sender<Vec<u8>>;
+
+async fn send(tx: Option<&Sender>, bytes: Vec<u8>) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let Some(tx) = tx else {
+        return true;
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(30), tx.send(bytes)).await,
+        Ok(Ok(()))
+    )
+}
+
+pub struct Runtime<'a> {
+    pub args: &'a Args,
+    pub tokenizer: &'a Tokenizer,
+    pub tokens: &'a Tokens,
+}
+
+impl Runtime<'_> {
+    pub async fn generate(
+        &self,
+        worker: &mut Worker,
+        input: Input,
+        tx: Option<&Sender>,
+        cancel: &CancellationToken,
+    ) -> Result<(Value, Report), EngineError> {
+        let Input {
+            options: opts,
+            mut ids,
+            images,
+            tools,
+        } = input;
+        let prompt = ids.len();
+        let tokens = self.tokens;
+        let mut decoder = Decoder {
+            tokenizer: self.tokenizer,
+            tokens,
+            opts: &opts,
+            tools: &tools,
+            reply: Reply::start(&opts, prompt),
+            think: opts.thinking(),
+            newline: false,
+            partial: Vec::new(),
+            tool: None,
+            eos: false,
+            stop: Stop::default(),
+            warnings: [0; 3],
+        };
+        if !send(tx, decoder.reply.take()).await {
+            return Err(EngineError::Cancelled);
+        }
+        let mut sampling = opts.sampling.clone();
+        let room = opts.max_tokens;
+        let mut limit = opts.first_limit(room, self.args.thinking_answer_reserve);
+        let guard = opts.thinking() && !self.args.no_thinking_loop_guard;
+        let guarded_answer = opts.thinking() && (guard || opts.budget > 0 || limit < room);
+        let mut phases = vec![];
+        let mut draws = 0;
+        let mut injected = 0;
+        let mut thinking = vec![];
+        let mut answer = vec![];
+        let mut interrupted = false;
+        loop {
+            let history = ids.len() - prompt;
+            let req = Generation {
+                prompt: &ids,
+                mode: &opts.mode,
+                max_new: limit,
+                stops: &tokens.stops,
+                sampling: sampling.as_ref(),
+                history,
+                draws,
+                images: &images,
+            };
+            let mut written = vec![];
+            let mut loop_hit = false;
+            let mut answer_loop = false;
+            let mut decode_error = None;
+            let stats = worker
+                .generate(req, cancel, |id, drew| {
+                    written.push(id);
+                    draws += drew as usize;
+                    if let Err(err) = decoder.token(id) {
+                        decode_error = Some(err);
+                    }
+                    if !decoder.eos
+                        && decoder.tool.is_none()
+                        && id != tokens.tool_end
+                        && id != tokens.think
+                        && id != tokens.end
+                    {
+                        if guard && decoder.think && injected == 0 {
+                            thinking.push(id);
+                            loop_hit = cycle(&thinking, 6, 128, 96);
+                        } else if guarded_answer && !decoder.think {
+                            answer.push(id);
+                            answer_loop = cycle(&answer, 1, 256, 512);
+                        }
+                    }
+                    let keep = !loop_hit
+                        && !answer_loop
+                        && decoder.stop.matched.is_none()
+                        && decode_error.is_none();
+                    let bytes = decoder.reply.take();
+                    async move {
+                        if !send(tx, bytes).await {
+                            cancel.cancel();
+                            return false;
+                        }
+                        keep
+                    }
+                })
+                .await?;
+            if let Some(err) = decode_error {
+                return Err(EngineError::Server(err));
+            }
+            let n = written.len();
+            let stopped = decoder.eos || decoder.stop.matched.is_some() || answer_loop;
+            let end = if loop_hit {
+                "loop_guard"
+            } else if stopped {
+                "eos"
+            } else if n == limit {
+                "limit"
+            } else {
+                "engine_stop"
+            };
+            phases.push(Phase { stats, end });
+            let left = room - history - n;
+            if stopped || left == 0 || (!loop_hit && (n < limit || limit == room - history)) {
+                break;
+            }
+            if loop_hit && left <= 1 {
+                interrupted = true;
+                break;
+            }
+            ids.extend(written);
+            if decoder.think && injected == 0 && left > 1 {
+                let note = if loop_hit {
+                    &tokens.loop_note
+                } else {
+                    &tokens.note
+                };
+                let note = if left > note.len() + 1 {
+                    &note[..]
+                } else {
+                    &[]
+                };
+                injected = note.len() + 1;
+                for &id in note.iter().chain([&tokens.end]) {
+                    ids.push(id);
+                    decoder.token(id).map_err(EngineError::Server)?;
+                }
+                if !send(tx, decoder.reply.take()).await {
+                    return Err(EngineError::Cancelled);
+                }
+                if let Some(s) = &mut sampling {
+                    s.temperature = opts.answer_temperature;
+                }
+            }
+            limit = room - (ids.len() - prompt);
+        }
+        let unclosed = decoder.tool.is_some();
+        decoder.finish_tool(false).map_err(EngineError::Server)?;
+        decoder.flush(true).map_err(EngineError::Server)?;
+        decoder.content("", true);
+        let mut report = timings(prompt, &phases, injected, decoder.stop.matched);
+        report.truncated = interrupted
+            || (unclosed && opts.api == Api::Responses)
+            || (!decoder.eos && report.stop.is_none() && report.completion >= room);
+        let [bad, literal, unknown] = decoder.warnings;
+        if bad + literal + unknown != 0 {
+            eprintln!(
+                "[gen] id={} tool_parse_failed={bad} tc_text_no_tools={literal} tc_undeclared_fn={unknown}",
+                decoder.reply.id
+            );
+        }
+        let result = decoder.reply.finish(&report);
+        if !send(tx, decoder.reply.take()).await {
+            return Err(EngineError::Cancelled);
+        }
+        Ok((result, report))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_stop_does_not_leak() {
+        let mut filter = Stop::default();
+        let stops = vec!["✓end".into(), "end".into()];
+        assert_eq!(filter.feed(&stops, "go✓e", false), "go");
+        assert_eq!(filter.feed(&stops, "nd more", false), "");
+        assert_eq!(filter.matched.as_deref(), Some("✓end"));
+        assert_eq!(filter.feed(&stops, "x", true), "");
+        let mut filter = Stop::default();
+        assert_eq!(filter.feed(&stops, "✓", false), "");
+        assert_eq!(filter.feed(&stops, "", true), "✓");
+    }
+
+    #[test]
+    fn exact_loop_thresholds() {
+        assert!(!cycle(&[1; 95], 6, 128, 96));
+        assert!(cycle(&[1; 96], 6, 128, 96));
+        assert!(!cycle(&[1; 511], 1, 256, 512));
+        assert!(cycle(&[1; 512], 1, 256, 512));
+        assert!(!cycle(&(0..5000).collect::<Vec<_>>(), 6, 128, 96));
+    }
+
+    #[test]
+    fn phases_count_decode_steps_without_first_or_injected_tokens() {
+        let phase = |n, native, ms| Phase {
+            stats: Stats {
+                completion_tokens: n,
+                native_tokens: Some(native),
+                prefill_ms: Some(1.),
+                decode_ms: Some(ms),
+                ..Stats::default()
+            },
+            end: "loop_guard",
+        };
+        let result = timings(34, &[phase(96, 96, 40.), phase(31, 31, 20.)], 1, None);
+        assert_eq!(result.completion, 128);
+        assert!((result.decode.unwrap() - 125. / 0.06).abs() < 0.0001);
+        assert_eq!(result.details["timed_tokens"], 127);
+        let result = timings(34, &[phase(96, 100, 40.), phase(31, 31, 20.)], 1, None);
+        assert_eq!(result.details["timed_tokens"], 31);
+        assert_eq!(result.details["untimed_tokens"], 96);
+        assert_eq!(result.details["phase_details"][0]["native_tokens"], 100);
+        assert!(result.details.get("predicted_ms").is_none());
+    }
+}

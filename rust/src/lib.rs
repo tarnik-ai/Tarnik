@@ -1,5 +1,9 @@
 pub mod engine;
+pub mod generate;
 pub mod launch;
+pub mod media;
+pub mod messages;
 pub mod options;
+pub mod reply;
 pub mod tokenizer;
 pub mod toolcalls;
