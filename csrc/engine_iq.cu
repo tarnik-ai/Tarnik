@@ -1,6 +1,6 @@
 // qwen4_fast_iq: Multi-Arch C++17 + CUDA Engine for Qwen4-35B-A3B GSQ-RCO / GGUF
 // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
-// Tarnik modification: optionally plan KV and expert residency and load RAM PLE in Rust.
+// Tarnik modification: optionally plan KV, initial and adaptive expert residency, and load RAM PLE in Rust.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -2323,9 +2323,45 @@ struct Qwen4IQEngine {
             hits = h_step_exp_hits;
         }
 
+        // Keep the native STL ordering for equal scores, including at both cutoffs.
+        auto order = [](auto* p, size_t n, size_t keep, bool descending) noexcept {
+            if (descending) {
+                std::partial_sort(p, p + keep, p + n, [](const auto& a, const auto& b) { return a.first > b.first; });
+            } else {
+                auto less = [](const auto& a, const auto& b) { return a.first < b.first; };
+                if (keep < n) std::nth_element(p, p + keep, p + n, less);
+                std::sort(p, p + keep, less);
+            }
+        };
+        bool layer_dirty[NUM_LAYERS]{};
+        int swaps = 0;
+        int64_t tot_lookups = 0, vram_hits = 0;
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
+        TarnikCacheBucket buckets[NUM_LAYERS];
+        if (cap_buckets.size() > NUM_LAYERS || slot_owner.size() != (size_t)vram_experts) {
+            fprintf(stderr, "ERROR: invalid IQ cache slots\n");
+            std::exit(1);
+        }
+        for (size_t i = 0; i < cap_buckets.size(); ++i) {
+            const auto& b = cap_buckets[i];
+            buckets[i] = {b.cap, b.slots.data(), b.slots.size()};
+        }
+        const auto plan = tarnik_adapt_iq_cache(hits, exp_ema, exp_vram_slot, exp_blob_size, total_e,
+            slot_owner.data(), slot_owner.size(), buckets, cap_buckets.size(), max_swaps, decay, from_prefill, order);
+        if (plan.swaps < 0) {
+            fprintf(stderr, "ERROR: invalid IQ cache plan\n");
+            std::exit(1);
+        }
+        if (!plan.candidates) return;
+        tot_lookups = plan.lookups;
+        vram_hits = plan.hits;
+        for (int i = 0; i < plan.swaps; ++i) {
+            int c_idx = plan.entries[i].expert;
+            int s = plan.entries[i].slot;
+            int h_idx = slot_owner[s];
+#else
         // Update EMA scores & collect genuinely hot cold-candidates (prevent 1-hit PCIe thrashing!)
         float h_scale = 1.0f;
-        int64_t tot_lookups = 0, vram_hits = 0;
         if (from_prefill) {
             int32_t max_h = 1;
             for (int idx = 0; idx < total_e; ++idx) if (hits[idx] > max_h) max_h = hits[idx];
@@ -2348,8 +2384,7 @@ struct Qwen4IQEngine {
         }
         if (cold_cands.empty()) return;
         int top_c = std::min((int)cold_cands.size(), max_swaps * 2);
-        std::partial_sort(cold_cands.begin(), cold_cands.begin() + top_c, cold_cands.end(),
-            [](const auto& a, const auto& b){ return a.first > b.first; });
+        order(cold_cands.data(), cold_cands.size(), top_c, true);
 
         // Fast O(N) top-K coldest victims per precomputed size bucket (no unordered_map, no full sort!)
         std::vector<std::vector<std::pair<float, int>>> b_victims(cap_buckets.size());
@@ -2360,16 +2395,10 @@ struct Qwen4IQEngine {
             v.reserve(slots.size());
             for (int s : slots) v.push_back({exp_ema[slot_owner[s]], s});
             int k_need = std::min((int)v.size(), max_swaps);
-            if (k_need > 0 && k_need < (int)v.size()) {
-                std::nth_element(v.begin(), v.begin() + k_need, v.end(),
-                    [](const auto& a, const auto& b){ return a.first < b.first; });
-                v.resize(k_need);
-            }
-            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
+            if (k_need > 0) order(v.data(), v.size(), k_need, false);
+            v.resize(k_need);
         }
 
-        bool layer_dirty[NUM_LAYERS]{};
-        int swaps = 0;
         const float min_margin = from_prefill ? 0.25f : 0.45f;
         for (int ci = 0; ci < top_c && swaps < max_swaps; ++ci) {
             int c_idx = cold_cands[ci].second;
@@ -2384,6 +2413,7 @@ struct Qwen4IQEngine {
             int h_idx = slot_owner[s];
             if (c_sc < exp_ema[h_idx] + min_margin) continue;
             vi++;
+#endif
 
             size_t bsz = exp_blob_size[c_idx];
             uint8_t* vptr = d_exp_vram + slot_byte_off[s];

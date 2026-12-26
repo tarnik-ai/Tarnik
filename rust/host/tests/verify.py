@@ -52,6 +52,7 @@ def generate(tmp):
 def generate_placement(tmp):
     iq = source("engine_iq.cu")
     fmt = source("model_format_iq.hpp")
+    (tmp / "adapt.inc").write_text(section(iq, "void maybe_adapt_vram_cache(", "void reset_state()"))
     (tmp / "placement_constants.inc").write_text("\n".join([
         section(fmt, "static constexpr int NUM_LAYERS ", "\n"),
         section(fmt, "static constexpr int NUM_EXPERTS ", "\n"),
@@ -81,6 +82,7 @@ def check(tmp):
     generate_placement(tmp)
     placement = build("placement", "rust/host/tests/placement.cpp", link)
     subprocess.run([placement, tmp / "counts.q4ep"], check=True)
+    subprocess.run([build("adapt", "rust/host/tests/adapt.cpp", link)], check=True)
     subprocess.run([sys.executable, "-B", "tools/ple_row_golden.py", "--write-fixtures", tmp / "ple"], check=True)
     subprocess.run([build("ple-load", "rust/host/tests/ple.cpp", link), tmp / "ple"], check=True)
     subprocess.run([build("rows", "rust/host/tests/rows.cpp", link)], check=True)

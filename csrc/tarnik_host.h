@@ -38,6 +38,30 @@ TarnikExpertPlacement tarnik_place_iq_experts(const size_t* aligned, size_t laye
     const uint32_t* counts, uint8_t* resident, size_t total, size_t budget);
 
 #ifdef __linux__
+// IQ cache policy. Each bucket borrows its ascending slot IDs. The callback
+// permutes n entries to order the first keep using the native STL tie order.
+enum { TARNIK_CACHE_MAX_SWAPS = 192 };
+typedef struct TarnikCacheRank { float first; int32_t second; } TarnikCacheRank;
+typedef void (*TarnikCacheOrder)(TarnikCacheRank*, size_t n, size_t keep, bool descending);
+typedef struct TarnikCacheBucket {
+    size_t bytes;
+    const int32_t* slots;
+    size_t count;
+} TarnikCacheBucket;
+typedef struct TarnikCacheSwap { int32_t expert, slot; } TarnikCacheSwap;
+typedef struct TarnikCachePlan {
+    int64_t lookups, hits;
+    int32_t candidates, swaps;
+    TarnikCacheSwap entries[TARNIK_CACHE_MAX_SWAPS];
+} TarnikCachePlan;
+
+// hits, ema, slots and bytes cover total experts. Only ema is writable.
+// A negative swap count reports an error and leaves ema unchanged.
+TarnikCachePlan tarnik_adapt_iq_cache(const int32_t* hits, float* ema, const int32_t* slots,
+    const size_t* bytes, size_t total, const int32_t* owners, size_t nslots,
+    const TarnikCacheBucket* buckets, size_t nbuckets, int32_t limit,
+    float decay, bool prefill, TarnikCacheOrder order);
+
 // Synchronous host-only load into dst_len exclusively writable bytes.
 // Returns NULL on success or a static error string. Discard dst on error.
 const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,

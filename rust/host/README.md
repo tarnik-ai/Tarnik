@@ -18,9 +18,10 @@ bash rust/check.sh
 ```
 
 The comparison builds the real static library and compiles native host code
-with both selections. It checks allocation plans, expert placement, checkpoint
-choices, GGUF and Q4IQ reads, PLE rows, Q4B host copies, CLI parsing and
-generation cancellation. Tests omit checkpoint DMA and substitute CPU storage
+with both selections. It checks allocation plans, initial placement, adaptive
+swaps, checkpoint choices, GGUF and Q4IQ reads, PLE rows, Q4B host copies,
+CLI parsing and generation cancellation. It records synthetic transfer requests
+and checks slot ownership and pointer updates. Tests omit checkpoint DMA and substitute CPU storage
 for Q4B device memory. The optional server-side
 [model preflight](../hostio/README.md) is a separate check.
 
@@ -56,8 +57,12 @@ worker at a time. The installer and release assets still use the native build.
 All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
 
 * Rust plans KV sizes in both engines and initial IQ expert placement with
-  optional Q4EP counts. C++ obtains the memory budget, allocates and frees
-  device memory, runs the DMA streams and handles later adaptive swaps.
+  optional Q4EP counts. It also updates the IQ moving averages and chooses
+  equal-capacity replacements for the hybrid cache. A synchronous callback
+  uses the same standard library ranking operations as the native build so
+  ties at the cutoff follow the same order on a given platform. The swap
+  thresholds and `QWEN4_LOG_CACHE` behavior are unchanged. C++ owns the device
+  budget, allocations, streams, events, slot assignments and pointer mirrors.
 * Both engines validate delta-prompt CRCs in Rust. Native checkpoints on one
   live KV chain share token storage. Rust compares complete 64-token blocks.
   Native code still verifies image identities, draft eligibility and eviction.
