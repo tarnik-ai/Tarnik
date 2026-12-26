@@ -1,5 +1,4 @@
 use super::{Format, ModelFile, PLE_TENSOR, Tensor, ggml, invalid};
-use std::fs;
 use std::io::{Error, Result};
 
 const VOCAB: u64 = 248_320;
@@ -313,14 +312,10 @@ pub fn preflight(args: &[String]) -> Result<()> {
                     }
                 }
                 "--ple-dir" => {
-                    if target.is_some_and(|t| t != Format::Q4B)
-                        || !fs::read_dir(path)?.filter_map(Result::ok).any(|e| {
-                            e.path().extension().is_some_and(|s| s == "safetensors")
-                                && e.path().is_file()
-                        })
-                    {
+                    if target.is_some_and(|t| t != Format::Q4B) {
                         return Err(invalid("expected a Blackwell PLE safetensors directory"));
                     }
+                    super::fp8_ple(path)?;
                 }
                 "--dflash" => ModelFile::open(path)?.draft(target)?,
                 "--cvec" if !path.is_empty() => {

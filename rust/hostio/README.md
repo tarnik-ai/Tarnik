@@ -1,7 +1,7 @@
 # Tarnik host model I/O
 
-This Rust 2024 library uses only the standard library. All file access is
-read-only. No CUDA, Metal, Python or model weights are needed by the library.
+This Rust 2024 library uses the standard library for read-only file I/O
+and Serde for safetensors headers. It requires no CUDA, Metal or Python.
 
 ## Worker integration
 
@@ -14,7 +14,7 @@ optional expert profiles and custom worker commands stay with the caller.
 | --- | --- |
 | `--model` | Qwen4 35B-A3B, 40 layers, PLE metadata arrays and head ranges. A v3 GGUF trunk must supply the 881 expected tensor names with compatible dimensions and conversion types. Q4IQ and Q4B v1 require the native binding names, embedding and output head layouts. Q4IQ expert offsets and strides and the six NVFP4 banks per Q4B layer are checked. |
 | `--ple-gguf` | A separate GGUF v2 or v3 PLE table with 160,003,584 rows and 128 columns in IQ4_NL, Q8_0 or BF16. Backend restrictions still apply. |
-| `--ple-dir` | Blackwell PLE directory containing at least one regular `.safetensors` file. The native loader checks its contents. |
+| `--ple-dir` | NVFP4 safetensors headers with 128 unique FP8 PLE shards in any number of files. Checks F8_E4M3, dimensions 1,250,028 × 128, non-overlap between PLE shards and full in-file extents. |
 | `--dflash`, `--dflash=` | Five DFlash2 layers and selector codebook names in the matching Q4IQ or Q4B family. |
 | `--cvec`, `--mmproj` | Q4IQ control vector names and byte lengths, or a readable GGUF projection container. |
 

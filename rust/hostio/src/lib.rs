@@ -1,9 +1,11 @@
 //! Read-only, little-endian Q4IQ, Q4B and GGUF model I/O.
 #![forbid(unsafe_code)]
 
+mod fp8;
 mod gguf;
 mod preflight;
 
+pub use fp8::{FP8_SHARD_BYTES, Fp8Shard, fp8_ple};
 pub use preflight::preflight;
 
 use std::collections::HashMap;

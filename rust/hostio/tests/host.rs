@@ -344,7 +344,7 @@ fn native_differential() {
             let mut fields = line.split_ascii_whitespace();
             let name = fields.next().unwrap();
             let t = m.tensor(name).unwrap();
-            assert_eq!(t.dtype, fields.next().unwrap().parse().unwrap());
+            assert_eq!(t.dtype, fields.next().unwrap().parse::<u32>().unwrap());
             let len = fields.next().unwrap().parse::<usize>().unwrap();
             assert_eq!(t.nbytes, Some(len as u64));
             let mut expected = vec![0; len];
