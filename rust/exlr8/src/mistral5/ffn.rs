@@ -17,12 +17,12 @@ pub struct FfnInputs<'a> {
     pub shortcut: &'a [f32],
     /// Independently normalized post-mixer FFN input, 3072 values.
     pub hidden: &'a [f32],
-    /// Router [3072, 512] and selection-only bias [512].
+    /// Router [3072, 512] and selection-only bias `[512]`.
     pub router: &'a [f32],
     pub score_bias: &'a [f32],
     /// Latent down projection [3072, 768].
     pub down_proj: &'a [f32],
-    /// RMSNorm gain [768] for the weighted latent output.
+    /// RMSNorm gain `[768]` for the weighted latent output.
     pub routed_norm: &'a [f32],
     /// Latent up projection [768, 3072].
     pub up_proj: &'a [f32],

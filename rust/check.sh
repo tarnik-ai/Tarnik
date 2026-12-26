@@ -28,6 +28,7 @@ export TARNIK_SAMPLE_WORKER="$fixture/sampler"
     cargo test --locked -p tarnik-server --lib -- --ignored --nocapture "${filters[@]}"
     cargo build --release --locked -p tarnik-server
 )
+bash tests/check_exlr8_tiles.sh --cpu-only
 python3 rust/host/tests/verify.py
 python3 -m unittest tests.test_server_parity
 export TARNIK_TEST_SERVER="$CARGO_TARGET_DIR/release/tarnik-server"

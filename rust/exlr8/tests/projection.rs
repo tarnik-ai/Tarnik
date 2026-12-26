@@ -303,14 +303,13 @@ fn projection_parity() -> Result<()> {
         let f = fixture(p, shared, padded, h, i);
         let m = f.manifest.matrix(5, f.expert, p)?;
         let (rows, cols) = m.shape();
-        let (suh, svh) = diagonals(m, p == Down, shared);
-        let book = match m.encoding().codebook() {
+        let mut index = Shard::open(Cursor::new(f.index.bytes()))?;
+        let mut codes = Shard::open(Cursor::new(f.codes.bytes()))?;
+        let packed = m.pack(&mut index, &mut codes)?;
+        let book = match packed.encoding.codebook() {
             Codebook::Mul1F16 => 0,
             Codebook::Pmul1xF16 => 1,
         };
-        // The selected expert is the last one in the synthetic width tensor.
-        let bytes = f.codes.data.len() / if shared { 1 } else { 2 };
-        let stride = bytes / (i / 128);
         let mut probe = Command::new(env::var_os("TARNIK_EXLR8_PROBE").unwrap());
         if gpu {
             probe.arg("--gpu");
@@ -324,19 +323,19 @@ fn projection_parity() -> Result<()> {
         for n in [
             rows,
             cols,
-            stride,
+            packed.unit_stride,
             book,
-            usize::from(m.encoding().twice_k()),
-            usize::from(p == Down),
+            usize::from(packed.encoding.twice_k()),
+            usize::from(packed.projection == Down),
         ] {
             stdin.write_all(&(n as u32).to_le_bytes())?;
         }
-        stdin.write_all(&f.codes.data[f.codes.data.len() - bytes..])?;
+        stdin.write_all(&packed.codes)?;
         for value in f
             .input
             .iter()
-            .copied()
-            .chain(suh.into_iter().chain(svh).map(|x| x as f32))
+            .chain(&packed.input_scale)
+            .chain(&packed.output_scale)
         {
             stdin.write_all(&value.to_le_bytes())?;
         }
@@ -345,7 +344,7 @@ fn projection_parity() -> Result<()> {
         assert!(result.status.success());
         assert_eq!(result.stdout.len(), cols * 4);
         let mut reference = vec![0.; cols];
-        f.run(&mut reference)?;
+        m.matvec(&mut index, &mut codes, &f.input, &mut reference)?;
         let mut max = 0.0f32;
         for (j, (value, expected)) in result
             .stdout
@@ -481,6 +480,36 @@ fn corrupt_headers_ranges_and_data_leave_output_untouched() {
         },
         "shape mismatch",
     );
+}
+
+#[test]
+fn pack_checks_all_units_and_excludes_unverified_padding() -> Result<()> {
+    let mut f = fixture(Projection::Up, false, true, 384, 256);
+    let m = f.manifest.matrix(5, f.expert, f.projection)?;
+    let mut index = Shard::open(Cursor::new(f.index.bytes()))?;
+    let size = m.unit_bytes();
+    let selected = 2 * ALIGN;
+    f.codes.data[selected + size] = 0x7c;
+    let mut source = f.codes.bytes();
+    let mut codes = Shard::open(Cursor::new(&source))?;
+    let packed = m.pack(&mut index, &mut codes)?;
+    assert_eq!(packed.unit_stride, ALIGN);
+    assert_eq!(packed.codes.len(), 2 * ALIGN);
+    for (u, unit) in packed.codes.as_chunks::<ALIGN>().0.iter().enumerate() {
+        assert!(unit[..size]
+            .iter()
+            .enumerate()
+            .all(|(j, &b)| b == pattern(u * size + j)));
+        assert!(unit[size..].iter().all(|&b| b == 0));
+    }
+    let (suh, svh) = diagonals(m, false, false);
+    assert!(packed.input_scale.into_iter().map(f64::from).eq(suh));
+    assert!(packed.output_scale.into_iter().map(f64::from).eq(svh));
+    source[ALIGN + selected + ALIGN + size - 1] ^= 1;
+    let mut corrupt = Shard::open(Cursor::new(source))?;
+    let err = m.pack(&mut index, &mut corrupt).unwrap_err();
+    assert!(err.to_string().contains("checksum mismatch"));
+    Ok(())
 }
 
 #[test]

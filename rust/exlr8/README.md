@@ -10,17 +10,30 @@ This Rust 2021 library decodes one expert projection at a time on CPU. Its input
 
 Use `manifest.matrix(layer, Expert::Routed(id), Projection::Up)?` or select `Expert::Shared`. Its `encoding().tag()` identifies the required width shard. Pass the two opened shards, an input slice and a mutable output slice to `matrix.matvec`. Their lengths must match `matrix.shape()`. Supply files from one verified release. The reader compares a shard's set ID when present. Per-unit checksums do not authenticate a release or cover all metadata.
 
+`Matrix::pack` reads a single verified projection into owned buffers for
+[the native operator](../../csrc/exlr8_projection.cuh). Its `input_scale` and
+`output_scale` map to `suh` and `svh`. It preserves unit strides, zeroes
+padding and discards all output on a checksum or range error. Keep buffers
+alive until any asynchronous copy and kernel finish. The streaming CPU
+multiply uses the same validation and does not allocate a packed projection.
+
 ## Reproduction
 
 With dependencies cached, run these commands from this crate. If integrated in a workspace, use the workspace lockfile.
 
 ```sh
 cargo test --locked --offline --all-targets
-cargo test --locked --offline --release --test projection -- --ignored --nocapture
+cargo test --locked --offline --release --test projection -- --ignored --skip projection_parity --nocapture
+bash ../../tests/check_exlr8_tiles.sh --cpu-only
 cargo run --locked --offline --example inspect -- /path/to/exlr8-manifest-*.json
 ```
 
 Tests compare both complete integer tables and three tile hash prefixes with the [published vectors](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L341-L359). Additional full hashes come from a separate bitstring implementation with the same synthetic byte sequence. A direct f64 matrix product over decoded tiles and explicit Sylvester entries checks five projection cases. The optional timer reports nine warm single-threaded in-memory multiplies after one warmup. It includes integrity checks and scale transforms and excludes shard opening, disk I/O and model inference.
+
+The shell test sends Rust-validated projections to a C++17 CPU probe. With
+no flags it also compiles CUDA objects for SM 80, 86, 89, 90, 100 and 120.
+Only `--gpu` runs on a device. Successful compilation alone establishes
+neither device correctness nor performance.
 
 ## Qwen4-35B-A3B CPU expert block
 

@@ -1,4 +1,4 @@
-use crate::{invalid, unique_map, Expert, Matrix, Projection};
+use crate::{invalid, unique_map, Encoding, Expert, Matrix, Projection};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::{Read, Result, Seek, SeekFrom};
@@ -211,19 +211,61 @@ fn rotate(vector: &mut [f32]) {
     }
 }
 
+/// One checked projection for a caller that needs all units at once.
+/// Scales are signed, expanded to the input and output dimensions.
+/// Padding follows the shard stride but is always filled with zeroes.
+#[derive(Debug)]
+pub struct PackedProjection {
+    pub codes: Vec<u8>,
+    pub unit_stride: usize,
+    pub input_scale: Vec<f32>,
+    pub output_scale: Vec<f32>,
+    pub encoding: Encoding,
+    pub projection: Projection,
+}
+
+struct Prepared {
+    input_scale: Vec<f32>,
+    output_scale: Vec<f32>,
+    start: u64,
+    stride: usize,
+    channels: Vec<u8>,
+    blocks: Vec<u8>,
+    sums: Vec<u8>,
+    name: String,
+}
+
+impl Prepared {
+    fn read_unit<C: Read + Seek>(
+        &self,
+        codes: &mut Shard<C>,
+        u: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        codes
+            .source
+            .seek(SeekFrom::Start(self.start + (u * self.stride) as u64))?;
+        codes.source.read_exact(dst)?;
+        let mut hash = Xxh64::new(0);
+        hash.update(dst);
+        hash.update(&self.channels[u * 256..(u + 1) * 256]);
+        hash.update(&self.blocks);
+        if hash.digest() != u64::from_le_bytes(self.sums.as_chunks::<8>().0[u]) {
+            return Err(invalid(format!(
+                "checksum mismatch for {}, unit {u}",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Matrix<'_> {
-    /// Compute x W. Uses the selected index rows, one compressed unit, and one
-    /// decoded tile at a time. All checks must pass before output is modified.
-    pub fn matvec<I: Read + Seek, C: Read + Seek>(
+    fn prepare<I: Read + Seek, C>(
         &self,
         index: &mut Shard<I>,
-        codes: &mut Shard<C>,
-        input: &[f32],
-        output: &mut [f32],
-    ) -> Result<()> {
-        if (input.len(), output.len()) != self.shape() {
-            return Err(invalid("matvec shape mismatch"));
-        }
+        codes: &Shard<C>,
+    ) -> Result<Prepared> {
         index.header.check_layer(self)?;
         codes.header.check_layer(self)?;
         let (prefix, expert) = match self.expert {
@@ -281,38 +323,87 @@ impl Matrix<'_> {
                 _ => return Err(invalid("expected signs of +/-1")),
             });
         }
-        let mut inner = halves(&channels)?;
-        let (x, y_scale) = if down {
-            (&mut inner, hidden)
+        let inner = halves(&channels)?;
+        let (input_scale, output_scale) = if down {
+            (inner, hidden)
         } else {
-            (&mut hidden, inner)
+            (hidden, inner)
         };
-        for (v, a) in x.iter_mut().zip(input) {
-            *v *= a;
-        }
-        rotate(x);
-        let mut y = vec![0.; output.len()];
-        let mut bytes = vec![0; self.unit_bytes()];
+        let start = start + (expert * units * stride) as u64;
         let locations = locations.as_chunks::<8>().0;
-        let sums = sums.as_chunks::<8>().0;
         for u in 0..units {
             let off = u64::from_le_bytes(locations[2 * u]);
             let len = u64::from_le_bytes(locations[2 * u + 1]);
-            let expected = start + ((expert * units + u) * stride) as u64;
-            if off != expected || len != bytes.len() as u64 || off > i64::MAX as u64 {
+            if off != start + (u * stride) as u64
+                || len != self.unit_bytes() as u64
+                || off > i64::MAX as u64
+            {
                 return Err(invalid(format!("bad index range for {tag}.{p}, unit {u}")));
             }
-            codes.source.seek(SeekFrom::Start(off))?;
-            codes.source.read_exact(&mut bytes)?;
-            let mut hash = Xxh64::new(0);
-            hash.update(&bytes);
-            hash.update(&channels[u * 256..(u + 1) * 256]);
-            hash.update(&blocks);
-            if hash.digest() != u64::from_le_bytes(sums[u]) {
-                return Err(invalid(format!(
-                    "checksum mismatch for {tag}.{p}, unit {u}"
-                )));
-            }
+        }
+        Ok(Prepared {
+            input_scale,
+            output_scale,
+            start,
+            stride,
+            channels,
+            blocks,
+            sums,
+            name: format!("{tag}.{p}"),
+        })
+    }
+
+    /// Read a single expert projection into owned buffers for a native operator.
+    /// No compressed bytes are returned unless every selected unit verifies.
+    pub fn pack<I: Read + Seek, C: Read + Seek>(
+        &self,
+        index: &mut Shard<I>,
+        codes: &mut Shard<C>,
+    ) -> Result<PackedProjection> {
+        let data = self.prepare(index, codes)?;
+        // Header::codes checked the padded span for all experts.
+        let size = data.stride * (self.intermediate / 128);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size)
+            .map_err(std::io::Error::other)?;
+        bytes.resize(size, 0);
+        for (u, unit) in bytes.chunks_exact_mut(data.stride).enumerate() {
+            data.read_unit(codes, u, &mut unit[..self.unit_bytes()])?;
+        }
+        Ok(PackedProjection {
+            codes: bytes,
+            unit_stride: data.stride,
+            input_scale: data.input_scale,
+            output_scale: data.output_scale,
+            encoding: self.encoding,
+            projection: self.projection,
+        })
+    }
+
+    /// Compute x W. Uses the selected index rows, one compressed unit, and one
+    /// decoded tile at a time. All checks must pass before output is modified.
+    pub fn matvec<I: Read + Seek, C: Read + Seek>(
+        &self,
+        index: &mut Shard<I>,
+        codes: &mut Shard<C>,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        if (input.len(), output.len()) != self.shape() {
+            return Err(invalid("matvec shape mismatch"));
+        }
+        let mut data = self.prepare(index, codes)?;
+        let mut x = std::mem::take(&mut data.input_scale);
+        for (v, a) in x.iter_mut().zip(input) {
+            *v *= a;
+        }
+        rotate(&mut x);
+        let down = self.projection == Projection::Down;
+        let mut y = vec![0.; output.len()];
+        let mut bytes = vec![0; self.unit_bytes()];
+        for u in 0..self.intermediate / 128 {
+            data.read_unit(codes, u, &mut bytes)?;
             for (t, raw) in bytes.chunks_exact(self.encoding.tile_bytes()).enumerate() {
                 let tile = self.encoding.decode_tile(raw)?;
                 let (b, r, c) = (t / 64, t / 8 % 8, t % 8);
@@ -327,7 +418,7 @@ impl Matrix<'_> {
             }
         }
         rotate(&mut y);
-        for (v, scale) in y.iter_mut().zip(y_scale) {
+        for (v, scale) in y.iter_mut().zip(data.output_scale) {
             *v *= scale;
             if !v.is_finite() {
                 return Err(invalid("nonfinite matvec result"));
