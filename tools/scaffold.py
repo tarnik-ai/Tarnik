@@ -2454,6 +2454,19 @@ def main() -> None:
     if argv and not argv[0].startswith("-"):
         sub = argv[0].lower()
         rest = argv[1:]
+        if sub == "serve":
+            script = str(repo_root / "tools" / "serve.py")
+            if os.name == "posix":
+                # Keep the PID and the exact script identity checked by "qwen4 stop".
+                os.execv(sys.executable, [sys.executable, script, *rest])
+            import runpy
+            previous = sys.argv
+            try:
+                sys.argv = argv
+                runpy.run_path(script, run_name="__main__")
+            finally:
+                sys.argv = previous
+            return
         if sub == "stop":
             argv = ["--stop", *rest]
         if sub == "status":
@@ -2487,6 +2500,7 @@ def main() -> None:
             "  qwen4                         Launch interactive picker (OpenCode / Browser Chat / API)\n"
             "  qwen4 opencode                Start/reuse daemon and launch OpenCode\n"
             "  qwen4 chat                    Start/reuse daemon and open Browser Chat UI\n"
+            "  qwen4 serve [options]         Run in the foreground (qwen4 serve --help)\n"
             "  qwen4 --phone                 Expose over Tailscale/LAN with Bearer token + QR code\n"
             "  qwen4 connect <tool> [opts]   Preview/write/smoke-check client configs\n"
             "                                (opencode, claude, codex, pi, hermes, openclaude, cline)\n"

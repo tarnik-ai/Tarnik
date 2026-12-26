@@ -1,4 +1,4 @@
-# Tarnik modifications: check CLI compatibility with Windows JSON, consoles and shim paths.
+# Tarnik modifications: check foreground serving, Windows JSON, consoles and shim paths.
 """Verify launcher state and ownership with mocked daemon I/O."""
 import contextlib
 import io
@@ -13,6 +13,18 @@ import unittest
 from unittest.mock import patch
 
 from tools import scaffold
+
+
+class ForegroundTests(unittest.TestCase):
+    def test_serve_delegates_help_and_errors_to_the_server(self):
+        tools = Path(scaffold.__file__).parent
+        for args, code in ((["--help"], 0), (["--port", "bad value"], 2)):
+            with self.subTest(args=args):
+                direct = subprocess.run([sys.executable, tools / "serve.py", *args], capture_output=True, timeout=15)
+                cli = subprocess.run([sys.executable, tools / "scaffold.py", "serve", *args], capture_output=True, timeout=15)
+                self.assertEqual(cli.returncode, code, cli.stderr)
+                self.assertEqual(cli.stdout, direct.stdout)
+                self.assertEqual(cli.stderr, direct.stderr)
 
 
 class LauncherTests(unittest.TestCase):

@@ -117,18 +117,20 @@ class StopDaemonTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                          "Linux pidfd required")
     def test_stop_manual_server_in_shared_process_group(self):
-        root = self.server_file.parent
+        root = self.server_file.parent / "tools"
+        root.mkdir()
+        (root / "scaffold.py").write_bytes(Path(scaffold.__file__).read_bytes())
         (root / "serve.py").write_text(
             "import socket, signal\n"
             "with socket.create_server(('127.0.0.1', 0)) as sock:\n"
             "    print(sock.getsockname()[1], flush=True)\n"
             "    signal.pause()\n", encoding="utf-8")
-        for flags in ([], ["-u"]):
-            with self.subTest(flags=flags):
-                self._check_manual_stop(root, flags)
+        for args in (["./serve.py"], ["-u", "./serve.py"], ["./scaffold.py", "serve"]):
+            with self.subTest(args=args):
+                self._check_manual_stop(root, args)
 
-    def _check_manual_stop(self, root, flags):
-        with subprocess.Popen([sys.executable, *flags, "./serve.py"], cwd=root,
+    def _check_manual_stop(self, root, args):
+        with subprocess.Popen([sys.executable, *args], cwd=root,
                               stdout=subprocess.PIPE, text=True) as server:
             try:
                 port = int(server.stdout.readline())
