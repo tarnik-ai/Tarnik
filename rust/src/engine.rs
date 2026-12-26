@@ -1,0 +1,830 @@
+//! One persistent native --serve-stdin process. See docs/native-stdin.md.
+use std::fmt::{self, Write as _};
+use std::io;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug)]
+pub enum EngineError {
+    InvalidRequest(String),
+    Server(String),
+    Cancelled,
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(s) | Self::Server(s) => f.write_str(s),
+            Self::Cancelled => f.write_str("request cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<io::Error> for EngineError {
+    fn from(err: io::Error) -> Self {
+        Self::Server(format!("engine I/O: {err}"))
+    }
+}
+
+use EngineError::{Cancelled, InvalidRequest, Server};
+
+#[derive(Clone, Debug)]
+pub struct Sampling {
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: usize,
+    pub seed: u64,
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+    pub repetition_penalty: f64,
+    pub min_p: f64,
+}
+
+pub struct Generation<'a> {
+    pub prompt: &'a [u32],
+    pub mode: &'a str,
+    pub max_new: usize,
+    pub stops: &'a [u32],
+    pub sampling: Option<&'a Sampling>,
+    pub history: usize,
+    pub draws: usize,
+    /// Complete IMG/IMG2 records, without line terminators.
+    pub images: &'a [Vec<u8>],
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub completion_tokens: usize,
+    pub prefill_tps: f64,
+    pub decode_tps: f64,
+    pub avg_accept: f64,
+    pub reused: Option<usize>,
+    pub prefilled: Option<usize>,
+    pub prefill_ms: Option<f64>,
+    pub decode_ms: Option<f64>,
+}
+
+fn stats(record: &str) -> Option<Stats> {
+    fn rate(s: &str) -> Option<f64> {
+        s.parse::<f64>().ok().filter(|n| n.is_finite() && *n >= 0.0)
+    }
+    let mut fields = record.split_ascii_whitespace();
+    let mut result = Stats {
+        completion_tokens: fields.next()?.parse().ok()?,
+        prefill_tps: rate(fields.next().unwrap_or("0"))?,
+        decode_tps: rate(fields.next().unwrap_or("0"))?,
+        avg_accept: rate(fields.next().unwrap_or("1"))?,
+        ..Stats::default()
+    };
+    for (key, value) in fields.filter_map(|s| s.split_once('=')) {
+        match key {
+            "reused" => result.reused = value.parse().ok(),
+            "prefilled" => result.prefilled = value.parse().ok(),
+            "prefill_ms" => result.prefill_ms = rate(value),
+            "decode_ms" => result.decode_ms = rate(value),
+            _ => {}
+        }
+    }
+    Some(result)
+}
+
+fn csv(line: &mut String, ids: &[u32]) {
+    if ids.is_empty() {
+        line.push('-');
+        return;
+    }
+    for id in ids {
+        write!(line, "{id},").unwrap();
+    }
+    line.pop();
+}
+
+struct Process {
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    #[cfg(target_os = "linux")]
+    cancel: io::PipeWriter,
+}
+
+#[cfg(target_os = "linux")]
+fn cancel_pipe(cmd: &mut Command) -> io::Result<io::PipeWriter> {
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = io::pipe()?;
+    for fd in [reader.as_raw_fd(), writer.as_raw_fd()] {
+        // SAFETY: both descriptors are live, newly created pipes owned here.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    cmd.env("QWEN4_CANCEL_FD", reader.as_raw_fd().to_string());
+    // SAFETY: only the child clears CLOEXEC. fcntl is async-signal-safe after fork.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(writer)
+}
+
+impl Process {
+    async fn line<'a>(
+        &mut self,
+        buf: &'a mut Vec<u8>,
+        limit: Duration,
+    ) -> Result<&'a str, EngineError> {
+        // read_until preserves already-read bytes when a disconnect wins select!.
+        let mut reader = (&mut self.stdout).take((1 << 20) - buf.len() as u64);
+        timeout(limit, reader.read_until(b'\n', buf))
+            .await
+            .map_err(|_| Server("engine read timed out".into()))??;
+        if !buf.ends_with(b"\n") {
+            return Err(Server(
+                "engine closed or returned an incomplete record".into(),
+            ));
+        }
+        std::str::from_utf8(buf)
+            .map(str::trim)
+            .map_err(|_| Server("invalid engine output".into()))
+    }
+
+    async fn send(&mut self, images: &[Vec<u8>], line: &str) -> io::Result<()> {
+        let stdin = self.child.stdin.as_mut().expect("piped stdin");
+        for image in images {
+            stdin.write_all(image).await?;
+            stdin.write_all(b"\n").await?;
+        }
+        stdin.write_all(line.as_bytes()).await
+    }
+
+    async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+    }
+}
+
+pub struct Worker {
+    cmd: Vec<String>,
+    process: Option<Process>,
+    caps: String,
+    previous: Vec<u32>,
+    request_id: u64,
+    timeout: Duration,
+    pub version: String,
+}
+
+impl Worker {
+    pub async fn spawn(cmd: Vec<String>) -> Result<Self, EngineError> {
+        if cmd.first().is_none_or(String::is_empty) {
+            return Err(Server("missing engine command".into()));
+        }
+        let timeout = std::env::var("QWEN4_ENGINE_READ_TIMEOUT").unwrap_or_else(|_| "1800".into());
+        let timeout = timeout
+            .parse()
+            .ok()
+            .and_then(|n| Duration::try_from_secs_f64(n).ok())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| {
+                Server("QWEN4_ENGINE_READ_TIMEOUT must be finite and positive".into())
+            })?;
+        let mut worker = Self {
+            cmd,
+            process: None,
+            timeout,
+            request_id: 0,
+            caps: String::new(),
+            version: String::new(),
+            previous: Vec::new(),
+        };
+        worker.start().await?;
+        Ok(worker)
+    }
+
+    async fn start(&mut self) -> Result<(), EngineError> {
+        self.previous.clear();
+        self.caps.clear();
+        self.version.clear();
+        let mut cmd = Command::new(&self.cmd[0]);
+        cmd.args(&self.cmd[1..])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .env_remove("QWEN4_API_KEY")
+            .env_remove("QWEN4_CANCEL_FD");
+        #[cfg(target_os = "linux")]
+        let cancel = cancel_pipe(&mut cmd)?;
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+        let mut process = Process {
+            stdout: BufReader::new(child.stdout.take().expect("piped stdout")),
+            child,
+            #[cfg(target_os = "linux")]
+            cancel,
+        };
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let line = process.line(&mut buf, self.timeout).await?;
+            if line == "READY" {
+                self.process = Some(process);
+                return Ok(());
+            }
+            if let Some(version) = line.strip_prefix("version:") {
+                self.version = version.trim().to_owned();
+            } else if let Some(caps) = line.strip_prefix("CAPS ") {
+                self.caps = caps.to_owned();
+            }
+        }
+    }
+
+    pub async fn stop(&mut self) {
+        if let Some(mut p) = self.process.take() {
+            let quit = async {
+                p.send(&[], "QUIT\n").await?;
+                p.child.wait().await
+            };
+            if !matches!(timeout(Duration::from_secs(5), quit).await, Ok(Ok(_))) {
+                p.kill().await;
+            }
+        }
+    }
+
+    fn has(&self, capability: &str) -> bool {
+        self.caps
+            .split_ascii_whitespace()
+            .any(|cap| cap == capability)
+    }
+
+    pub fn supports_history(&self) -> bool {
+        self.has("sample_penalties") && self.has("sample_history")
+    }
+
+    pub fn supports_rng_resume(&self) -> bool {
+        self.supports_history() && self.has("sample_rng_resume")
+    }
+
+    fn tagged(&self) -> bool {
+        cfg!(target_os = "linux") && self.has("cancel_id")
+    }
+
+    fn signal(&self, process: &mut Process) {
+        #[cfg(target_os = "linux")]
+        if self.tagged() {
+            use std::io::Write;
+            let _ = process
+                .cancel
+                .write_all(format!("{}\n", self.request_id).as_bytes());
+            return;
+        }
+        #[cfg(unix)]
+        if self.has("cancel_sigusr1")
+            && let Some(pid) = process.child.id()
+        {
+            // SAFETY: this unreaped child explicitly advertised SIGUSR1 cancellation.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGUSR1);
+            }
+        }
+    }
+
+    fn command(
+        &mut self,
+        r: &Generation<'_>,
+        prefix: usize,
+    ) -> Result<(String, bool), EngineError> {
+        if r.prompt.is_empty()
+            || r.max_new == 0
+            || r.max_new > i32::MAX as usize
+            || !matches!(r.mode, "nospec" | "dflash2" | "hybrid")
+            || r.history > r.prompt.len()
+            || r.draws > r.history
+            || r.draws > 1_048_576
+            || r.images.iter().any(|image| {
+                !(image.starts_with(b"IMG ") || image.starts_with(b"IMG2 "))
+                    || image.contains(&b'\n')
+                    || image.contains(&b'\r')
+            })
+        {
+            return Err(InvalidRequest("invalid generation request".into()));
+        }
+        let mut line = String::new();
+        if self.tagged() {
+            self.request_id += 1;
+            write!(line, "REQ {} ", self.request_id).unwrap();
+        }
+        line.push_str(if prefix == 0 { "GEN" } else { "GEN_D" });
+        let mut resume = false;
+        if let Some(s) = r.sampling {
+            resume = self.supports_rng_resume() && (s.temperature > 0.0 || r.draws > 0);
+            let output_penalty = s.presence_penalty != 0.0 || s.frequency_penalty != 0.0;
+            let history = resume || (r.history > 0 && output_penalty);
+            let penalties =
+                history || output_penalty || s.repetition_penalty != 1.0 || s.min_p != 0.0;
+            if r.draws > 0 && !resume {
+                return Err(Server("engine requires sample_rng_resume".into()));
+            }
+            if history && !self.supports_history() {
+                return Err(Server("engine requires sample_history".into()));
+            }
+            if penalties && !self.has("sample_penalties") {
+                return Err(InvalidRequest(
+                    "engine does not support sampling penalties".into(),
+                ));
+            }
+            line.push_str(if prefix == 0 { "_S" } else { "S" });
+            if penalties {
+                line.push('P');
+            }
+            if history {
+                line.push('C');
+            }
+            if resume {
+                line.push('R');
+            }
+            // Six significant digits, matching the Python server's native float precision.
+            write!(
+                line,
+                " {} {} {:.5e} {:.5e} {} {}",
+                r.mode, r.max_new, s.temperature, s.top_p, s.top_k, s.seed
+            )
+            .unwrap();
+            if penalties {
+                write!(
+                    line,
+                    " {:.5e} {:.5e} {:.5e} {:.5e}",
+                    s.presence_penalty, s.frequency_penalty, s.repetition_penalty, s.min_p
+                )
+                .unwrap();
+            }
+            if history {
+                write!(line, " {}", r.history).unwrap();
+            }
+            if resume {
+                write!(line, " {}", r.draws).unwrap();
+            }
+        } else {
+            if r.draws != 0 {
+                return Err(InvalidRequest("draw offset without sampling".into()));
+            }
+            write!(line, " {} {}", r.mode, r.max_new).unwrap();
+        }
+        line.push(' ');
+        csv(&mut line, r.stops);
+        line.push(' ');
+        if prefix > 0 {
+            let mut crc = crc32fast::Hasher::new();
+            for &id in &r.prompt[..prefix] {
+                crc.update(&u64::from(id).to_le_bytes());
+            }
+            write!(line, "{prefix} {:08x} ", crc.finalize()).unwrap();
+        }
+        csv(&mut line, &r.prompt[prefix..]);
+        line.push('\n');
+        Ok((line, resume))
+    }
+
+    pub async fn generate<F: Future<Output = bool> + Send>(
+        &mut self,
+        request: Generation<'_>,
+        cancel: &CancellationToken,
+        mut on_token: impl FnMut(u32, bool) -> F + Send,
+    ) -> Result<Stats, EngineError> {
+        let mut retry_pipe = true;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(Cancelled);
+            }
+            if let Some(p) = &mut self.process
+                && p.child.try_wait()?.is_some()
+            {
+                self.process = None;
+            }
+            if self.process.is_none() {
+                self.start().await?;
+            }
+            let mut prefix = 0;
+            if request.images.is_empty() && self.previous.len() >= 64 {
+                prefix = self
+                    .previous
+                    .iter()
+                    .zip(request.prompt)
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                if prefix < 64 {
+                    prefix = 0;
+                }
+            }
+            let (line, resume) = self.command(&request, prefix)?;
+            // A dropped request future must never put a half-read pipe back in circulation.
+            let mut process = self.process.take().expect("started worker");
+            self.previous.clear();
+            let sent = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Cancelled),
+                sent = timeout(self.timeout, process.send(request.images, &line)) =>
+                    sent.map_err(|_| Server("engine write timed out".into()))?,
+            };
+            if let Err(err) = sent {
+                process.kill().await;
+                if retry_pipe && err.kind() == io::ErrorKind::BrokenPipe {
+                    retry_pipe = false;
+                    continue;
+                }
+                return Err(err.into());
+            }
+            if self.has("delta_prompt") {
+                self.previous.extend_from_slice(request.prompt);
+            }
+            let result = self
+                .receive(&mut process, request.max_new, resume, cancel, &mut on_token)
+                .await;
+            if result.is_err() {
+                self.previous.clear();
+            }
+            // An IMG error can leave the subsequent GEN response queued behind it.
+            if matches!(result, Err(Server(_)))
+                || (!request.images.is_empty() && matches!(result, Err(InvalidRequest(_))))
+            {
+                process.kill().await;
+            } else {
+                self.process = Some(process);
+            }
+            if prefix > 0 && matches!(&result, Err(InvalidRequest(e)) if e == "prefix_mismatch") {
+                continue;
+            }
+            return result;
+        }
+    }
+
+    async fn receive<F: Future<Output = bool> + Send>(
+        &mut self,
+        process: &mut Process,
+        max_new: usize,
+        resume: bool,
+        cancel: &CancellationToken,
+        on_token: &mut (impl FnMut(u32, bool) -> F + Send),
+    ) -> Result<Stats, EngineError> {
+        let mut buf = Vec::new();
+        let mut count = 0;
+        let mut draining = false;
+        let mut diagnostic = None;
+        loop {
+            buf.clear();
+            let line = tokio::select! {
+                biased;
+                _ = cancel.cancelled(), if !draining => {
+                    draining = true;
+                    self.signal(process);
+                    process.line(&mut buf, self.timeout).await?
+                }
+                line = process.line(&mut buf, self.timeout) => line?,
+            };
+            let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
+            if draining {
+                match kind {
+                    "CANCEL_STATS" if self.tagged() => {
+                        if let Some((id, values)) = rest.split_once(' ')
+                            && id.parse().ok() == Some(self.request_id)
+                        {
+                            diagnostic = stats(values);
+                        }
+                        continue;
+                    }
+                    "CANCELLED" if self.tagged() && rest.parse().ok() == Some(self.request_id) => {}
+                    "DONE" => diagnostic = stats(rest),
+                    "ERR" => {}
+                    _ => continue,
+                }
+                self.previous.clear();
+                if cancel.is_cancelled() {
+                    return Err(Cancelled);
+                }
+                // Speculative overshoot is not timed output for the accepted prefix.
+                return Ok(diagnostic
+                    .filter(|s| s.completion_tokens == count)
+                    .unwrap_or(Stats {
+                        completion_tokens: count,
+                        ..Stats::default()
+                    }));
+            }
+            match kind {
+                "DONE" => {
+                    return stats(rest)
+                        .filter(|s| s.completion_tokens == count)
+                        .ok_or_else(|| Server("invalid engine DONE record".into()));
+                }
+                "ERR" if count == 0 => return Err(InvalidRequest(rest.to_owned())),
+                "ERR" => return Err(Server("engine error after generation began".into())),
+                "CANCELLED" if self.tagged() && rest.parse().ok() == Some(self.request_id) => {
+                    return Err(Cancelled);
+                }
+                "T" | "TR" => {
+                    let bad = || Server("invalid engine token record or draw mask".into());
+                    let (mask, ids) = match (kind, resume) {
+                        ("TR", true) => rest.split_once(' ').ok_or_else(bad)?,
+                        ("T", false) => ("", rest),
+                        _ => return Err(bad()),
+                    };
+                    let ids = ids
+                        .split(',')
+                        .map(str::parse::<u32>)
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|_| bad())?;
+                    if resume
+                        && (mask.len() != ids.len()
+                            || !mask.bytes().all(|b| b == b'0' || b == b'1'))
+                    {
+                        return Err(bad());
+                    }
+                    for (index, id) in ids.into_iter().enumerate() {
+                        let drew = resume && mask.as_bytes()[index] == b'1';
+                        let keep = if count < max_new {
+                            count += 1;
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => false,
+                                keep = on_token(id, drew) => keep,
+                            }
+                        } else {
+                            false
+                        };
+                        if !keep {
+                            self.signal(process);
+                            draining = true;
+                            break;
+                        }
+                    }
+                }
+                _ => {} // Native diagnostics may share stdout.
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::ready;
+
+    fn request(prompt: &[u32]) -> Generation<'_> {
+        Generation {
+            prompt,
+            mode: "nospec",
+            max_new: 8,
+            stops: &[],
+            sampling: None,
+            history: 0,
+            draws: 0,
+            images: &[],
+        }
+    }
+
+    async fn fixture(script: &str) -> Worker {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let mut worker = Worker::spawn(
+            [python, "-I", "-S", "-u", "-c", script]
+                .map(str::to_owned)
+                .into(),
+        )
+        .await
+        .unwrap();
+        worker.timeout = Duration::from_secs(3);
+        worker
+    }
+
+    #[tokio::test]
+    async fn sampling_delta_retry_preserves_history_seed_and_draws() {
+        let mut worker = fixture(
+            r#"
+import os, struct, zlib
+assert 'QWEN4_API_KEY' not in os.environ
+print('version: fixture')
+print('CAPS delta_prompt sample_penalties sample_history sample_rng_resume')
+print('READY')
+first = input().split()
+assert first[0] == 'GEN_SPCR' and first[11:14] == ['0', '0', '-']
+print('TR 01 65,66\nDONE 2 100 10 1 reused=0 prefilled=70 prefill_ms=2.5 decode_ms=1')
+delta = input().split()
+assert delta[0] == 'GEN_DSPCR' and delta[11:15] == ['2', '1', '-', '70']
+assert int(delta[15],16) == zlib.crc32(struct.pack('<70q', *([42]*70)))
+assert delta[-1] == '65,66'
+print('ERR prefix_mismatch')
+retry = input().split()
+assert retry[0] == 'GEN_SPCR' and retry[1:14] == delta[1:14]
+assert retry[-1] == first[-1] + ',65,66'
+print('TR 1 67\nDONE 1')
+assert input() == 'QUIT'
+"#,
+        )
+        .await;
+        assert_eq!(worker.version, "fixture");
+        assert!(worker.supports_rng_resume());
+        let sampling = Sampling {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 20,
+            seed: u64::MAX,
+            presence_penalty: 0.5,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            min_p: 0.0,
+        };
+        let mut prompt = vec![42; 70];
+        let mut got = Vec::new();
+        for (history, draws) in [(0, 0), (2, 1)] {
+            let req = Generation {
+                history,
+                draws,
+                sampling: Some(&sampling),
+                ..request(&prompt)
+            };
+            let stats = worker
+                .generate(req, &CancellationToken::new(), |id, drew| {
+                    got.push((id, drew));
+                    ready(true)
+                })
+                .await
+                .unwrap();
+            if history == 0 {
+                assert_eq!(stats.prefill_ms, Some(2.5));
+                assert_eq!(stats.prefilled, Some(70));
+                prompt.extend([65, 66]);
+            }
+        }
+        assert_eq!(got, [(65, false), (66, true), (67, true)]);
+        worker.stop().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_and_disconnect_drain_matching_id_before_reuse() {
+        let mut worker = fixture(
+            r#"
+import os, select
+fd = int(os.environ['QWEN4_CANCEL_FD'])
+assert not os.get_blocking(fd)
+print('CAPS cancel_id delta_prompt\nREADY')
+for n in (1,2):
+    assert input().startswith(f'REQ {n} GEN nospec ')
+    print('T 1,2')
+    assert select.select([fd],[],[],2)[0] and os.read(fd,100) == f'{n}\n'.encode()
+    print('CANCELLED 99\nT 99')
+    print(f'CANCEL_STATS {n} 2 100 10 1\nCANCELLED {n}')
+assert input() == 'IMG synthetic'
+assert input().startswith('REQ 3 GEN nospec ')
+print('T 7\nDONE 1')
+assert input() == 'QUIT'
+"#,
+        )
+        .await;
+        let token = CancellationToken::new();
+        let stats = worker
+            .generate(request(&[42; 70]), &token, |_, _| ready(false))
+            .await
+            .unwrap();
+        assert_eq!(stats.completion_tokens, 1);
+        assert_eq!(stats.decode_tps, 0.0);
+        let result = worker
+            .generate(request(&[42; 70]), &token, |_, _| {
+                token.cancel();
+                std::future::pending()
+            })
+            .await;
+        assert!(matches!(result, Err(Cancelled)));
+        let req = Generation {
+            images: &[b"IMG synthetic".to_vec()],
+            ..request(&[42; 70])
+        };
+        worker
+            .generate(req, &CancellationToken::new(), |id, _| {
+                assert_eq!(id, 7);
+                ready(true)
+            })
+            .await
+            .unwrap();
+        worker.stop().await;
+    }
+
+    #[tokio::test]
+    async fn partial_timeout_and_malformed_output_restart_cleanly() {
+        let mut worker = fixture(
+            r#"
+import sys, time
+print('READY')
+for cmd in sys.stdin:
+    if cmd == 'QUIT\n': break
+    if cmd.endswith(' 1\n'):
+        print('T 4',end='')
+        time.sleep(10)
+    elif cmd.endswith(' 2\n'): print('TR 101 8\nDONE 1')
+    elif cmd.endswith(' 3\n'): print('ERR missing_dflash')
+    else: print('T 4\nDONE 1')
+"#,
+        )
+        .await;
+        let cancel = CancellationToken::new();
+        worker.timeout = Duration::from_millis(150);
+        for prompt in [1, 2, 3, 4] {
+            let result = worker
+                .generate(request(&[prompt]), &cancel, |_, _| ready(true))
+                .await;
+            match prompt {
+                1 | 2 => assert!(matches!(result, Err(Server(_)))),
+                3 => assert!(matches!(result, Err(InvalidRequest(_)))),
+                _ => assert_eq!(result.unwrap().completion_tokens, 1),
+            }
+            assert_eq!(worker.process.is_some(), prompt >= 3);
+            worker.timeout = Duration::from_secs(3);
+        }
+        worker.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "set TARNIK_SAMPLE_WORKER to the compiled tests/sample_stream_fixture.cpp"]
+    async fn cpp_sample_stream() {
+        async fn generate(
+            worker: &mut Worker,
+            prompt_len: usize,
+            seed: u64,
+            sizes: &[usize],
+        ) -> Vec<u32> {
+            let sampling = Sampling {
+                temperature: 1.0,
+                top_p: 0.95,
+                top_k: 20,
+                seed,
+                presence_penalty: 0.5,
+                frequency_penalty: 0.0,
+                repetition_penalty: 1.0,
+                min_p: 0.0,
+            };
+            let mut prompt = vec![42; prompt_len];
+            let mut draws = 0;
+            for &max_new in sizes {
+                let mut ids = Vec::new();
+                let req = Generation {
+                    sampling: Some(&sampling),
+                    max_new,
+                    draws,
+                    history: prompt.len() - prompt_len,
+                    ..request(&prompt)
+                };
+                let stats = worker
+                    .generate(req, &CancellationToken::new(), |id, drew| {
+                        draws += drew as usize;
+                        ids.push(id);
+                        ready(true)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(stats.completion_tokens, max_new);
+                prompt.extend(ids);
+            }
+            prompt[prompt_len..].to_vec()
+        }
+
+        let binary = std::env::var("TARNIK_SAMPLE_WORKER").expect("missing TARNIK_SAMPLE_WORKER");
+        let mut worker = Worker::spawn(vec![binary]).await.unwrap();
+        assert!(worker.supports_rng_resume());
+        worker.timeout = Duration::from_secs(3);
+        for n in [1, 63, 64, 70, 8192, 32768] {
+            for seed in [0, 42, u64::MAX, (-42i64) as u64] {
+                let expected = generate(&mut worker, n, seed, &[100]).await;
+                for split in [1, 2, 9, 19, 50, 99] {
+                    assert_eq!(
+                        expected,
+                        generate(&mut worker, n, seed, &[split, 100 - split]).await
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let expected = generate(&mut worker, 70, 42, &[100]).await;
+            for _ in 0..30 {
+                let token = CancellationToken::new();
+                let timer = token.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    timer.cancel();
+                });
+                let result = worker
+                    .generate(request(&[88; 70]), &token, |_, _| async {
+                        panic!("cancelled prefill emitted a token")
+                    })
+                    .await;
+                assert!(matches!(result, Err(Cancelled)));
+                assert_eq!(expected, generate(&mut worker, 70, 42, &[9, 91]).await);
+            }
+        }
+        worker.stop().await;
+    }
+}

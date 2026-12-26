@@ -1,0 +1,19 @@
+[package]
+name = "tarnik-server"
+version = "0.5.1-rc.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+crc32fast = "1"
+minijinja = { version = "2", features = ["preserve_order"] }
+regex = "1"
+serde = "1"
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
