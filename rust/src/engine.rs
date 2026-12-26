@@ -173,6 +173,7 @@ impl Process {
 
 pub struct Worker {
     cmd: Vec<String>,
+    device: Option<String>,
     process: Option<Process>,
     caps: String,
     previous: Vec<u32>,
@@ -183,6 +184,10 @@ pub struct Worker {
 
 impl Worker {
     pub async fn spawn(cmd: Vec<String>) -> Result<Self, EngineError> {
+        Self::spawn_on(cmd, None).await
+    }
+
+    pub async fn spawn_on(cmd: Vec<String>, device: Option<String>) -> Result<Self, EngineError> {
         if cmd.first().is_none_or(String::is_empty) {
             return Err(Server("missing engine command".into()));
         }
@@ -197,6 +202,7 @@ impl Worker {
             })?;
         let mut worker = Self {
             cmd,
+            device,
             process: None,
             timeout,
             request_id: 0,
@@ -213,6 +219,11 @@ impl Worker {
         self.caps.clear();
         self.version.clear();
         let mut cmd = Command::new(&self.cmd[0]);
+        if let Some(index) = &self.device {
+            cmd.env("CUDA_VISIBLE_DEVICES", index);
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
         cmd.args(&self.cmd[1..])
             .kill_on_drop(true)
             .stdin(Stdio::piped())
