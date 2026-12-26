@@ -149,6 +149,39 @@ SHA256, the selected IDs and scores. It rereads weights for every token.
 Tests use synthetic data. Real weights, quality, vision, speculative decoding
 and accelerator execution remain unverified for this path.
 
+### Connect the Qwen4 CPU reference to the shared server
+
+This optional worker keeps the model files open across requests. It handles
+greedy, text-only `GEN nospec` and `QUIT` on stdin. Every generation starts
+with an empty prefix. It uses the same 16-token context reserve as the CUDA
+worker. Sampling, draft decoding, prefix reuse, media and in-flight cancel
+acknowledgements are unavailable. The server may recycle the child on an
+interrupted request. A single request can take minutes on CPU.
+
+From the repository root, set `MODEL` as above and set `TOKENIZER` to
+the matching local Qwen4 directory with `tokenizer.json` and
+`chat_template.jinja`. Run the [shared server](../README.md) in the foreground.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --offline --release -p tarnik-server
+cargo build --manifest-path rust/Cargo.toml --locked --offline --release -p tarnik-exlr8 --example qwen4_text
+worker="$PWD/rust/target/release/examples/qwen4_text"
+rust/target/release/tarnik-server --host 127.0.0.1 --port 18080 \
+  --model-id qwen4-exlr8-cpu --tokenizer "$TOKENIZER" --mode nospec \
+  --no-sampling --reasoning-effort off --prefix-cache-slots 0 \
+  --engine-cmd "\"$worker\" \"$MODEL\" --serve-stdin --max-seq 256"
+```
+
+In another terminal, check the engine version and send a one-token probe.
+The example uses a short context and generation limit to bound CPU work.
+
+```sh
+curl -fsS http://127.0.0.1:18080/version
+curl -fsS http://127.0.0.1:18080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"off","temperature":0,"max_tokens":1}'
+```
+
 ## Mistral 5 Nano metadata and CPU routing
 
 `mistral5::Layout::from_params` checks selected text architecture fields in

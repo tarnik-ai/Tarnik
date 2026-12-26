@@ -77,6 +77,9 @@ The two servers use the same local file layout. No model conversion is required.
   The offline suite verifies request validation and synthetic HTML responses.
   It does not test the live service.
 
+For a CPU-only model run, the [Qwen4 EXLR8 example](exlr8/README.md#connect-the-qwen4-cpu-reference-to-the-shared-server)
+provides an optional greedy worker for a verified local v3-32g directory.
+
 ## Reproduce on Linux without a GPU
 
 Use Bash, a C++17 compiler, Python 3, Rustfmt and Clippy. The first command

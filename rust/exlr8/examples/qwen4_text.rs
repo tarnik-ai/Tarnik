@@ -1,5 +1,7 @@
 //! Offline greedy Qwen4 check. Input is a JSON array of token IDs on stdin.
 mod greedy;
+#[path = "qwen4/worker.rs"]
+mod worker;
 use clap::Parser;
 use sha2::{Digest, Sha256};
 use std::{
@@ -12,10 +14,19 @@ use tarnik_exlr8::{
 };
 
 #[derive(Parser)]
-#[command(about = "Qwen4 v3-32g CPU reference. Read a JSON array of token IDs on stdin.")]
+#[command(
+    version,
+    about = "Qwen4 v3-32g CPU reference. Read a JSON array of token IDs on stdin."
+)]
 struct Args {
     /// Local directory with config.json, manifests/, dense/, ple/ and experts/
     root: PathBuf,
+    /// Serve independent greedy GEN nospec requests over stdin
+    #[arg(long, conflicts_with_all = ["max_new_tokens", "logits_out"])]
+    serve_stdin: bool,
+    /// Worker context including the 16-token native reserve
+    #[arg(long, requires = "serve_stdin", default_value_t=65536, value_parser=clap::value_parser!(u32).range(18..=MAX_CONTEXT as i64))]
+    max_seq: u32,
     #[command(flatten)]
     decode: greedy::Decode,
 }
@@ -52,6 +63,9 @@ fn open(root: &Path) -> io::Result<Qwen4> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if args.serve_stdin {
+        return Ok(worker::serve(open(&args.root)?, args.max_seq as usize)?);
+    }
     let ids: Vec<u32> = serde_json::from_reader(io::stdin().lock())?;
     if ids.is_empty()
         || ids.iter().any(|&id| id as usize >= VOCAB)
@@ -72,6 +86,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_needs_room_for_an_input_and_a_generated_token() {
+        let command = ["worker", "root", "--serve-stdin", "--max-seq"];
+        assert!(Args::try_parse_from(command.into_iter().chain(["17"])).is_err());
+        assert!(Args::try_parse_from(command.into_iter().chain(["18"])).is_ok());
+        assert!(Args::try_parse_from(["worker", "root", "--max-seq", "18"]).is_err());
+        assert!(
+            Args::try_parse_from(["worker", "root", "--serve-stdin", "--logits-out", "out"])
+                .is_err()
+        );
+    }
 
     #[test]
     #[ignore = "requires an explicitly supplied local Qwen4 v3-32g release"]

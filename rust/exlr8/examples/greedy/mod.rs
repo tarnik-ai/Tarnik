@@ -16,7 +16,7 @@ pub struct Decode {
     logits_out: Option<PathBuf>,
 }
 
-fn greedy(logits: &[f32]) -> usize {
+pub fn greedy(logits: &[f32]) -> usize {
     (1..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
 }
 
