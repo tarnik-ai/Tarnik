@@ -24,17 +24,19 @@ impl Codebook {
     }
 
     fn integers(self, state: u32) -> [i16; 2] {
-        let product = |factor| {
-            let [a, b, c, d] = state.wrapping_mul(factor).to_le_bytes().map(i16::from);
-            (a + b, c + d)
+        // Sum adjacent bytes in two independent 16-bit lanes. Even after
+        // combining products each sum is at most 1020, so no carry crosses lanes.
+        let pairs = |factor| {
+            let x = state.wrapping_mul(factor);
+            (x & 0x00ff_00ff) + ((x >> 8) & 0x00ff_00ff)
         };
         let factors = self.multipliers();
-        let (lo, hi) = product(factors[0]);
+        let a = pairs(factors[0]);
         match self {
-            Self::Mul1F16 => [lo + hi - 510, 0],
+            Self::Mul1F16 => [a as i16 + (a >> 16) as i16 - 510, 0],
             Self::Pmul1xF16 => {
-                let (lo2, hi2) = product(factors[1]);
-                [lo + hi2 - 510, hi + lo2 - 510]
+                let sums = a + pairs(factors[1]).rotate_left(16);
+                [sums as i16 - 510, (sums >> 16) as i16 - 510]
             }
         }
     }
@@ -77,10 +79,22 @@ impl Encoding {
         if raw.len() != self.tile_bytes() {
             return Err(invalid("wrong EXLR8 tile byte count"));
         }
+        // The stream-to-matrix permutation is identical at every width.
+        const POSITION: [u8; 256] = {
+            let mut map = [0; 256];
+            let mut j = 0;
+            while j < 256 {
+                let row = ((j >> 2) & 6) + (j & 1) + ((j & 2) << 2);
+                let col = (j >> 5) + ((j & 4) << 1);
+                map[j] = (16 * row + col) as u8;
+                j += 1;
+            }
+            map
+        };
         const C: f32 = 887.0 / 131_072.0; // IEEE binary16 0x1EEE
-        let (step, mask, count) = match self.book {
-            Codebook::Mul1F16 => (self.twice_k / 2, 0xffff, 1),
-            Codebook::Pmul1xF16 => (self.twice_k, 0xfffff, 2),
+        let (step, mask) = match self.book {
+            Codebook::Mul1F16 => (self.twice_k / 2, 0xffff),
+            Codebook::Pmul1xF16 => (self.twice_k, 0xfffff),
         };
         // A little-endian u32 read MSB first is a pair of swapped LE u16 words.
         // Seed with the last word for the windows that straddle the ring boundary.
@@ -94,10 +108,13 @@ impl Encoding {
             window = (window << 32) | word(bytes);
             while end <= 32 {
                 let state = (window >> (32 - end)) as u32 & mask;
-                for &value in &self.book.integers(state)[..count] {
-                    let row = ((j >> 2) & 6) + (j & 1) + ((j & 2) << 2);
-                    let col = (j >> 5) + ((j & 4) << 1);
-                    tile[16 * row + col] = f32::from(value) * C;
+                let [a, b] = self.book.integers(state);
+                let idx = usize::from(POSITION[j]);
+                tile[idx] = f32::from(a) * C;
+                j += 1;
+                if self.book == Codebook::Pmul1xF16 {
+                    // The paired code starts at even j. Only row bit 0 changes.
+                    tile[idx + 16] = f32::from(b) * C;
                     j += 1;
                 }
                 end += step;
