@@ -802,9 +802,23 @@ def find_free_port(host: str, start_port: int) -> int:
     return start_port
 
 
-def _is_pid_alive(pid: int) -> bool:
+def _is_pid_alive(pid: int) -> Optional[bool]:
+    """Return None when Windows denies the probe. Only False permits cleanup."""
     if pid <= 0:
         return False
+    if os.name == "nt":
+        # os.kill(pid, 0) terminates the process on Windows.
+        import _winapi
+        if pid > 0xFFFFFFFF:
+            return None
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, pid)
+            try:
+                return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+            finally:
+                _winapi.CloseHandle(handle)
+        except OSError as exc:
+            return False if getattr(exc, "winerror", None) == 87 else None  # ERROR_INVALID_PARAMETER
     try:
         os.kill(pid, 0)
         return True
@@ -885,7 +899,7 @@ def stop_daemon(*, allow_manual: bool = False, port_override: Optional[int] = No
             if not leader:
                 print(f"Refusing to stop PID {pid}: not a process-group leader; state unchanged.")
                 return False
-    elif not pid or not _is_pid_alive(pid):
+    elif not pid or _is_pid_alive(pid) is False:
         SERVER_FILE.unlink(missing_ok=True)
         print("No running qwen4_fast server daemon found.")
         return True
@@ -908,7 +922,7 @@ def stop_daemon(*, allow_manual: bool = False, port_override: Optional[int] = No
         print(f"Warning while stopping PID {pid}: {e} (state preserved; not stopped)")
         return False
     for _ in range(10):
-        if not _is_pid_alive(pid):
+        if _is_pid_alive(pid) is False:
             break
         time.sleep(0.1)
     else:

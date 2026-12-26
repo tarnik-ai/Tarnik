@@ -1,3 +1,4 @@
+# Tarnik modifications: verify Windows process probes never signal a PID.
 import contextlib
 import io
 import json
@@ -8,9 +9,40 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from tools import scaffold
+
+
+class WindowsProbeTests(unittest.TestCase):
+    def test_waits_without_signalling_and_releases_handle(self):
+        win = Mock(SYNCHRONIZE=0x100000, WAIT_TIMEOUT=258, WAIT_OBJECT_0=0)
+        with patch.dict(sys.modules, _winapi=win), patch.object(scaffold, "os") as windows:
+            windows.name = "nt"
+            for result, alive in ((win.WAIT_TIMEOUT, True), (win.WAIT_OBJECT_0, False)):
+                win.reset_mock()
+                win.WaitForSingleObject.return_value = result
+                self.assertIs(scaffold._is_pid_alive(123), alive)
+                win.OpenProcess.assert_called_once_with(win.SYNCHRONIZE, False, 123)
+                handle = win.OpenProcess.return_value
+                win.WaitForSingleObject.assert_called_once_with(handle, 0)
+                win.CloseHandle.assert_called_once_with(handle)
+            windows.kill.assert_not_called()
+
+    def test_unavailable_health_clears_only_confirmed_missing_process(self):
+        win = Mock()
+        with patch.dict(sys.modules, _winapi=win), patch.object(scaffold, "os") as windows, \
+             patch.object(scaffold, "SERVER_FILE") as record, patch.object(scaffold, "_load_json", return_value={"pid": 123}), \
+             patch.object(scaffold, "probe_qwen4_health", return_value=("free", {})), patch.object(scaffold.subprocess, "run") as run:
+            windows.name = "nt"
+            for code in (5, 87):
+                error = OSError()
+                error.winerror = code
+                win.OpenProcess.side_effect = error
+                self.assertEqual(scaffold.stop_daemon(), code == 87)
+                self.assertEqual(record.unlink.called, code == 87)
+            windows.kill.assert_not_called()
+            run.assert_not_called()
 
 
 @unittest.skipUnless(hasattr(os, "killpg"), "Unix killpg required")
