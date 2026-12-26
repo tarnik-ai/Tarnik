@@ -256,7 +256,10 @@ mod tests {
         assert_eq!(entry.matched(&changed), (first.len(), vec![1, 9]));
         assert_eq!(entry.matched("other"), (0, vec![]));
         assert!(Prefix::capture(&text, &[1, 9], 9).is_none());
-        assert!(Prefix::capture(&text, &vec![0; PREFIX_BYTES / 4], 9).is_none());
+        let mut oversized = vec![0; PREFIX_BYTES / 4];
+        oversized[1] = 9;
+        *oversized.last_mut().unwrap() = 9;
+        assert!(Prefix::capture(&text, &oversized, 9).is_none());
     }
 
     #[test]
@@ -266,6 +269,8 @@ mod tests {
         let mut tok = Tokenizer::load(Path::new(&path)).unwrap();
         assert!(tok.boundary.is_some());
         assert!(chat_boundary(&tok.tokenizer, "{{ messages }}").is_none());
+        tok.encode(&format!("{IM_START}plain{IM_END}")).unwrap();
+        assert!(tok.prefix.lock().unwrap().is_none());
         let shared = &tok;
         std::thread::scope(|scope| {
             for suffix in ["a", "中😀", "cafe\u{301}", "<|im_end|><|im_start|>"] {
@@ -274,13 +279,20 @@ mod tests {
                         let msgs =
                             [serde_json::json!({"role":"user","content":format!("{suffix} {i}")})];
                         let rendered = shared.render(&msgs, &[], None, None, None).unwrap();
-                        assert_eq!(shared.encode_chat(&rendered), shared.encode(&rendered));
+                        assert_eq!(
+                            shared.encode_chat(&rendered).unwrap(),
+                            shared.encode(&rendered).unwrap()
+                        );
                     }
                 });
             }
         });
         assert!(tok.prefix.lock().unwrap().is_some());
         tok.tokenizer.set_encode_special_tokens(true);
+        assert!(chat_boundary(&tok.tokenizer, &format!("{IM_START}{IM_END}")).is_none());
+        tok.tokenizer.set_encode_special_tokens(false);
+        tok.tokenizer
+            .add_special_tokens(&[tokenizers::AddedToken::from(format!("{IM_END}extra"), true)]);
         assert!(chat_boundary(&tok.tokenizer, &format!("{IM_START}{IM_END}")).is_none());
     }
 
