@@ -61,11 +61,14 @@ def fixture(path):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux cancellation descriptors")
 class Lifecycle(unittest.TestCase):
-    def launch(self, *, loading=False):
+    def launch(self, *, loading=False, flags=()):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         write_tokenizer(root)
+        opener = root / "xdg-open"
+        opener.write_text('#!/bin/sh\ntest -z "$QWEN4_API_KEY" && echo "$@" >> "$OPENED"\n')
+        opener.chmod(0o700)
         self.trace = root / "trace"
         self.trace.touch()
         with socket.socket() as sock:
@@ -77,8 +80,9 @@ class Lifecycle(unittest.TestCase):
             cmd.append("--loading")
         self.proc = subprocess.Popen(
             [os.environ["TARNIK_TEST_SERVER"], "--port", str(self.port), "--tokenizer", str(root),
-             "--engine-cmd", shlex.join(cmd)],
+             "--engine-cmd", shlex.join(cmd), *flags],
             env={**{k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")},
+                 "PATH": str(root), "DISPLAY": ":99", "OPENED": str(root / "opened"),
                  "QWEN4_API_KEY": "offline-fixture", "QWEN4_ENGINE_READ_TIMEOUT": "8"})
         self.addCleanup(self.stop)
         self.wait_for(lambda: self.lines())
@@ -130,6 +134,13 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.lines()[-1], "hi")
         self.assertTrue(self.worker.is_dir())
         self.assertEqual(sum(s.isdecimal() for s in self.lines()), 1)
+
+    def test_open_uses_bound_address_once_without_credentials(self):
+        self.launch(flags=("--open",))
+        opened = self.trace.with_name("opened")
+        self.wait_for(lambda: opened.exists() and opened.read_text())
+        self.recovered()
+        self.assertEqual(opened.read_text().splitlines(), [f"http://127.0.0.1:{self.port}"])
 
     def test_client_never_reads_stream(self):
         self.launch()

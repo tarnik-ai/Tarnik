@@ -69,7 +69,10 @@ qwen4 stop --port 18080
 
 `qwen4 chat --rust` and `qwen4 opencode --rust` use the same daemon. The
 launcher writes `~/.qwen4_fast/server.log` and handles opening the browser for
-`chat`. The foreground options `--open` and `--log-file` are Python-only.
+`chat`. For a foreground Qwen session, pass `--open` to launch the desktop
+browser after the worker is ready. It uses the bound port, including any
+fallback selected by `--auto-port`. On Linux this requires a graphical
+session with `xdg-open`. A dry run never opens a browser.
 Full Rust health responses identify the server with `"server":"rust"`.
 Conflicting or unidentified servers are left running. Stop the daemon explicitly
 or use Ctrl+C in its foreground terminal before changing servers. Omit `--rust`
@@ -100,8 +103,7 @@ on the next launch to return to Python.
   still receive just the changed suffix through the native delta protocol.
 * `--engine-cmd` supplies the worker argv directly. It bypasses built-in model
   selection and stays hidden in previews. Use `--tokenizer DIR` for its local
-  tokenizer. The Rust server logs to stderr and leaves browser launch and
-  file logging to the caller.
+  tokenizer. The Rust server logs to stderr and leaves file logging to the caller.
 * An explicit POST to `/v1/search` or `/search` sends the query to DuckDuckGo's
   HTTPS HTML endpoint. It uses one provider, no redirects and no proxy.
   The offline suite verifies request validation and synthetic HTML responses.

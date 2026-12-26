@@ -538,6 +538,75 @@ async fn signal() {
     }
 }
 
+fn open_chat(mut address: SocketAddr) {
+    if address.ip().is_unspecified() {
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
+    }
+    let url = format!("http://{address}");
+    #[cfg(not(windows))]
+    {
+        use std::process::Stdio;
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else if ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
+            "xdg-open"
+        } else {
+            return;
+        };
+        if std::process::Command::new(opener)
+            .env_remove("QWEN4_API_KEY")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            },
+            UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        };
+        let wide: Vec<_> = url.encode_utf16().chain([0]).collect();
+        // SAFETY: use COM on this dedicated thread only. The URL is a terminated
+        // UTF-16 string built from the bound socket, with no shell arguments.
+        unsafe {
+            if CoInitializeEx(
+                null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            ) >= 0
+            {
+                let result = ShellExecuteW(
+                    null_mut(),
+                    null(),
+                    wide.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+                CoUninitialize();
+                if result as isize > 32 {
+                    return;
+                }
+            }
+        }
+    }
+    eprintln!("[serve] cannot open chat automatically, visit {url}");
+}
+
 async fn serve(args: Args) -> Result<(), String> {
     let host = args.host.trim_start_matches('[').trim_end_matches(']');
     let ip = lookup_host((host, args.port))
@@ -637,6 +706,10 @@ async fn serve(args: Args) -> Result<(), String> {
         admission: Arc::new(Semaphore::new(16)),
     });
     let router = Router::new().fallback(handle).with_state(app.clone());
+    if app.args.open {
+        // A desktop opener may block until the browser closes.
+        std::thread::spawn(move || open_chat(address));
+    }
     eprintln!(
         "[serve] Tarnik listening on http://{address} ({})",
         app.version

@@ -14,6 +14,9 @@ pub struct Args {
     pub port: u16,
     #[arg(long)]
     pub auto_port: bool,
+    /// Open the Qwen chat UI in a desktop browser after the worker is ready
+    #[arg(long, conflicts_with = "mistral_nano")]
+    pub open: bool,
     #[arg(
         long,
         env = "QWEN4_API_KEY",
