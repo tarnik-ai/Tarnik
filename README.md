@@ -24,6 +24,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
 With authentication enabled, pass the configured bearer token in the Authorization header. The binary also supports `--version` without loading weights. Report problems on [Tarnik Issues](https://github.com/tarnik-ai/Tarnik/issues) with the build version and redacted reproduction steps.
 
 - [中文入门](docs/lang/README.zh-CN.md)
+- [Opt-in Rust server and offline CPU checks](rust/README.md)
 - [Compatibility and tuning guide](readme-fork.md)
 - [Original upstream usage documentation at the migration baseline](docs/provenance/legacy-readme.md) (historical; upstream installation links are not Tarnik releases)
 - [Changelog](CHANGELOG.md)
