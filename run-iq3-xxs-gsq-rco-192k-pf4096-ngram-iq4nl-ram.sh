@@ -4,6 +4,11 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 models="${QWEN4_MODELS_DIR:-./models}"
 iq="$models/iq3_xxs"
+# Tarnik modification: a text-only installation needs no vision projector.
+vision=""
+if [[ -f "$iq/mmproj-F16.gguf" ]]; then
+    vision="--mmproj '$iq/mmproj-F16.gguf' --vision-cpu"
+fi
 if [[ -z ${QWEN4_API_KEY:-} && -r $HOME/.qwen4_fast/launcher-key ]]; then
     QWEN4_API_KEY=$(<"$HOME/.qwen4_fast/launcher-key")
     export QWEN4_API_KEY
@@ -36,6 +41,5 @@ exec "$python" "./tools/serve.py" \
         --pf-chunk 4096
         --prefix-cache-slots 4
         --kv-resident 65536
-        --mmproj /home/vincenty/.qwen4_fast/models/iq3_xxs/mmproj-F16.gguf
-        --vision-cpu
+        $vision
     " 2>&1 | tee "$logfile"

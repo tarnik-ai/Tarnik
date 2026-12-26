@@ -4,6 +4,11 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 models="${QWEN4_MODELS_DIR:-./models}"
 iq="$models/iq3_xxs"
+# Tarnik modification: a text-only installation needs no vision projector.
+vision=""
+if [[ -f "$iq/mmproj-F16.gguf" ]]; then
+    vision="--mmproj '$iq/mmproj-F16.gguf' --vision-cpu"
+fi
 host="${QWEN4_HOST:-127.0.0.1}"
 port="${QWEN4_PORT:-8080}"
 python="${QWEN4_PYTHON:-./.venv/bin/python}"
@@ -27,6 +32,5 @@ exec "$python" "./tools/serve.py" \
         --pf-chunk 8192
         --prefix-cache-slots 4
         --kv-resident 65536
-        --mmproj /home/vincenty/.qwen4_fast/models/iq3_xxs/mmproj-F16.gguf
-        --vision-cpu
+        $vision
     "

@@ -4,6 +4,8 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")"
 models="${QWEN4_MODELS_DIR:-./models}"
 iq="$models/iq3_xxs"
+# Tarnik modification: use the same GGUF root as the BF16 launchers.
+gguf="${QWEN4_GGUF_DIR:-$models}"
 if [[ -z ${QWEN4_API_KEY:-} && -r $HOME/.qwen4_fast/launcher-key ]]; then
     QWEN4_API_KEY=$(<"$HOME/.qwen4_fast/launcher-key")
     export QWEN4_API_KEY
@@ -26,7 +28,7 @@ exec "$python" "./tools/serve.py" \
         --serve-stdin
         --allow-sampling
         --model '$iq/qwen4_iq.q4iq'
-        --ple-gguf '/mnt/ssassd/PolyStrata-data/models/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
+        --ple-gguf '$gguf/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
         --ple-io direct
         --dflash '$iq/dflash2_q4.q4iq'
         --expert-profile './profiles/expert_profile_q4ep.bin'
