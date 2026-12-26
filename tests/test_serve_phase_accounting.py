@@ -1,4 +1,7 @@
-"""CPU-only coverage of budgeted generation at the HTTP and worker boundaries."""
+"""CPU-only coverage of budgeted generation at the HTTP and worker boundaries.
+
+Tarnik modification: exercise penalty history with and without worker sampling.
+"""
 import io
 import json
 import tempfile
@@ -111,6 +114,29 @@ class PhaseAccounting(unittest.TestCase):
                         self.assertEqual(post(ctx, path, body)[0], 200)
                         calls = ctx.worker.stream_tokens.call_args_list
                         self.assertEqual([c.kwargs['temperature'] for c in calls], [1.0, 1.0 if explicit else 0.7])
+
+    def test_split_penalty_history_requires_sampling_mode(self):
+        path = '/v1/chat/completions'
+        for enabled, capable, temp in ((False, False, 0), (False, True, 0.7), (True, True, 0)):
+            with self.subTest(enabled=enabled, temp=temp), redirect_stderr(io.StringIO()):
+                ctx = make_server_ctx()
+                with patch.object(serve.EngineWorker, 'start'):
+                    worker = ctx.worker = serve.EngineWorker([], sampling_enabled=enabled)
+                worker.proc = Mock(stdin=io.StringIO())
+                worker.proc.poll.return_value = None
+                # --no-sampling also applies to a custom worker advertising sampling support.
+                worker.sample_penalties_supported = True
+                worker.sample_history_supported = worker.sample_rng_supported = capable
+                body = dict(base_body(path), thinking_budget=2, temperature=temp, presence_penalty=0.5)
+                with patch.object(serve, '_engine_lines', side_effect=[
+                    ['T 114,114', 'DONE 2 20 10 1'],
+                    [f'T 111,107,{ctx.id_eos}', 'DONE 3 20 10 1'],
+                ]):
+                    code, reply, _ = post(ctx, path, body)
+                self.assertEqual(code, 200, reply)
+                self.assertEqual(reply['choices'][0]['message']['content'], 'ok')
+                commands = [s.split()[0] for s in worker.proc.stdin.getvalue().splitlines()]
+                self.assertEqual(commands, ['GEN_SP', 'GEN_SPC'] if enabled else ['GEN', 'GEN'])
 
     def test_decode_excludes_first_token_of_each_phase(self):
         for with_ms in (False, True):

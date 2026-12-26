@@ -2495,7 +2495,9 @@ class ServerContext:
         close_len = 0
         temp = temperature
         extra_pen = pen_kw or {}
-        resume_rng = temperature > 0 and getattr(self.worker, "sample_rng_supported", False) is True
+        # Tarnik modification: plain GEN has no sampler state, even when the worker advertises it.
+        sampling = getattr(self.worker, "sampling_enabled", False)
+        resume_rng = sampling and temperature > 0 and getattr(self.worker, "sample_rng_supported", False) is True
         draws = 0
         if resume_rng and seed is None:
             seed = int.from_bytes(os.urandom(8), "little")
@@ -2506,7 +2508,7 @@ class ServerContext:
             # Preserve prior output counts even when a natural answer spans the budget split.
             if resume_rng:
                 extra_pen = dict(extra_pen, generated_suffix=len(written), rng_offset=draws)
-            elif written and (extra_pen.get("presence_penalty") or extra_pen.get("frequency_penalty")):
+            elif sampling and written and (extra_pen.get("presence_penalty") or extra_pen.get("frequency_penalty")):
                 extra_pen = dict(extra_pen, generated_suffix=len(written))
             drained: Dict[str, Any] = {}
             drain_kw = {"drain_stats": drained} if loop_guard and isinstance(self.worker, EngineWorker) else {}
