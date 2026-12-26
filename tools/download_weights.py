@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Zero-double-download weight manager & aggregate-ETA downloader for qwen4_fast.
+Tarnik modification: check the NVFP4 engine's separate FP8 PLE files during discovery and installation.
 
 Features:
   - Machine-wide shared cache (~/.qwen4_fast/models) that ALSO auto-detects and reuses
@@ -31,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
 DEFAULT_REPO = "chenwainuo/Qwen4-35B-A3B-qwen4_fast"
@@ -82,6 +83,13 @@ def _track_core_markers(track: str) -> List[str]:
     ]
 
 
+def _has_nvfp4_ple(files: Iterable[Tuple[str, int]]) -> bool:
+    # The native loader scans immediate children. Its 128 logical shards can
+    # span a variable number of physical files, with no fixed naming scheme.
+    return any(re.fullmatch(r"nvfp4/ple_fp8/[^/]+\.safetensors", name) and int(size) > 0
+               for name, size in files)
+
+
 def verify_manifest(models_dir: Path, track: str) -> Tuple[bool, int]:
     """Return (is_complete, total_bytes) using <track>/.complete.json if valid."""
     manifest_p = models_dir / track / ".complete.json"
@@ -90,12 +98,14 @@ def verify_manifest(models_dir: Path, track: str) -> Tuple[bool, int]:
     try:
         data = json.loads(manifest_p.read_text(encoding="utf-8"))
         files = data.get("files") or {}
-        if not files:
+        if not set(_track_core_markers(track)).issubset(files):
+            return False, 0
+        if track == "nvfp4" and not _has_nvfp4_ple(files.items()):
             return False, 0
         total = 0
         for rel, expected_sz in files.items():
             fp = models_dir / rel
-            if not fp.exists() or fp.stat().st_size != int(expected_sz):
+            if not fp.is_file() or fp.stat().st_size != int(expected_sz):
                 return False, 0
             total += int(expected_sz)
         return True, total
@@ -106,8 +116,15 @@ def verify_manifest(models_dir: Path, track: str) -> Tuple[bool, int]:
 def _has_existing_track_files(models_dir: Path, track: str) -> bool:
     if verify_manifest(models_dir, track)[0]:
         return True
+    if track == "nvfp4":
+        # A surviving sibling cannot replace a file missing from a manifest.
+        if (models_dir / track / ".complete.json").exists():
+            return False
+        if not _has_nvfp4_ple((p.relative_to(models_dir).as_posix(), p.stat().st_size)
+                              for p in models_dir.glob("nvfp4/ple_fp8/*.safetensors") if p.is_file()):
+            return False
     markers = _track_core_markers(track)
-    return all((models_dir / m).exists() and (models_dir / m).stat().st_size > 1024 for m in markers)
+    return all((models_dir / m).is_file() and (models_dir / m).stat().st_size > 1024 for m in markers)
 
 
 def resolve_models_dir(explicit: Optional[str], track: str, repo_root: Path) -> Tuple[Path, bool]:
@@ -164,6 +181,8 @@ def resolve_models_dir(explicit: Optional[str], track: str, repo_root: Path) -> 
     for c in uniq:
         td = c / track
         if td.exists() and any(td.glob("*.part")):
+            return c, False
+        if track == "nvfp4" and ((td / "qwen4_gpu.q4b").is_file() or any((td / "ple_fp8").glob("*.part"))):
             return c, False
     return _default_shared_models_dir().resolve(), False
 
@@ -282,6 +301,8 @@ def fetch_remote_file_list(repo_id: str, track: str) -> Tuple[str, List[Tuple[st
             raise ValueError(f"Missing size or digest for {rname}")
         out.append((rname, size, digest))
     missing = set(_track_core_markers(track)) - {name for name, _, _ in out}
+    if track == "nvfp4" and not _has_nvfp4_ple((name, size) for name, size, _ in out):
+        missing.add("nvfp4/ple_fp8/*.safetensors")
     if missing:
         raise ValueError(f"Missing model files: {sorted(missing)}")
     # Sort smallest tokenizer/config files first, then largest weights cleanly
@@ -723,6 +744,9 @@ def main() -> None:
 
     models_dir, has_files = resolve_models_dir(args.models_dir, args.track, repo_root)
     manifest_ok, manifest_bytes = verify_manifest(models_dir, args.track)
+    if args.track == "nvfp4" and not has_files and (models_dir / args.track).is_dir():
+        print("Incomplete NVFP4 cache. Check both .q4b files, tokenizer-compat/tokenizer.json "
+              "and nvfp4/ple_fp8/*.safetensors.", file=sys.stderr)
 
     if args.resolve_only:
         print(json.dumps({
@@ -738,10 +762,8 @@ def main() -> None:
     if manifest_ok:
         manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
         legacy_cache = ("digests" not in manifest and "revision" not in manifest and
-                        manifest.get("repo_id", args.repo) == args.repo and
-                        set(_track_core_markers(args.track)).issubset(manifest["files"]))
+                        manifest.get("repo_id", args.repo) == args.repo)
         manifest_ok = (manifest.get("repo_id") == args.repo and bool(manifest.get("revision")) and
-                       set(_track_core_markers(args.track)).issubset(manifest["files"]) and
                        all(_matches(models_dir / rel, size, manifest.get("digests", {}).get(rel, ""))
                            for rel, size in manifest["files"].items()))
     if manifest_ok:

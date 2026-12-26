@@ -1,4 +1,5 @@
 """Offline checks for local configuration, model downloads and the engine pipe."""
+# Tarnik modification: cover NVFP4 PLE discovery and offline installs.
 import hashlib
 import io
 import json
@@ -97,6 +98,54 @@ class AuditTests(unittest.TestCase):
             (self.root / files[0]).write_bytes(b"b" * 2048)
             with self.assertRaisesRegex(SystemExit, "offline"):
                 weights.main()
+
+    def test_nvfp4_cache_needs_ple_files(self):
+        sizes = dict.fromkeys(weights._track_core_markers("nvfp4"), 2048)
+        for name, size in sizes.items():
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(bytes(size))
+        ple = self.root / "nvfp4/ple_fp8/custom.safetensors"
+        ple.parent.mkdir()
+        ple.touch()
+        manifest = self.root / "nvfp4/.complete.json"
+        argv = ["download", "--models-dir", str(self.root), "--track", "nvfp4"]
+        with patch.object(sys, "argv", argv + ["--resolve-only"]), \
+             patch.object(sys, "stdout", io.StringIO()) as out, \
+             patch.object(sys, "stderr", io.StringIO()) as err:
+            weights.main()
+            self.assertFalse(json.loads(out.getvalue())["cached"])
+            self.assertIn("ple_fp8", err.getvalue())
+        with patch.object(sys, "argv", argv), \
+             patch.object(weights, "fetch_remote_file_list", side_effect=OSError("offline")):
+            with self.assertRaisesRegex(SystemExit, "offline"):
+                weights.main()
+            manifest.write_text(json.dumps({"files": sizes}))
+            self.assertFalse(weights.verify_manifest(self.root, "nvfp4")[0])
+            manifest.unlink()
+            ple.write_bytes(b"present")
+            weights.main()  # legacy cache, no manifest
+            sizes["nvfp4/ple_fp8/custom.safetensors"] = ple.stat().st_size
+            manifest.write_text(json.dumps({"files": sizes}))
+            weights.main()  # legacy manifest with all listed files
+            sizes["nvfp4/ple_fp8/second.safetensors"] = 7
+            manifest.write_text(json.dumps({"files": sizes}))
+            self.assertFalse(weights._has_existing_track_files(self.root, "nvfp4"))
+
+    def test_nvfp4_remote_manifest_checks_the_native_ple_directory(self):
+        siblings = [{"rfilename": name, "size": 4, "blobId": "a" * 40}
+                    for name in weights._track_core_markers("nvfp4")]
+        siblings.append(dict(siblings[0], rfilename="nvfp4/ple_fp8/sub/nested.safetensors"))
+
+        def fetch():
+            data = json.dumps({"sha": "a" * 40, "siblings": siblings}).encode()
+            with patch.object(weights, "_urlopen", return_value=io.BytesIO(data)):
+                return weights.fetch_remote_file_list("user/repo", "nvfp4")
+
+        with self.assertRaisesRegex(ValueError, "ple_fp8"):
+            fetch()
+        siblings[-1]["rfilename"] = "nvfp4/ple_fp8/custom.safetensors"
+        self.assertEqual(len(fetch()[1]), len(siblings))
 
     def test_hermes_keeps_next_section(self):
         path = self.root / ".hermes/config.yaml"
