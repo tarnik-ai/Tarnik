@@ -1,6 +1,7 @@
 // qwen4_fast_iq: Multi-Arch C++17 + CUDA Engine for Qwen4-35B-A3B GSQ-RCO / GGUF
 // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
 // Tarnik modification: optionally plan KV, initial and adaptive expert residency, and load RAM PLE in Rust.
+// Tarnik modification: align decode and prefill positions after a final image or video grid.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -3900,7 +3901,8 @@ struct Qwen4IQEngine {
             build_pos4(ids.data(), N, 0, h4.data());
         }
         // Keep cur_pos at the physical KV end. Only RoPE uses compressed image positions.
-        const int delta = h4.empty() ? 0 : h4[h4.size() - 4] + 1 - N;
+        // A prompt ending on a grid resumes after its longest axis, just like build_pos4.
+        const int delta = h4.empty() ? 0 : *std::max_element(h4.end() - 4, h4.end()) + 1 - N;
         if (delta != rope_delta) {
             rope_delta = delta;
             CUDA_CHECK(cudaMemcpyToSymbolAsync(c_iq_rope_delta, &rope_delta, sizeof(int), 0,
