@@ -210,11 +210,22 @@ and accelerator execution remain unverified for this path.
 ### Connect the Qwen4 CPU reference to the shared server
 
 This optional worker keeps the model files open across requests. It handles
-greedy, text-only `GEN nospec` and `QUIT` on stdin. Every generation starts
-with an empty prefix. It uses the same 16-token context reserve as the CUDA
-worker. Sampling, draft decoding, prefix reuse, media and in-flight cancel
+greedy, text-only `GEN nospec` and `QUIT` on stdin. By default each generation
+starts with an empty prefix. The worker uses the same 16-token context reserve
+as the CUDA worker. Sampling, draft decoding, media and in-flight cancel
 acknowledgements are unavailable. The server may recycle the child on an
 interrupted request. A single request can take minutes on CPU.
+
+For one trusted conversation, either CPU worker accepts `--reuse-prefix`
+inside the `--engine-cmd` string, alongside `--serve-stdin`. The worker
+keeps the consumed token IDs (including generated tokens fed back), live
+model state and the next greedy prediction. Send the full prompt each time.
+If it starts with all retained IDs, only the suffix runs through prefill.
+An exact hit reports `prefilled=0` and `prefill_ms=0`. A shorter or divergent
+prompt starts over. The last emitted token has yet to be consumed.
+Keep model files unchanged and stop the worker to discard the state. Reuse
+is process-wide with observable hit counts and timing. Leave it off for
+independent clients.
 
 From the repository root, set `MODEL` as above and set `TOKENIZER` to
 the matching local Qwen4 directory with `tokenizer.json` and
@@ -488,7 +499,9 @@ and stops on EOS. The raw ID and stdin modes require no tokenizer file.
 The persistent worker accepts the same text-only `GEN nospec` requests
 as the Qwen4 reference. It uses Nano's 262144-entry vocabulary and EOS
 ID 2 by default. The worker returns stop IDs in the generated stream and
-clears the sequence after every request. Use raw token IDs prepared for
+clears the sequence after every request unless
+[`--reuse-prefix`](#connect-the-qwen4-cpu-reference-to-the-shared-server)
+is enabled. Use raw token IDs prepared for
 the selected Nano checkpoint or connect the worker to the
 [shared HTTP server](../README.md#mistral-5-nano-text-chat).
 

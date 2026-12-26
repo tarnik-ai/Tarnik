@@ -110,7 +110,9 @@ rust/target/release/tarnik-server --mistral-nano --tokenizer "$MODEL" \
 ```
 
 Use a one-token probe from another terminal. Even short prompts can take
-minutes on CPU. The worker keeps open files and resets the prefix per turn.
+minutes on CPU. The worker keeps open files and resets the prefix per turn
+by default. For a single trusted conversation, see the EXLR8 worker's
+[optional prefix reuse](exlr8/README.md#connect-the-qwen4-cpu-reference-to-the-shared-server).
 
 ```sh
 curl -fsS http://127.0.0.1:18081/v1/chat/completions \
