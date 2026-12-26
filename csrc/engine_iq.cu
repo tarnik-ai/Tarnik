@@ -1,6 +1,6 @@
 // qwen4_fast_iq: Multi-Arch C++17 + CUDA Engine for Qwen4-35B-A3B GSQ-RCO / GGUF
 // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
-// Tarnik modification: optionally plan QSA cache allocations and load RAM PLE in Rust.
+// Tarnik modification: optionally plan KV and expert residency and load RAM PLE in Rust.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -1577,9 +1577,15 @@ struct Qwen4IQEngine {
             return gtype_supports_moe_stile(gt) || gtype_supports_moe_s8tc(gt);
         };
         size_t all_exp_aligned_bytes = 0, max_bsz_a = 0;
+#ifdef TARNIK_RUST_HOST
+        size_t aligned_layer_bytes[NUM_LAYERS];
+#endif
         bool all_hybrid = true;
         for (int l = 0; l < NUM_LAYERS; ++l) {
             size_t bsz_a = align256(layers[l].blob_bytes);
+#ifdef TARNIK_RUST_HOST
+            aligned_layer_bytes[l] = bsz_a;
+#endif
             all_exp_aligned_bytes += (size_t)NUM_EXPERTS * bsz_a;
             if (bsz_a > max_bsz_a) max_bsz_a = bsz_a;
             if (!gtype_supports_hybrid(layers[l].gu_type) || !gtype_supports_hybrid(layers[l].dn_type)) {
@@ -1595,8 +1601,10 @@ struct Qwen4IQEngine {
         }
 
         // Build priority order of (layer, expert) from Q4EP measured histogram if present!
+#ifndef TARNIK_RUST_HOST
         std::vector<std::pair<int, int>> order;
         order.reserve(NUM_LAYERS * NUM_EXPERTS);
+#endif
         std::vector<uint32_t> prof_cnts(NUM_LAYERS * NUM_EXPERTS, 0);
         bool loaded_prof = false;
         if (!exp_prof_path.empty()) {
@@ -1605,6 +1613,7 @@ struct Qwen4IQEngine {
                 uint32_t magic = 0;
                 if (fread(&magic, 4, 1, ef) == 1 && magic == 0x50453451u) { // "Q4EP"
                     if (fread(prof_cnts.data(), 4, prof_cnts.size(), ef) == prof_cnts.size()) {
+#ifndef TARNIK_RUST_HOST
                         std::vector<std::pair<uint32_t, int>> ranked;
                         ranked.reserve(prof_cnts.size());
                         for (int idx = 0; idx < NUM_LAYERS * NUM_EXPERTS; ++idx) {
@@ -1613,12 +1622,24 @@ struct Qwen4IQEngine {
                         std::stable_sort(ranked.begin(), ranked.end(),
                             [](const auto& a, const auto& b){ return a.first > b.first; });
                         for (const auto& r : ranked) order.push_back({r.second / NUM_EXPERTS, r.second % NUM_EXPERTS});
+#endif
                         loaded_prof = true;
                     }
                 }
                 fclose(ef);
             }
         }
+#ifdef TARNIK_RUST_HOST
+        auto& in_vram = h_exp_in_vram;
+        const auto placement = tarnik_place_iq_experts(aligned_layer_bytes, NUM_LAYERS,
+            loaded_prof ? prof_cnts.data() : nullptr, in_vram, prof_cnts.size(), avail_for_exp);
+        if (placement.vram_experts < 0) {
+            fprintf(stderr, "ERROR: invalid IQ expert placement\n");
+            std::exit(1);
+        }
+        vram_experts = placement.vram_experts;
+        const size_t vram_exp_bytes = placement.vram_bytes, uva_exp_bytes = placement.uva_bytes;
+#else
         if (!loaded_prof) {
             order.clear();
             for (int e = 0; e < NUM_EXPERTS; ++e)
@@ -1641,6 +1662,7 @@ struct Qwen4IQEngine {
             }
         }
 
+#endif
         double te = now_sec();
         // Allocate host-mapped UVA/hybrid expert buffer BEFORE the large VRAM expert slab so
         // Windows WDDM does not starve GART/page-table mappings after VRAM reaches ~98%.
@@ -1670,7 +1692,9 @@ struct Qwen4IQEngine {
         for (auto c : prof_cnts) if (c > max_pc) max_pc = c;
         for (int idx = 0; idx < NUM_LAYERS * NUM_EXPERTS; ++idx) {
             exp_vram_slot[idx] = -1;
+#ifndef TARNIK_RUST_HOST
             h_exp_in_vram[idx] = in_vram[idx] ? 1 : 0;
+#endif
             exp_ema[idx] = loaded_prof ? (0.3f + 2.5f * ((float)prof_cnts[idx] / (float)max_pc)) : 0.5f;
         }
         if (hybrid_offload) {

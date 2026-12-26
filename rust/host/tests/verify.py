@@ -46,6 +46,21 @@ def generate(tmp):
     ]))
 
 
+def generate_placement(tmp):
+    iq = source("engine_iq.cu")
+    fmt = source("model_format_iq.hpp")
+    (tmp / "placement_constants.inc").write_text("\n".join([
+        section(fmt, "static constexpr int NUM_LAYERS ", "\n"),
+        section(fmt, "static constexpr int NUM_EXPERTS ", "\n"),
+        section(iq, "static constexpr int PF_STAGE_CAP ", "\n"),
+        section(iq, "static inline size_t align256(", "\n"),
+    ]))
+    (tmp / "placement.inc").write_text("\n".join([
+        section(iq, "size_t all_exp_aligned_bytes =", "double te = now_sec();"),
+        section(iq, "// Seed initial EMA scores", "if (hybrid_offload)"),
+    ]))
+
+
 def check(tmp):
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "rust" / "target")).resolve()
     cargo = ["--locked", "--manifest-path", "rust/Cargo.toml", "--target-dir", target]
@@ -60,6 +75,9 @@ def check(tmp):
         return exe
 
     subprocess.run([build("kv", "rust/host/tests/kv.cpp", link)], check=True)
+    generate_placement(tmp)
+    placement = build("placement", "rust/host/tests/placement.cpp", link)
+    subprocess.run([placement, tmp / "counts.q4ep"], check=True)
     subprocess.run([sys.executable, "-B", "tools/ple_row_golden.py", "--write-fixtures", tmp / "ple"], check=True)
     subprocess.run([build("ple-load", "rust/host/tests/ple.cpp", link), tmp / "ple"], check=True)
     build("reference", "rust/hostio/tests/reference.cpp", [])

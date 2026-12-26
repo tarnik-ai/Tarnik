@@ -26,6 +26,17 @@ typedef struct TarnikKvPlan {
 TarnikKvPlan tarnik_kv_plan(uint32_t backend, int32_t max_seq, int32_t requested_mode,
                             int32_t resident, uint64_t effective_vram_bytes);
 
+typedef struct TarnikExpertPlacement {
+    size_t vram_bytes, uva_bytes;
+    int32_t vram_experts;
+} TarnikExpertPlacement;
+
+// IQ: 40 sizes rounded up to 256 bytes and 40 x 256 layer-major counts or NULL.
+// The exclusive output has total initialized bytes. A negative vram_experts
+// signals an error and leaves the output unchanged.
+TarnikExpertPlacement tarnik_place_iq_experts(const size_t* aligned, size_t layers,
+    const uint32_t* counts, uint8_t* resident, size_t total, size_t budget);
+
 // Synchronous host-only load into dst_len initialized, exclusively writable bytes.
 // Returns NULL on success or a static error string. Discard dst on error.
 const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
