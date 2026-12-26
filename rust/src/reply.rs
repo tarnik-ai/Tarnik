@@ -344,8 +344,9 @@ impl<'a> Reply<'a> {
                     return Value::Null;
                 }
                 let mut message = json!({"role":"assistant","content": (!self.text.is_empty() || !has_tools).then_some(&self.text)});
-                if !self.reasoning.is_empty() {
-                    message["reasoning_content"] = json!(self.reasoning);
+                let reasoning = self.reasoning.trim();
+                if !reasoning.is_empty() {
+                    message["reasoning_content"] = json!(reasoning);
                 }
                 if has_tools {
                     message["tool_calls"] = json!(self.calls);

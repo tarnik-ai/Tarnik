@@ -121,6 +121,9 @@ def worker(trace):
         reply = [*map(ord, "ok"), serve.STOP_TOKEN_IM_END]
         if prompt == "think":
             reply = [ord("r"), ord("r"), serve.TOK_THINK_END, *reply]
+        elif prompt in ("spaced", "blank"):
+            text = "\nplan \n" if prompt == "spaced" else " \n"
+            reply = [*map(ord, text), serve.TOK_THINK_END, ord("\n"), *reply]
         elif prompt == "natural":
             reply = [serve.TOK_THINK_END, ord("o")]
         elif prompt == "natural</think>o":
@@ -352,6 +355,16 @@ class ServerParity(_ServerCase):
             self.assertEqual(events[-1]["response"]["usage"], result["usage"])
             text = "".join(e["delta"] for e in events if e["type"] == "response.output_text.delta")
             self.assertEqual(text, expected)
+
+    def test_chat_reasoning_whitespace(self):
+        body = chat("spaced", reasoning_effort="high", max_tokens=128)
+        msg = self.request(CHAT, body)["choices"][0]["message"]
+        self.assertEqual((msg["reasoning_content"], msg["content"]), ("plan", "ok"))
+        deltas = self.request(CHAT, dict(body, stream=True))
+        self.assertEqual("".join(e["choices"][0]["delta"].get("reasoning_content", "")
+                                 for e in deltas), "\nplan \n")
+        body = chat("blank", reasoning_effort="high", max_tokens=128)
+        self.assertNotIn("reasoning_content", self.request(CHAT, body)["choices"][0]["message"])
 
     def test_thinking_limits_on_wire(self):
         for options, expected in [({}, 32256), (dict(max_tokens=512), 342),
