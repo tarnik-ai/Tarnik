@@ -1,6 +1,6 @@
-//! One unpadded Qwen4-35B-A3B sequence, using local v3-32g files.
+//! One unpadded Qwen4-35B-A3B sequence, using local v3-24g or v3-32g files.
 use super::{attention::Attention, check_layer, gdn::Delta, hyper, ple::Ple, DenseLayer, Vocab};
-use crate::{invalid, DenseShard, ExpertFiles, Manifest};
+use crate::{invalid, Codebook, DenseShard, ExpertFiles, Manifest};
 use std::{fs::File, io::Result, path::Path};
 
 pub const VOCAB: usize = 248_320;
@@ -34,19 +34,36 @@ pub struct Qwen4 {
 }
 
 impl Qwen4 {
-    /// Open the v3-32g override, BF16 PLE and all selected expert files.
+    /// Open the selected override, BF16 PLE and all selected expert files.
     /// Projection payloads are checked as they are read.
     pub fn open(root: &Path, manifest: Manifest) -> Result<Self> {
-        if manifest.qwen_dense != Some("v3-healed-32g")
-            || !manifest.qwen_ple_bf16
+        let profile = manifest
+            .qwen_dense
+            .ok_or_else(|| invalid("expected Qwen4 v3-24g or v3-32g"))?;
+        let (book, widths) = if profile == "v3-healed-24g" {
+            (Codebook::Pmul1xF16, &[6, 8, 9][..])
+        } else {
+            (Codebook::Mul1F16, &[10, 12][..])
+        };
+        let counts = manifest.routed_counts();
+        if !manifest.qwen_ple_bf16
             || manifest.set_id() != SET
             || !manifest.layers().eq(0..40)
+            || counts.len() != widths.len()
+            || counts
+                .keys()
+                .any(|e| e.codebook() != book || !widths.contains(&e.twice_k()))
         {
-            return Err(invalid("expected Qwen4 v3-32g with 40 layers and BF16 PLE"));
+            return Err(invalid(
+                "expected matching Qwen4 v3 expert widths with 40 layers and BF16 PLE",
+            ));
         }
         let vocab = Vocab::open(root, &manifest)?;
-        let path = root.join("dense/v3-healed-32g/exlr8-dense.safetensors");
-        let mut dense = DenseShard::open_qwen4(File::open(path)?, "v3-healed-32g")?;
+        let path = root
+            .join("dense")
+            .join(profile)
+            .join("exlr8-dense.safetensors");
+        let mut dense = DenseShard::open_qwen4(File::open(path)?, profile, true)?;
         let ple = Ple::open(root, &mut dense)?;
         let dir = root.join("experts");
         let mut layers = Vec::with_capacity(40);
@@ -122,4 +139,28 @@ impl Qwen4 {
         let (x, _) = hyper::mix(&mut self.dense, &streams, None)?;
         self.vocab.logits(&x)
     }
+}
+
+#[test]
+fn text_profiles_cannot_swap_expert_codebooks() -> Result<()> {
+    use serde_json::json;
+    let root = tempfile::tempdir()?;
+    let layers: serde_json::Map<_, _> = (0..40)
+        .map(|i| (i.to_string(), json!({"gate":3, "up":4, "down":4.5})))
+        .collect();
+    for (size, expected) in [
+        ("24g", std::io::ErrorKind::NotFound),
+        ("32g", std::io::ErrorKind::InvalidData),
+    ] {
+        let profile = json!({
+            "format":"exlr8-v4-manifest","set_id":SET,"model":"Qwen4MoeForConditionalGeneration",
+            "name":format!("v3-{size}"),"dense":{"overrides":[format!("v3-healed-{size}")]},
+            "ple":"bf16","hidden_size":2048,"moe_intermediate_size":512,"nh":4,"num_experts":256,
+            "requires":{"trellis":["k3 pmul1x-f16","k4 pmul1x-f16","k4p5 pmul1x-f16"],
+                        "mixing":"per_expert","stores":[]},"layers":layers
+        });
+        let manifest = Manifest::parse(&serde_json::to_vec(&profile)?)?;
+        assert!(matches!(Qwen4::open(root.path(),manifest), Err(e) if e.kind()==expected));
+    }
+    Ok(())
 }

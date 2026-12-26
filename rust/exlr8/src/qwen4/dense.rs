@@ -41,7 +41,7 @@ impl<'a> DenseLayer<'a> {
             .join("dense")
             .join(profile)
             .join("exlr8-dense.safetensors");
-        let mut shard = DenseShard::open_qwen4(File::open(path)?, profile)?;
+        let mut shard = DenseShard::open_qwen4(File::open(path)?, profile, false)?;
         Self::load(&mut shard, manifest, layer)
     }
 

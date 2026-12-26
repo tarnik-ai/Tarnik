@@ -16,21 +16,25 @@ const DEFAULT_STOPS: &[u32] = &[248046, 248044];
 #[derive(Parser)]
 #[command(
     version,
-    about = "Qwen4 v3-32g reference. Read a JSON array of token IDs on stdin."
+    about = "Qwen4 v3 reference. Read a JSON array of token IDs on stdin."
 )]
 struct Args {
     /// Local directory with config.json, manifests/, dense/, ple/ and experts/
     root: PathBuf,
+    /// Select one matching expert, vocabulary and dense release
+    #[arg(long, default_value="v3-32g", value_parser=["v3-32g","v3-24g"])]
+    profile: String,
     #[command(flatten)]
     decode: greedy::Decode,
 }
 
-// Pin metadata to the v3-32g files at revision 05f3b69a. The caller verifies
+// Pin metadata to the v3 files at revision 05f3b69a. The caller verifies
 // the selected model payloads against the same release.
-fn profile(root: &Path) -> io::Result<Manifest> {
+fn profile(root: &Path, name: &str) -> io::Result<Manifest> {
     let checked = |name: &str, size, hash: &str| {
         let path = root.join(name);
-        let info = fs::metadata(&path)?;
+        let info =
+            fs::metadata(&path).map_err(|e| io::Error::new(e.kind(), format!("{name}: {e}")))?;
         if info.is_file() && info.len() == size {
             let bytes = fs::read(path)?;
             if format!("{:x}", Sha256::digest(&bytes)) == hash {
@@ -47,21 +51,41 @@ fn profile(root: &Path) -> io::Result<Manifest> {
         3831,
         "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
     )?;
-    let bytes = checked(
-        "manifests/exlr8-manifest-v3-32g.json",
-        3321,
-        "0bd67c6855143df495bd896e48fc5eca6b3c086eff442a22bb8ea1a846ae1d81",
-    )?;
+    let (size, hash) = match name {
+        "v3-32g" => (
+            3321,
+            "0bd67c6855143df495bd896e48fc5eca6b3c086eff442a22bb8ea1a846ae1d81",
+        ),
+        "v3-24g" => (
+            285690,
+            "71d14fc70dafc5e50b654c8d4f45c9174050f4eb8ed669b8c6b48ff0ee0512d8",
+        ),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown Qwen4 profile",
+            ))
+        }
+    };
+    let bytes = checked(&format!("manifests/exlr8-manifest-{name}.json"), size, hash)?;
     Manifest::parse(&bytes)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let open = || Qwen4::open(&args.root, args.decode.configure(profile(&args.root)?));
+    let open = || {
+        Qwen4::open(
+            &args.root,
+            args.decode.configure(profile(&args.root, &args.profile)?),
+        )
+    };
     if args.decode.serve_stdin {
-        return Ok(args
-            .decode
-            .serve("Qwen4 v3-32g", open()?, Qwen4::prefill, Qwen4::reset)?);
+        return Ok(args.decode.serve(
+            &format!("Qwen4 {}", args.profile),
+            open()?,
+            Qwen4::prefill,
+            Qwen4::reset,
+        )?);
     }
     let ids: Vec<u32> = serde_json::from_reader(io::stdin().lock())?;
     if ids.is_empty()
@@ -75,7 +99,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let logits = model.prefill(&ids)?;
     let (result, _) = args
         .decode
-        .run("v3-32g", ids.len(), logits, None, |id| model.step(id))?;
+        .run(&args.profile, ids.len(), logits, None, |id| model.step(id))?;
     println!("{result}");
     Ok(())
 }
@@ -97,11 +121,22 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an explicitly supplied local Qwen4 v3-32g release"]
+    fn only_verified_profiles_are_selectable() {
+        assert_eq!(
+            Args::try_parse_from(["qwen", "root"]).unwrap().profile,
+            "v3-32g"
+        );
+        assert!(Args::try_parse_from(["qwen", "root", "--profile", "v3-24g"]).is_ok());
+        assert!(Args::try_parse_from(["qwen", "root", "--profile", "v3"]).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an explicitly supplied local Qwen4 v3 release"]
     fn incremental_and_batched_prefill_match() -> io::Result<()> {
         let root =
             PathBuf::from(std::env::var_os("TARNIK_QWEN4_DIR").expect("set TARNIK_QWEN4_DIR"));
-        let mut model = Qwen4::open(&root, profile(&root)?)?;
+        let name = std::env::var("TARNIK_QWEN4_PROFILE").unwrap_or_else(|_| "v3-32g".to_owned());
+        let mut model = Qwen4::open(&root, profile(&root, &name)?)?;
         let together = model.prefill(&[17, 29, 41, 53])?;
         model.reset();
         let first = model.step(17)?;

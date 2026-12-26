@@ -7,6 +7,7 @@ use std::path::Path;
 use xxhash_rust::xxh64::Xxh64;
 
 mod dense;
+mod qwen_matrix;
 mod qwen_vocab;
 pub use dense::DenseShard;
 pub use qwen_vocab::Vocab;

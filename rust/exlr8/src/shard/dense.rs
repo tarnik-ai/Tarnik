@@ -1,11 +1,13 @@
 //! Named BF16 and F32 tensors in selected EXLR8 dense and vocabulary files.
-use super::{invalid, Header, Layout, Read, Result, Seek, SeekFrom, ALIGN};
+use super::qwen_matrix::{Descriptions, Kind, Table};
+use super::{invalid, BTreeMap, Header, Layout, Read, Result, Seek, SeekFrom, ALIGN};
 use std::ops::Range;
 
 /// A single seekable file of named BF16 and F32 tensors in storage order.
 pub struct DenseShard<R> {
     source: R,
     header: Header,
+    packed: BTreeMap<String, Table>,
 }
 
 impl<R: Read + Seek> DenseShard<R> {
@@ -21,11 +23,15 @@ impl<R: Read + Seek> DenseShard<R> {
             return Err(invalid("expected plain EXLR8 v4 dense or vocab tensors"));
         }
         header.validate_spans(len - header.data_start, Layout::Plain)?;
-        Ok(Self { source, header })
+        Ok(Self {
+            source,
+            header,
+            packed: BTreeMap::new(),
+        })
     }
 
-    // Qwen4 v3 stores plain BF16 MoE weights alongside unrelated packed tensors.
-    pub(crate) fn open_qwen4(mut source: R, profile: &str) -> Result<Self> {
+    // The isolated MoE reader only needs BF16. The text path also opens packed projections.
+    pub(crate) fn open_qwen4(mut source: R, profile: &str, text: bool) -> Result<Self> {
         let (mut header, len) = Header::read(&mut source, 8 << 20)?;
         let matches_profile = match profile {
             "v3-healed-24g" => {
@@ -33,7 +39,11 @@ impl<R: Read + Seek> DenseShard<R> {
                     && header.field("scheme")? == "exlr8-e4m3-v2"
                     && header.field("tensor_prefix")? == "model.language_model.layers."
             }
-            "v3-healed-32g" => header.field("source")? == "Qwen/Qwen4-35B-A3B",
+            "v3-healed-32g" => {
+                header.field("source")? == "Qwen/Qwen4-35B-A3B"
+                    && !header.meta.contains_key("matrices")
+                    && !header.meta.contains_key("scheme")
+            }
             _ => false,
         };
         if !matches_profile
@@ -43,11 +53,20 @@ impl<R: Read + Seek> DenseShard<R> {
             return Err(invalid("wrong Qwen4 dense override"));
         }
         header.validate_spans(len - header.data_start, Layout::QwenDense)?;
+        let packed = if text && profile == "v3-healed-24g" {
+            projections(&mut source, &header)?
+        } else {
+            BTreeMap::new()
+        };
         header.tensors.retain(|_, t| {
             t.dtype == "BF16" && (1..=3).contains(&t.shape.len())
                 || t.dtype == "I64" && t.shape.len() == 1
         });
-        Ok(Self { source, header })
+        Ok(Self {
+            source,
+            header,
+            packed,
+        })
     }
 
     // The first eight files have one extra logical shard.
@@ -69,7 +88,11 @@ impl<R: Read + Seek> DenseShard<R> {
             );
             header.start(&name, "BF16", &[1_250_028, 128])?;
         }
-        Ok(Self { source, header })
+        Ok(Self {
+            source,
+            header,
+            packed: BTreeMap::new(),
+        })
     }
 
     pub(crate) fn read_i64(&mut self, name: &str, len: usize) -> Result<Vec<i64>> {
@@ -154,6 +177,9 @@ impl<R: Read + Seek> DenseShard<R> {
         rows: usize,
         initial: f64,
     ) -> Result<Vec<f32>> {
+        if let Some(table) = self.packed.get(name) {
+            return table.project(&mut self.source, x, rows);
+        }
         let (size, _) = self.seek_rows(name, &[rows, x.len()], &(0..rows))?;
         let stride = x.len() * size;
         let batch = (128 * 1024 / stride).clamp(1, rows);
@@ -233,6 +259,53 @@ impl<R: Read + Seek> DenseShard<R> {
     }
 }
 
+// Exact projection inventory of the 24g override. In particular, no fallback to
+// a plain BF16 .weight is possible if a compressed record is missing.
+fn projections(file: &mut (impl Read + Seek), header: &Header) -> Result<BTreeMap<String, Table>> {
+    use Kind::*;
+    let names: Descriptions = serde_json::from_str(header.field("matrices")?)?;
+    if header.meta.contains_key("rotations") || header.meta.contains_key("source") {
+        return Err(invalid("unexpected Qwen4 24g header"));
+    }
+    let mut tables = BTreeMap::new();
+    let mut add = |prefix: &str, name: &str, shape, kind| -> Result<()> {
+        let key = format!("model.language_model.{prefix}.{name}");
+        let table = Table::open(file, header, &names, &key, shape, kind)?;
+        tables.insert(format!("{key}.weight"), table);
+        Ok(())
+    };
+    let mut hyper = |prefix: &str| -> Result<()> {
+        add(prefix, "input_mix_weight_down", [256, 8192], Int8Rtn)?;
+        add(prefix, "input_mix_weight_up", [8192, 256], Int8Rtn)
+    };
+    hyper("hyper_connection_mixer")?;
+    for i in 0..40 {
+        hyper(&format!("layers.{i}.attn_hyper_connection"))?;
+        hyper(&format!("layers.{i}.mlp_hyper_connection"))?;
+    }
+    add("layers.1.ple", "key_proj", [8192, 2048], Int8)?;
+    add("layers.1.ple", "value_proj", [2048, 2048], Int8)?;
+    for i in 0..40 {
+        if i % 4 == 3 {
+            let p = &format!("layers.{i}.self_attn");
+            add(p, "indexer.index_qk_proj", [640, 2048], Int8)?;
+            add(p, "k_proj", [512, 2048], Int8)?;
+            add(p, "v_proj", [512, 2048], Int8)?;
+            add(p, "q_proj", [8192, 2048], Out(6))?;
+            add(p, "o_proj", [2048, 4096], In)?;
+        } else {
+            let p = &format!("layers.{i}.linear_attn");
+            add(p, "in_proj_qkv", [8192, 2048], Out(5))?;
+            add(p, "in_proj_z", [4096, 2048], Out(5))?;
+            add(p, "out_proj", [2048, 4096], In)?;
+        }
+    }
+    if names.0.len() != tables.len() || header.tensors.len() != 1914 {
+        return Err(invalid("wrong Qwen4 24g matrix inventory"));
+    }
+    Ok(tables)
+}
+
 #[test]
 fn qwen_vectors_convolution_taps_and_hash_parameters() -> Result<()> {
     let header = serde_json::json!({
@@ -250,7 +323,7 @@ fn qwen_vectors_convolution_taps_and_hash_parameters() -> Result<()> {
     }
     data.extend(8i64.to_le_bytes());
     data.extend((1i64 << 41).to_le_bytes());
-    let mut d = DenseShard::open_qwen4(std::io::Cursor::new(data), "v3-healed-32g")?;
+    let mut d = DenseShard::open_qwen4(std::io::Cursor::new(data), "v3-healed-32g", true)?;
     assert_eq!(d.read_f32("bias", &[2])?, [-2., -1.]);
     assert_eq!(
         d.read_f32("conv", &[2, 1, 4])?,

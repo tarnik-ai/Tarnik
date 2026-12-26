@@ -153,16 +153,25 @@ before decoding. Run `cargo test --locked --offline --release --test qwen_vocab`
 for full-dimensional synthetic coverage. The layout was checked against the
 published JSON header. Validation with actual model payloads remains pending.
 
-## Offline Qwen4 v3-32g text reference
+## Offline Qwen4 v3 text reference
 
 `qwen4::Qwen4::open(root, manifest)` runs one unpadded sequence using the
-[pinned v3-32g profile](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/blob/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/manifests/exlr8-manifest-v3-32g.json).
+[v3-32g or v3-24g profile](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/manifests).
 The [40-layer text stack](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L1511-L1592)
 combines four residual streams, [BF16 PLE](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L941-L986)
 at zero-based layer 1, 30 gated DeltaNet layers, ten full attention layers
 and 40 MoE blocks. The shared and routed branches consume the same mixed input.
-A final mixer feeds the INT8 vocabulary head. The 24g profile is limited to
-the isolated MoE, projection and vocabulary APIs above.
+A final mixer feeds the selected vocabulary head.
+
+| Profile | Routed experts | Dense projections | Vocabulary head |
+| --- | --- | --- | --- |
+| `v3-32g` (default) | K5/K6 `mul1-f16` | BF16 | INT8 g32 |
+| `v3-24g` | K3/K4/K4.5 `pmul1x-f16` | BF16, 194 INT8 g32, 60 K5 and 50 K6 | K6 `mul1-f16` |
+
+The 24g override stores output-sharded K5/K6 projections and input-sharded
+K6 projections in different block orders. The reader checks the selected
+layout, matrix records and per-block hashes before using compressed data.
+Profile names identify releases. They do not establish memory requirements.
 
 The [attention selector](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L1111-L1201)
 retains up to 512 complete groups of four plus the unfinished tail. It ranks
@@ -185,6 +194,10 @@ printf '[17,29,41,53]\n' | cargo run --offline --locked --release --example qwen
     "$MODEL" --max-new-tokens 1 --logits-out next.f32
 TARNIK_QWEN4_DIR="$MODEL" cargo test --offline --locked --release --example qwen4_text -- --ignored
 ```
+
+For the 24g release, add `--profile v3-24g` to the example command after
+`"$MODEL"` and set `TARNIK_QWEN4_PROFILE=v3-24g` for the ignored test. The
+same flag selects the matching files for the stdin worker below.
 
 `prefill(&ids)` appends the prompt and returns 248320 next-token logits for its
 final position. `step(id)` advances a single token. A failed call or `reset()`
