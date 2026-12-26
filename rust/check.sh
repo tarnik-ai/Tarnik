@@ -11,7 +11,7 @@ if [[ -n ${TARNIK_TOKENIZER_DIR:-} ]]; then
     TARNIK_TOKENIZER_DIR=$(realpath -e "$TARNIK_TOKENIZER_DIR")
 fi
 fixture=$(mktemp -d)
-trap 'rm -f -- "$fixture/sampler"; rmdir -- "$fixture"' EXIT
+trap 'rm -f -- "$fixture/sampler" "$fixture/tools"; rmdir -- "$fixture"' EXIT
 export TARNIK_SAMPLE_WORKER="$fixture/sampler"
 "${CXX:-c++}" -std=c++17 -pthread -Icsrc tests/sample_stream_fixture.cpp -o "$TARNIK_SAMPLE_WORKER"
 
@@ -39,4 +39,7 @@ python3 rust/tests/launch_parity.py "$TARNIK_TEST_SERVER"
 python3 rust/tests/worker_lifecycle.py
 if [[ -n ${TARNIK_TOKENIZER_DIR:-} ]]; then
     python3 rust/tests/media_parity.py
+    "${CXX:-c++}" -std=c++17 -O2 -Icsrc tests/tool_stream_fixture.cpp -o "$fixture/tools"
+    python3 -m tools.bench_server_cpu --tokenizer "$TARNIK_TOKENIZER_DIR" --agent-worker "$fixture/tools" \
+        --server "$TARNIK_TEST_SERVER" --rounds 1 --warm 1 >/dev/null
 fi

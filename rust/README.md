@@ -168,6 +168,26 @@ python3 -m tools.bench_server_cpu --tokenizer "$TARNIK_TOKENIZER_DIR" \
   --rounds 5 --warm 4 --server rust/target/release/tarnik-server > "$out/rust.json"
 ```
 
+For an end-to-end tool session, compile the CPU fixture and pass it to
+the same benchmark. This runs six `lookup` calls with growing synthetic
+results followed by an answer. The client reuses the actual tool calls.
+The native parser checks every reconstructed prompt ID and thinking limit
+against the full template. Replies stop naturally before those limits.
+
+```sh
+out=$(mktemp -d)
+c++ -std=c++17 -O3 -Icsrc tests/tool_stream_fixture.cpp -o "$out/agent"
+python3 -m tools.bench_server_cpu --tokenizer "$TARNIK_TOKENIZER_DIR" \
+  --agent-worker "$out/agent" --rounds 5 --warm 4 > "$out/python-tools.json"
+python3 -m tools.bench_server_cpu --tokenizer "$TARNIK_TOKENIZER_DIR" \
+  --agent-worker "$out/agent" --rounds 5 --warm 4 \
+  --server rust/target/release/tarnik-server > "$out/rust-tools.json"
+```
+
+Each tool session includes local HTTP and client history assembly. The
+report records first and last time to first token, per-turn times, bytes
+in each worker command, prompt and output counts, and server memory.
+Cold samples are the first session after readiness. Startup is separate.
 The worker replays synthetic tokens at pipe speed. These timings measure the
 HTTP stack, template, tokenizer and process boundary only. Native platform
 tests, model quality, GPU resource use and inference performance are separate

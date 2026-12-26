@@ -2,6 +2,7 @@
 
 Run python -m tools.bench_server_cpu --tokenizer DIR >reference.json
 and repeat with --server /path/to/release-binary >candidate.json.
+Add --agent-worker PATH to replay seven turns through tests/tool_stream_fixture.cpp.
 The worker replays deterministic token records at pipe speed. No inference,
 GPU, prefix-cache performance or model throughput is measured.
 """
@@ -96,6 +97,85 @@ def expected(tok, note, sequence, messages, options, budget):
     return request, contract
 
 
+LOOKUP = [{"type": "function", "function": {
+    "name": "lookup", "description": "Return an offline report page.",
+    "parameters": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+}}]
+
+
+def conversation():
+    return [dict(role="system", content="Use one lookup at a time. Never fabricate data."),
+            dict(role="user", content="汇总 6 个离线批次。Read the six report pages in order, then report completion.")]
+
+
+def add_result(history, call, page, thought):
+    history.append(dict(role="assistant", content="", reasoning_content=thought, tool_calls=[call]))
+    history.append(dict(role="tool", tool_call_id=call["id"], content=page))
+
+
+def tool_plan(tok, normalize):
+    """Construct full, uncached prompts before timing. The worker checks every delta against them."""
+    rng = random.Random(20261227)
+    history, turns, script = conversation(), [], []
+    for i in range(7):
+        options, limit = [({"max_tokens": 16384, "thinking_budget": 8192}, 8192),
+                          ({"max_tokens": 32768, "reasoning": {"max_tokens": 16384}}, 16384),
+                          ({}, 32768 - 512)][i % 3]
+        text = tok.apply_chat_template(normalize(history), tools=LOOKUP, reasoning_effort="high", tokenize=False)
+        prompt = tok.encode(text)
+        thought = f"Check the next page. Step {i + 1}."
+        content = "All six pages received." if i == 6 else ""
+        tool = f"<tool_call><function=lookup><parameter=id>{i+1}</parameter></function></tool_call>"
+        reply = tok.encode(thought + "</think>\n" + (content or tool) + "<|im_end|>")
+        line = f"{limit} {','.join(map(str, prompt))} {','.join(map(str, reply))}\n"
+        script.append(line)
+        contract = dict(prompt_tokens=len(prompt), completion_tokens=len(reply), options=options,
+                        phase_limit=limit, script_sha256=digest(line.encode()), reasoning=thought, content=content)
+        page = None
+        if not content:
+            page = "\n".join(f"report {i+1} row {j}: {rng.choice(['pass', 'pending'])} "
+                             f"{rng.randrange(100, 500)} samples" for j in range(330))
+            call = dict(id=f"call_{i}", type="function",
+                        function=dict(name="lookup", arguments=json.dumps({"id": i + 1})))
+            add_result(history, call, page, thought)
+        turns.append((page, contract))
+    return "".join(script), turns
+
+
+def tool_session(proc, port, turns, trace, read_stream, session):
+    history, timings = conversation(), []
+    start = time.monotonic()
+    for i, (page, expected_turn) in enumerate(turns):
+        body = dict(messages=history, tools=LOOKUP, temperature=0, stream=True,
+                    stream_options={"include_usage": True}, **expected_turn["options"])
+        event = post(port, json.dumps(body, ensure_ascii=False).encode(), read_stream)
+        for key in ("prompt_tokens", "completion_tokens", "reasoning", "content"):
+            if event[key] != expected_turn[key]:
+                raise ValueError(f"turn {i + 1}: {key} differs from script")
+        if page is None:
+            if event["tool_calls"] or event["finish_reason"] != "stop":
+                raise ValueError("expected final stop without a tool call")
+        else:
+            call, = event["tool_calls"]
+            if (event["finish_reason"] != "tool_calls" or call["type"] != "function" or not call["id"]
+                    or call["function"]["name"] != "lookup"
+                    or json.loads(call["function"]["arguments"]) != {"id": i + 1}):
+                raise ValueError(f"turn {i + 1}: unexpected tool call")
+            add_result(history, call, page, event["reasoning"])
+        timings.append(dict(ttft_ms=event["ttft_s"] * 1000, total_ms=event["wall_sec"] * 1000))
+    total = (time.monotonic() - start) * 1000
+    records = trace.readlines()
+    if len(records) != len(timings):
+        raise ValueError("expected one worker command per tool turn")
+    for i, (row, timing) in enumerate(zip(records, timings), session * len(turns)):
+        index, cmd, size = row.split()
+        if int(index) != i or cmd != ("GEN_D" if i else "GEN"):
+            raise ValueError(f"turn {i + 1}: unexpected worker restart or missing delta")
+        timing["wire_bytes"] = int(size)
+    return dict(total_ms=total, first_ttft_ms=timings[0]["ttft_ms"], last_ttft_ms=timings[-1]["ttft_ms"],
+                turns=timings, **memory(proc.pid))
+
+
 def memory(pid):
     fields = {}
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -118,14 +198,18 @@ def ready(proc, port):
     raise RuntimeError("HTTP listener did not become ready")
 
 
-def measure(proc, port, request, contract, trace, read_stream):
+def post(port, request, read_stream):
     with closing(HTTPConnection("127.0.0.1", port, timeout=60)) as conn:
         start = time.monotonic()
         conn.request("POST", "/v1/chat/completions", request, {"Content-Type": "application/json"})
         response = conn.getresponse()
         if response.status != 200 or response.headers.get_content_type() != "text/event-stream":
             raise RuntimeError(f"unexpected HTTP response {response.status}: {response.read(512)!r}")
-        event = read_stream(response, start)
+        return read_stream(response, start)
+
+
+def measure(proc, port, request, contract, trace, read_stream):
+    event = post(port, request, read_stream)
     phases = [json.loads(line) for line in trace.readlines()]
     if phases != contract["phases"]:
         raise ValueError(f"native phase mismatch: {phases} vs {contract['phases']}")
@@ -141,7 +225,7 @@ def measure(proc, port, request, contract, trace, read_stream):
                 total_ms=round(event["wall_sec"] * 1000, 4), **memory(proc.pid))
 
 
-def run(args, server, vocab, variants, read_stream):
+def run(args, server, script, variants, read_stream):
     with tempfile.TemporaryDirectory(prefix="tarnik-http-") as temp:
         root = Path(temp)
         trace = root / "phases.jsonl"
@@ -149,11 +233,18 @@ def run(args, server, vocab, variants, read_stream):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        worker = [sys.executable, "-u", str(Path(__file__).resolve()), "--fixture", str(trace), vocab]
+        if args.agent_worker:
+            plan = root / "turns.txt"
+            plan.write_text(script, encoding="ascii")
+            worker = [str(args.agent_worker), str(plan), str(trace)]
+        else:
+            worker = [sys.executable, "-u", str(Path(__file__).resolve()), "--fixture", str(trace), script]
         cmd = [str(server)] if args.server else [sys.executable, "-u", str(server),
                                                  "--models-dir", temp, "--no-log-file"]
         cmd += ["--host", "127.0.0.1", "--port", str(port), "--tokenizer", str(args.tokenizer),
                 "--model-id", "cpu-fixture", "--mode", "nospec", "--engine-cmd", shlex.join(worker)]
+        if args.agent_worker:
+            cmd += ["--no-sampling", "--prefix-cache-slots", "0"]
         env = {k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")}
         env.update(TOKENIZERS_PARALLELISM="false", TOKIO_WORKER_THREADS="2",
                    HF_HUB_OFFLINE="1", PYTHONDONTWRITEBYTECODE="1", CUDA_VISIBLE_DEVICES="")
@@ -164,8 +255,12 @@ def run(args, server, vocab, variants, read_stream):
                 ready(proc, port)
                 ready_ms = round((time.monotonic() - started) * 1000, 4)
                 idle = memory(proc.pid)
-                runs = [measure(proc, port, *variants[i % len(variants)], records, read_stream)
-                        for i in range(1 + args.warm)]
+                if args.agent_worker:
+                    runs = [tool_session(proc, port, variants, records, read_stream, i)
+                            for i in range(1 + args.warm)]
+                else:
+                    runs = [measure(proc, port, *variants[i % len(variants)], records, read_stream)
+                            for i in range(1 + args.warm)]
                 return dict(ready_ms=ready_ms, idle=idle, cold=runs[0], warm=runs[1:])
             except Exception:
                 print((root / "server.log").read_text(errors="replace")[-1500:], file=sys.stderr)
@@ -187,7 +282,25 @@ def summary(rows):
         return dict(median=mid, mad=round(median(abs(v - mid) for v in values), 4),
                     minimum=min(values), maximum=max(values))
 
-    return dict(n=len(rows), **{key: stats(key) for key in rows[0]})
+    return dict(n=len(rows), **{key: stats(key) for key in rows[0] if key != "turns"})
+
+
+def plans(args, tok, serve):
+    if args.agent_worker:
+        yield "tool_session", *tool_plan(tok, serve.normalize_messages_for_qwen4)
+        return
+    words = """red green blue black yellow brown silver alpha beta gamma delta apple orange river
+        sea sky cloud leaf tree wind rain stone earth food water fire book page work number data
+        time code file open next first last north south east west low high day light sun moon home
+        car train field desk room plant life child play team school music word line text test case"""
+    alphabet = [ids[0] for word in words.split() if len(ids := tok.encode(" " + word)) == 1]
+    sequence = tokens(alphabet) if len(alphabet) >= 32 else []
+    if not sequence or tok.encode(tok.decode(sequence)) != sequence:
+        raise ValueError("fixture needs round-tripping single-word tokens")
+    for name, histories, options, budget in workloads():
+        variants = [expected(tok, serve.DEFAULT_THINK_BUDGET_NOTE, sequence, messages, options, budget)
+                    for messages in histories]
+        yield name, ",".join(map(str, alphabet)), variants
 
 
 def main():
@@ -197,6 +310,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tokenizer", required=True, type=Path)
     ap.add_argument("--server", type=Path, help="Rust service executable, omit for Python")
+    ap.add_argument("--agent-worker", type=Path, help="run only the multi-turn tool replay with this CPU fixture")
     ap.add_argument("--rounds", type=int, default=3, help="fresh processes per workload")
     ap.add_argument("--warm", type=int, default=3, help="repeats after first generation")
     args = ap.parse_args()
@@ -205,25 +319,18 @@ def main():
     args.tokenizer = args.tokenizer.resolve()
     server = (args.server or Path(serve.__file__)).resolve()
     tok = serve.LightweightQwen4Tokenizer(args.tokenizer)
-    words = """red green blue black yellow brown silver alpha beta gamma delta apple orange river
-        sea sky cloud leaf tree wind rain stone earth food water fire book page work number data
-        time code file open next first last north south east west low high day light sun moon home
-        car train field desk room plant life child play team school music word line text test case"""
-    alphabet = [ids[0] for word in words.split() if len(ids := tok.encode(" " + word)) == 1]
-    sequence = tokens(alphabet) if len(alphabet) >= 32 else []
-    if not sequence or tok.encode(tok.decode(sequence)) != sequence:
-        raise ValueError("fixture needs round-tripping single-word tokens")
     files = [Path(__file__), Path(serve.__file__), Path(eval_stream.__file__), args.tokenizer / "tokenizer.json",
              args.tokenizer / "chat_template.jinja"]
+    if args.agent_worker:
+        args.agent_worker = args.agent_worker.resolve()
+        files.append(args.agent_worker)
     report = dict(scope="loopback HTTP + tokenizer + scripted stdin, no inference",
                   server="rust" if args.server else "python", binary_sha256=digest(server.read_bytes()),
                   hashes={p.name: digest(p.read_bytes()) for p in files},
                   python=sys.version.split()[0], tokenizers=tokenizers.__version__,
                   cpus=sorted(os.sched_getaffinity(0)), cases={})
-    for name, histories, options, budget in workloads():
-        variants = [expected(tok, serve.DEFAULT_THINK_BUDGET_NOTE, sequence, messages, options, budget)
-                    for messages in histories]
-        rounds = [run(args, server, ",".join(map(str, alphabet)), variants, eval_stream.read_chat_stream)
+    for name, script, variants in plans(args, tok, serve):
+        rounds = [run(args, server, script, variants, eval_stream.read_chat_stream)
                   for _ in range(args.rounds)]
         cold = summary([row["cold"] for row in rounds])
         warm = summary([sample for row in rounds for sample in row["warm"]])
