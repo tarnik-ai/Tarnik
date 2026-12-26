@@ -21,6 +21,8 @@ def section(text, start, stop):
 def generate(tmp):
     iq = source("engine_iq.cu")
     fp = source("engine.cu")
+    cache = source("prefix_cache.cuh")
+    (tmp / "checkpoints.inc").write_text(cache[cache.index("namespace q4iq {"):])
     (tmp / "q4b.inc").write_text(section(fp, "struct Q4BGpuBundle {", "\n};") + "\n};\n")
     # Extract the original dimensions and the actual host allocations. Omit CUDA
     # copies, pointer arithmetic and unrelated allocations / kernel launches.
@@ -87,6 +89,12 @@ def check(tmp):
 
     records = []
     for variant, flags in [("cpp", []), ("rust", ["-DTARNIK_RUST_HOST", *link])]:
+        cache = build("checkpoints-" + variant, "rust/host/tests/checkpoints.cpp", flags)
+        history = subprocess.check_output([cache], stderr=subprocess.DEVNULL)
+        if variant == "cpp":
+            baseline = history
+        elif history != baseline:
+            raise AssertionError("prefix checkpoint choices differ between builds")
         reader = build("reader-" + variant, "tests/test_gguf_trunk.cpp", flags)
         run = subprocess.run([reader], capture_output=True)
         if run.returncode:

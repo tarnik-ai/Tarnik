@@ -1,4 +1,4 @@
-//! Check the native GEN_D* prefix without copying prompt storage.
+//! Match exact checkpoint blocks and check the GEN_D* protocol CRC.
 use std::{mem::size_of, slice};
 
 /// Validate the protocol CRC32 over the first `prefix` little-endian i64 IDs.
@@ -41,9 +41,61 @@ pub unsafe extern "C" fn tarnik_host_prefix_matches(
     }
 }
 
+/// Count the matching IDs through the last complete native checkpoint block.
+///
+/// # Safety
+/// Both pointers must remain readable for `limit` aligned i64 IDs for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarnik_checkpoint_limit(
+    saved: *const i64,
+    next: *const i64,
+    limit: usize,
+) -> usize {
+    if limit < 64
+        || limit > isize::MAX as usize / size_of::<i64>()
+        || saved.is_null()
+        || next.is_null()
+        || !saved.is_aligned()
+        || !next.is_aligned()
+    {
+        return 0;
+    }
+    // SAFETY: the caller supplies both arrays with the same checked extent.
+    let (a, b) = unsafe {
+        (
+            slice::from_raw_parts(saved, limit),
+            slice::from_raw_parts(next, limit),
+        )
+    };
+    a.as_chunks::<64>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<64>().0)
+        .take_while(|(x, y)| x == y)
+        .count()
+        * 64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_block_boundaries() {
+        let saved = [5; 512];
+        for count in [0, 63, 64, 65, 127, 128, 257, 512] {
+            for pos in 0..=512 {
+                let mut next = saved;
+                if pos < 512 {
+                    next[pos] = 0;
+                }
+                // SAFETY: count is at most the length of both arrays.
+                let limit =
+                    unsafe { tarnik_checkpoint_limit(saved.as_ptr(), next.as_ptr(), count) };
+                assert_eq!(limit, count.min(pos) / 64 * 64);
+            }
+        }
+    }
 
     #[test]
     fn checks_only_the_borrowed_prefix() {

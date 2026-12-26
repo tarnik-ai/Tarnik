@@ -62,6 +62,9 @@ typedef const char* (*TarnikQ4BUpload)(void* ctx, const uint8_t* data, size_t by
 const char* tarnik_upload_q4b(const char* path, void* ctx, TarnikQ4BUpload upload);
 #endif
 
+// Longest matching whole 64-token checkpoint. Each array covers limit IDs.
+size_t tarnik_checkpoint_limit(const int64_t* saved, const int64_t* next, size_t limit);
+
 // Borrow only for this call. CRC32 covers the first prefix IDs as little-endian i64s.
 bool tarnik_host_prefix_matches(const int64_t* ids, size_t count, size_t prefix, uint32_t crc);
 

@@ -1,4 +1,8 @@
 #pragma once
+// Tarnik modification: share one token chain across the optional Rust Host checkpoints.
+#ifdef TARNIK_RUST_HOST
+#include "tarnik_host.h"
+#endif
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -70,7 +74,9 @@ struct HybridPrefixCacheT {
     struct Slot {
         int pos = 0; // token count captured (always > 0 and pos % 64 == 0 when valid)
         uint64_t stamp = 0;
+#ifndef TARNIK_RUST_HOST
         std::vector<int64_t> prefix_ids;
+#endif
         std::vector<VisRec> vis_recs; // visual records with first < pos (empty = text-only prefix)
         uint8_t* h_blob = nullptr;
         size_t blob_bytes = 0;
@@ -86,11 +92,11 @@ struct HybridPrefixCacheT {
         size_t off_df_v      = 0;
     };
 
-    // Invariant: every valid slot's prefix_ids is a prefix of the tokens
-    // currently resident in KV. A miss/reset invalidates all slots, a hit
-    // invalidates slots deeper than the restored pos, and only prefill
-    // saves new slots -- so matching compares slot.prefix_ids to the new
-    // ids alone, with no separate live-token tracking.
+    // A miss resets all slots, a restore discards deeper ones, and prefill
+    // saves in increasing order. All active slots describe one token chain.
+#ifdef TARNIK_RUST_HOST
+    std::vector<int64_t> saved_ids;
+#endif
     std::vector<Slot> slots;
     uint64_t clock_tick = 0;
     bool enabled = false;
@@ -144,15 +150,23 @@ struct HybridPrefixCacheT {
             }
         }
         slots.clear();
+#ifdef TARNIK_RUST_HOST
+        std::vector<int64_t>().swap(saved_ids);
+#endif
         enabled = false;
     }
 
     ~HybridPrefixCacheT() { destroy(); }
 
     void invalidate_all() {
+#ifdef TARNIK_RUST_HOST
+        saved_ids.clear();
+#endif
         for (auto& s : slots) {
             s.pos = 0;
+#ifndef TARNIK_RUST_HOST
             s.prefix_ids.clear();
+#endif
             s.vis_recs.clear();
         }
     }
@@ -160,10 +174,16 @@ struct HybridPrefixCacheT {
     // Drop checkpoints deeper than the restored prefix (and anything that
     // diverged from it is already gone via invalidate_all on miss).
     void invalidate_after(int valid_len) {
+#ifdef TARNIK_RUST_HOST
+        if (valid_len <= 0) saved_ids.clear();
+        else if ((size_t)valid_len < saved_ids.size()) saved_ids.resize(valid_len);
+#endif
         for (auto& s : slots) {
             if (s.pos > valid_len) {
                 s.pos = 0;
+#ifndef TARNIK_RUST_HOST
                 s.prefix_ids.clear();
+#endif
                 s.vis_recs.clear();
             }
         }
@@ -176,14 +196,27 @@ struct HybridPrefixCacheT {
     // image; slots covering images require the exact same encoded images.
     int find_best_slot(const std::vector<int64_t>& new_ids, const std::vector<VisRec>& new_recs, bool need_df = false) const {
         if (!enabled || new_ids.size() <= 64) return -1;
+#ifdef TARNIK_RUST_HOST
+        size_t limit = 0;
+        for (const auto& s : slots) {
+            if (s.pos > 0 && (size_t)s.pos < new_ids.size() && (!need_df || s.has_df))
+                limit = std::max(limit, (size_t)s.pos);
+        }
+        limit = tarnik_checkpoint_limit(saved_ids.data(), new_ids.data(), std::min(limit, saved_ids.size()));
+        if (!limit) return -1;
+#endif
         int best_idx = -1;
         int best_pos = 0;
         for (int i = 0; i < (int)slots.size(); ++i) {
             const Slot& s = slots[i];
             if (s.pos <= 0 || (size_t)s.pos >= new_ids.size()) continue;
             if (need_df && !s.has_df) continue;
+#ifdef TARNIK_RUST_HOST
+            if ((size_t)s.pos > limit) continue;
+#else
             if ((int)s.prefix_ids.size() != s.pos) continue;
             if (std::memcmp(s.prefix_ids.data(), new_ids.data(), (size_t)s.pos * sizeof(int64_t)) != 0) continue;
+#endif
             size_t j = 0;
             bool vis_ok = true;
             for (const auto& r : new_recs) {
@@ -238,7 +271,12 @@ struct HybridPrefixCacheT {
         s.pos = pos;
         s.stamp = ++clock_tick;
         s.has_df = has_dflash && (s.off_df_k > 0 || s.off_df_v > 0);
+#ifdef TARNIK_RUST_HOST
+        if ((size_t)pos > saved_ids.size())
+            saved_ids.insert(saved_ids.end(), tokens_ptr + saved_ids.size(), tokens_ptr + pos);
+#else
         s.prefix_ids.assign(tokens_ptr, tokens_ptr + pos);
+#endif
         // store only the images this checkpoint actually covers
         s.vis_recs.clear();
         for (const auto& r : live_recs) {
