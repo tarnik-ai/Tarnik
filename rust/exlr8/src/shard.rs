@@ -6,6 +6,9 @@ use std::io::{Read, Result, Seek, SeekFrom};
 use std::path::Path;
 use xxhash_rust::xxh64::Xxh64;
 
+mod dense;
+pub use dense::DenseShard;
+
 const ALIGN: usize = 65536;
 // Only this Nano release uses the historical scheme label with
 // metadata constants omitted and explicit -f16 tensor keys. It is not a general alias.
@@ -32,6 +35,22 @@ struct Header {
 }
 
 impl Header {
+    fn read<R: Read + Seek>(source: &mut R, max: u64) -> Result<(Self, u64)> {
+        let file_len = source.seek(SeekFrom::End(0))?;
+        source.rewind()?;
+        let mut len = [0; 8];
+        source.read_exact(&mut len)?;
+        let start = u64::from_le_bytes(len)
+            .checked_add(8)
+            .filter(|&n| n <= file_len && n <= max && n % 8 == 0)
+            .ok_or_else(|| invalid("invalid EXLR8 header length"))?;
+        let mut json = vec![0; start as usize - 8];
+        source.read_exact(&mut json)?;
+        let mut header: Header = serde_json::from_slice(&json)?;
+        header.data_start = start;
+        Ok((header, file_len))
+    }
+
     fn field(&self, key: &str) -> Result<&str> {
         self.meta
             .get(key)
@@ -62,17 +81,19 @@ impl Header {
             }
             _ => return Err(invalid("unsupported EXLR8 scheme or weights ID")),
         }
-        self.validate_spans(file_len - self.data_start)
+        self.validate_spans(file_len - self.data_start, false)
     }
 
-    fn validate_spans(&self, payload: u64) -> Result<()> {
+    fn validate_spans(&self, payload: u64, dense: bool) -> Result<()> {
         let mut spans = Vec::new();
         for (name, t) in &self.tensors {
-            let size: u64 = match t.dtype.as_str() {
-                "I8" | "U8" => 1,
-                "F16" => 2,
-                "F32" | "I32" => 4,
-                "U64" | "I64" => 8,
+            let pad = name.starts_with("__pad.");
+            let size: u64 = match (dense, t.dtype.as_str()) {
+                (_, "U8") if pad => 1,
+                (false, "I8" | "U8") => 1,
+                (false, "F16") | (true, "BF16") => 2,
+                (_, "F32") | (false, "I32") => 4,
+                (false, "U64" | "I64") => 8,
                 _ => return Err(invalid(format!("unsupported dtype for {name}"))),
             };
             let [a, b] = t.data_offsets;
@@ -80,11 +101,11 @@ impl Header {
                 .shape
                 .iter()
                 .try_fold(size, |n, &d| n.checked_mul(d as u64));
-            let pad = name.starts_with("__pad.");
             if b <= a
                 || bytes != Some(b - a)
+                || (dense && !(1..=2).contains(&t.shape.len()))
                 || (pad && t.dtype != "U8")
-                || (!pad && self.data_start == ALIGN as u64 && a % ALIGN as u64 != 0)
+                || (!pad && (dense || self.data_start == ALIGN as u64) && a % ALIGN as u64 != 0)
             {
                 return Err(invalid(format!("invalid tensor span for {name}")));
             }
@@ -199,18 +220,7 @@ pub struct Shard<R> {
 
 impl<R: Read + Seek> Shard<R> {
     pub fn open(mut source: R) -> Result<Self> {
-        let file_len = source.seek(SeekFrom::End(0))?;
-        source.rewind()?;
-        let mut len = [0; 8];
-        source.read_exact(&mut len)?;
-        let start = u64::from_le_bytes(len)
-            .checked_add(8)
-            .filter(|&n| n <= file_len && n <= ALIGN as u64 && n % 8 == 0)
-            .ok_or_else(|| invalid("invalid EXLR8 header length"))?;
-        let mut json = vec![0; start as usize - 8];
-        source.read_exact(&mut json)?;
-        let mut header: Header = serde_json::from_slice(&json)?;
-        header.data_start = start;
+        let (header, file_len) = Header::read(&mut source, ALIGN as u64)?;
         header.validate(file_len)?;
         Ok(Self { source, header })
     }

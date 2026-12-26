@@ -165,6 +165,26 @@ existing `gdp_head_step` use f32. This CPU reference covers individual
 ordered tokens. It assumes no particular checkpoint storage, GPU rounding,
 tree verification or duplicate-position handling.
 
+### Mistral 5 Nano plain tensors
+
+Open a verified file from the [published dense directory](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/dense) with `DenseShard::open(file)`.
+The v4 headers for `exlr8-dense.safetensors` and `exlr8-vocab.safetensors`
+span 192 and 64 KiB respectively. The reader validates tensor ranges, names
+and shapes and returns the requested BF16 or F32 values as finite f32.
+
+- `dense.read_f32("layers.5.router_biases", &[512])` reads the score biases.
+- `dense.read_transposed_f32("layers.5.gate.weight", [512, 3072])` converts
+  the stored [out, in] matrix to [in, out] for the CPU router.
+- `vocab.read_rows_f32("tok_embeddings.weight", [262144, 3072], 7..8)`
+  reads one embedding. Use the same full shape for rows of `output.weight`.
+
+All shapes describe storage order. The reader never applies [runtime FP8
+quantization](https://docs.nvidia.com/nemo/automodel/nemo-automodel/nemo_automodel/components/models/nemochonk/config)
+or combines a BF16 projection with its separate `qscale_weight` tensor.
+It excludes packed matrices, including Qwen4 dense overrides.
+Release checksums remain the caller's responsibility.
+Run `cargo test --locked --offline --test dense` for synthetic data checks.
+
 ### Mistral 5 Nano latent expert FFN
 
 `mistral5::ffn` returns one 3072-value update before the residual write.

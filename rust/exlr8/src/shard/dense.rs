@@ -1,0 +1,109 @@
+//! Plain EXLR8 v4 dense and vocabulary files, selected by the caller.
+use super::{invalid, Header, Read, Result, Seek, SeekFrom, ALIGN};
+use std::ops::Range;
+
+/// A single seekable file of named BF16 and F32 tensors in storage order.
+pub struct DenseShard<R> {
+    source: R,
+    header: Header,
+}
+
+impl<R: Read + Seek> DenseShard<R> {
+    /// Read only the header. The Mistral 5 Nano dense header spans three 64 KiB blocks.
+    pub fn open(mut source: R) -> Result<Self> {
+        let (header, len) = Header::read(&mut source, 8 << 20)?;
+        if header.data_start % ALIGN as u64 != 0
+            || header.field("format")? != "exlr8-v4"
+            || !matches!(header.field("contents")?, "dense" | "vocab")
+            || header.meta.contains_key("scheme")
+            || header.meta.contains_key("matrices")
+        {
+            return Err(invalid("expected plain EXLR8 v4 dense or vocab tensors"));
+        }
+        header.validate_spans(len - header.data_start, true)?;
+        Ok(Self { source, header })
+    }
+
+    /// Read a vector or matrix by its exact stored name and shape, without applying scales.
+    pub fn read_f32(&mut self, name: &str, shape: &[usize]) -> Result<Vec<f32>> {
+        self.read(name, shape, 0..shape.first().copied().unwrap_or(0), false)
+    }
+
+    /// Read consecutive rows of a matrix. Shape is the full [rows, columns] on disk.
+    pub fn read_rows_f32(
+        &mut self,
+        name: &str,
+        shape: [usize; 2],
+        rows: Range<usize>,
+    ) -> Result<Vec<f32>> {
+        self.read(name, &shape, rows, false)
+    }
+
+    /// Convert a stored [out, in] projection directly to row-major [in, out].
+    pub fn read_transposed_f32(&mut self, name: &str, shape: [usize; 2]) -> Result<Vec<f32>> {
+        self.read(name, &shape, 0..shape[0], true)
+    }
+
+    fn read(
+        &mut self,
+        name: &str,
+        shape: &[usize],
+        rows: Range<usize>,
+        transpose: bool,
+    ) -> Result<Vec<f32>> {
+        let t = self
+            .header
+            .tensors
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing {name}")))?;
+        if t.shape != shape
+            || rows.is_empty()
+            || rows.end > t.shape[0]
+            || name.starts_with("__pad.")
+        {
+            return Err(invalid(format!(
+                "invalid dense tensor shape or rows for {name}"
+            )));
+        }
+        let width = shape.get(1).copied().unwrap_or(1);
+        let size = if t.dtype == "BF16" { 2 } else { 4 };
+        let count = rows
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| invalid("dense shape overflow"))?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| invalid("dense tensor too large"))?;
+        values.resize(count, 0.);
+        // Opening verified the entire byte range and element count.
+        let start = self.header.data_start
+            + t.data_offsets[0]
+            + rows.start as u64 * width as u64 * size as u64;
+        self.source.seek(SeekFrom::Start(start))?;
+        // Transpose a small batch of rows directly into contiguous output runs.
+        // For storage order, treat the entire selection as a single column.
+        let (stride, batch) = if transpose { (width, 16) } else { (1, 8192) };
+        let height = count / stride;
+        let mut buffer = vec![0; batch.min(height) * stride * size];
+        for pos in (0..height).step_by(batch) {
+            let n = (height - pos).min(batch);
+            let bytes = &mut buffer[..n * stride * size];
+            self.source.read_exact(bytes)?;
+            for (col, dst) in values.chunks_exact_mut(height).enumerate() {
+                let src = bytes[col * size..].chunks_exact(size).step_by(stride);
+                for (b, v) in src.zip(&mut dst[pos..pos + n]) {
+                    *v = if size == 2 {
+                        f32::from_le_bytes([0, 0, b[0], b[1]])
+                    } else {
+                        f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                    };
+                    if !v.is_finite() {
+                        return Err(invalid(format!("nonfinite tensor value in {name}")));
+                    }
+                }
+            }
+        }
+        Ok(values)
+    }
+}
