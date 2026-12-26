@@ -1,5 +1,5 @@
 [workspace]
-members = ["host", "hostio"]
+members = ["exlr8", "host", "hostio"]
 resolver = "3"
 
 [package]

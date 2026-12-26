@@ -1,0 +1,15 @@
+[package]
+name = "tarnik-exlr8"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "CPU reference for selected EXLR8 v4 expert projections"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+xxhash-rust = { version = "0.8", features = ["xxh64"] }
+
+[dev-dependencies]
+sha2 = "0.10"

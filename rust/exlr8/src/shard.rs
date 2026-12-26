@@ -1,0 +1,351 @@
+use crate::{invalid, unique_map, Expert, Matrix, Projection};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::io::{Read, Result, Seek, SeekFrom};
+use xxhash_rust::xxh64::Xxh64;
+
+const ALIGN: usize = 65536;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tensor {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [u64; 2],
+}
+
+#[derive(Deserialize)]
+struct Header {
+    #[serde(rename = "__metadata__", deserialize_with = "unique_map")]
+    meta: BTreeMap<String, String>,
+    #[serde(flatten, deserialize_with = "unique_map")]
+    tensors: BTreeMap<String, Tensor>,
+}
+
+impl Header {
+    fn field(&self, key: &str) -> Result<&str> {
+        self.meta
+            .get(key)
+            .map(String::as_str)
+            .ok_or_else(|| invalid(format!("missing metadata {key}")))
+    }
+
+    fn validate(&self, file_len: u64) -> Result<()> {
+        if self.field("format")? != "exlr8-v4" || self.field("scheme")? != "exlr8-trellis-v4" {
+            return Err(invalid("unsupported EXLR8 format or scheme"));
+        }
+        let mut spans = Vec::new();
+        for (name, t) in &self.tensors {
+            let size: u64 = match t.dtype.as_str() {
+                "I8" | "U8" => 1,
+                "F16" => 2,
+                "F32" | "I32" => 4,
+                "U64" | "I64" => 8,
+                _ => return Err(invalid(format!("unsupported dtype for {name}"))),
+            };
+            let [a, b] = t.data_offsets;
+            let bytes = t
+                .shape
+                .iter()
+                .try_fold(size, |n, &d| n.checked_mul(d as u64));
+            let pad = name.starts_with("__pad.");
+            if b <= a
+                || bytes != Some(b - a)
+                || (pad && t.dtype != "U8")
+                || (!pad && a % ALIGN as u64 != 0)
+            {
+                return Err(invalid(format!("invalid tensor span for {name}")));
+            }
+            spans.push((a, b));
+        }
+        spans.sort_unstable();
+        let mut end = 0;
+        for (a, b) in spans {
+            if a != end {
+                return Err(invalid("overlapping tensors or undeclared gaps"));
+            }
+            end = b;
+        }
+        if end == 0 || end.checked_add(ALIGN as u64) != Some(file_len) {
+            return Err(invalid("tensor spans disagree with file length"));
+        }
+        Ok(())
+    }
+
+    fn start(&self, name: &str, dtype: &str, shape: &[usize]) -> Result<u64> {
+        let t = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| invalid(format!("missing {name}")))?;
+        if t.dtype != dtype || t.shape != shape {
+            return Err(invalid(format!("wrong type or shape for {name}")));
+        }
+        Ok(ALIGN as u64 + t.data_offsets[0])
+    }
+
+    fn check_layer(&self, matrix: &Matrix<'_>) -> Result<()> {
+        if self.field("layer")?.parse::<u32>().ok() != Some(matrix.layer)
+            || self.meta.get("set_id").is_some_and(|s| s != matrix.set_id)
+        {
+            return Err(invalid("shard does not match the manifest layer or set"));
+        }
+        Ok(())
+    }
+
+    fn codes(&self, m: &Matrix<'_>, prefix: &str) -> Result<(u64, usize)> {
+        let book = m.encoding.codebook();
+        let text = self.field("codebook")?.to_ascii_lowercase();
+        let fields: Vec<_> = text
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .collect();
+        if fields[0] != book.name()
+            || book
+                .multipliers()
+                .iter()
+                .any(|n| !fields.contains(&format!("0x{n:08x}").as_str()))
+            || self.field("k")?.parse::<f64>().ok() != Some(f64::from(m.encoding.twice_k()) / 2.)
+            || self.field("gate_up_order")? != "grouped"
+            || self.field("down_order")? != "item128"
+        {
+            return Err(invalid(
+                "width, codebook or tile order disagrees with the requested projection",
+            ));
+        }
+        for key in self.tensors.keys() {
+            let name = key.strip_prefix("shared.").unwrap_or(key);
+            if let Some(suffix) = name.strip_prefix("trellis.") {
+                if suffix.split_once('.').map(|(_, s)| s) != Some(book.name()) {
+                    return Err(invalid("missing or conflicting codebook suffix"));
+                }
+            }
+        }
+        let size = m.unit_bytes();
+        let stride = match self.field("pad_halves")? {
+            "true" => size.div_ceil(ALIGN) * ALIGN,
+            "false" => size,
+            _ => return Err(invalid("invalid pad_halves")),
+        };
+        let total = stride
+            .checked_mul(m.intermediate / 128)
+            .and_then(|n| n.checked_mul(m.experts))
+            .ok_or_else(|| invalid("padded codes size overflow"))?;
+        let name = format!("{prefix}trellis.{}.{}", m.projection.name(), book.name());
+        Ok((self.start(&name, "U8", &[total])?, stride))
+    }
+}
+
+/// Seekable index or width file. Opening reads only the 64 KiB header.
+pub struct Shard<R> {
+    source: R,
+    header: Header,
+}
+
+impl<R: Read + Seek> Shard<R> {
+    pub fn open(mut source: R) -> Result<Self> {
+        let file_len = source.seek(SeekFrom::End(0))?;
+        source.rewind()?;
+        let mut len = [0; 8];
+        source.read_exact(&mut len)?;
+        if u64::from_le_bytes(len) != (ALIGN - 8) as u64 {
+            return Err(invalid("expected a 64 KiB EXLR8 header"));
+        }
+        let mut json = vec![0; ALIGN - 8];
+        source.read_exact(&mut json)?;
+        let header: Header = serde_json::from_slice(&json)?;
+        header.validate(file_len)?;
+        Ok(Self { source, header })
+    }
+
+    // All callers select a row of a previously shape-checked tensor.
+    fn row(
+        &mut self,
+        name: &str,
+        dtype: &str,
+        shape: &[usize],
+        row: usize,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let base = self.header.start(name, dtype, shape)?;
+        let mut bytes = vec![0; len];
+        self.source
+            .seek(SeekFrom::Start(base + (row * len) as u64))?;
+        self.source.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+}
+
+fn halves(bytes: &[u8]) -> Result<Vec<f32>> {
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| {
+            let bits = u32::from(u16::from_le_bytes(*b));
+            let sign = (bits & 0x8000) << 16;
+            let frac = bits & 0x3ff;
+            let mag = match (bits >> 10) & 31 {
+                0 => (frac as f32 / 16_777_216.).to_bits(),
+                31 => return Err(invalid("nonfinite half scale")),
+                exp => ((exp + 112) << 23) | (frac << 13),
+            };
+            Ok(f32::from_bits(sign | mag))
+        })
+        .collect()
+}
+
+fn rotate(vector: &mut [f32]) {
+    for block in vector.as_chunks_mut::<128>().0 {
+        let mut span = 1;
+        while span < 128 {
+            for pair in block.chunks_exact_mut(span * 2) {
+                let (l, r) = pair.split_at_mut(span);
+                for (x, y) in l.iter_mut().zip(r) {
+                    (*x, *y) = (*x + *y, *x - *y);
+                }
+            }
+            span *= 2;
+        }
+        for x in block {
+            *x /= 128_f32.sqrt();
+        }
+    }
+}
+
+impl Matrix<'_> {
+    /// Compute x W. Uses the selected index rows, one compressed unit, and one
+    /// decoded tile at a time. All checks must pass before output is modified.
+    pub fn matvec<I: Read + Seek, C: Read + Seek>(
+        &self,
+        index: &mut Shard<I>,
+        codes: &mut Shard<C>,
+        input: &[f32],
+        output: &mut [f32],
+    ) -> Result<()> {
+        if (input.len(), output.len()) != self.shape() {
+            return Err(invalid("matvec shape mismatch"));
+        }
+        index.header.check_layer(self)?;
+        codes.header.check_layer(self)?;
+        let (prefix, expert) = match self.expert {
+            Expert::Routed(e) => ("", e),
+            Expert::Shared => ("shared.", 0),
+        };
+        let (start, stride) = codes.header.codes(self, prefix)?;
+        let tag = format!("{prefix}{}", self.encoding.tag());
+        let p = self.projection.name();
+        let down = self.projection == Projection::Down;
+        let count = if self.gated { 3 } else { 2 };
+        // Gate, up, down occupy slots 0, 1, 2. Without a gate, up and down are 0, 1.
+        let slot = count * expert + self.projection as usize - usize::from(!self.gated);
+        let (n, h, i) = (self.experts, self.hidden, self.intermediate);
+        let units = i / 128;
+        let locations = index.row(
+            &format!("{tag}.index"),
+            "I64",
+            &[n, count, units, 2],
+            slot,
+            units * 16,
+        )?;
+        let sums = index.row(
+            &format!("{tag}.checksum"),
+            "U64",
+            &[n, count, units],
+            slot,
+            units * 8,
+        )?;
+        let (chan, block, sign) = if down {
+            ("suh", "sv_block", "out")
+        } else {
+            ("svh", "su_block", "in")
+        };
+        let channels = index.row(&format!("{tag}.{p}.{chan}"), "F16", &[n, i], expert, i * 2)?;
+        let blocks = index.row(
+            &format!("{tag}.{p}.{block}"),
+            "F16",
+            &[n, h / 128],
+            expert,
+            h / 64,
+        )?;
+        let mut sign_key = format!("{prefix}signs.{sign}");
+        if !index.header.tensors.contains_key(&sign_key) {
+            sign_key = format!("signs.{sign}");
+        }
+        let signs = index.row(&sign_key, "I8", &[h], 0, h)?;
+        let scales = halves(&blocks)?;
+        let mut hidden = Vec::with_capacity(h);
+        for (j, b) in signs.into_iter().enumerate() {
+            let v = scales[j / 128];
+            hidden.push(match b {
+                1 => v,
+                255 => -v,
+                _ => return Err(invalid("expected signs of +/-1")),
+            });
+        }
+        let mut inner = halves(&channels)?;
+        let (x, y_scale) = if down {
+            (&mut inner, hidden)
+        } else {
+            (&mut hidden, inner)
+        };
+        for (v, a) in x.iter_mut().zip(input) {
+            *v *= a;
+        }
+        rotate(x);
+        let mut y = vec![0.; output.len()];
+        let mut bytes = vec![0; self.unit_bytes()];
+        let locations = locations.as_chunks::<8>().0;
+        let sums = sums.as_chunks::<8>().0;
+        for u in 0..units {
+            let off = u64::from_le_bytes(locations[2 * u]);
+            let len = u64::from_le_bytes(locations[2 * u + 1]);
+            let expected = start + ((expert * units + u) * stride) as u64;
+            if off != expected || len != bytes.len() as u64 || off > i64::MAX as u64 {
+                return Err(invalid(format!("bad index range for {tag}.{p}, unit {u}")));
+            }
+            codes.source.seek(SeekFrom::Start(off))?;
+            codes.source.read_exact(&mut bytes)?;
+            let mut hash = Xxh64::new(0);
+            hash.update(&bytes);
+            hash.update(&channels[u * 256..(u + 1) * 256]);
+            hash.update(&blocks);
+            if hash.digest() != u64::from_le_bytes(sums[u]) {
+                return Err(invalid(format!(
+                    "checksum mismatch for {tag}.{p}, unit {u}"
+                )));
+            }
+            for (t, raw) in bytes.chunks_exact(self.encoding.tile_bytes()).enumerate() {
+                let tile = self.encoding.decode_tile(raw)?;
+                let (b, r, c) = (t / 64, t / 8 % 8, t % 8);
+                let (a, z) = if down { (u, b) } else { (b, u) };
+                let src = 128 * a + 16 * r;
+                let dst = 128 * z + 16 * c;
+                for (v, row) in x[src..src + 16].iter().zip(tile.as_chunks::<16>().0) {
+                    for (out, weight) in y[dst..dst + 16].iter_mut().zip(row) {
+                        *out += v * weight;
+                    }
+                }
+            }
+        }
+        rotate(&mut y);
+        for (v, scale) in y.iter_mut().zip(y_scale) {
+            *v *= scale;
+            if !v.is_finite() {
+                return Err(invalid("nonfinite matvec result"));
+            }
+        }
+        output.copy_from_slice(&y);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn binary16_side_data() {
+        let vals = halves(&[1, 0, 1, 128, 0, 188, 255, 123]).unwrap();
+        assert_eq!(vals, [2f32.powi(-24), -2f32.powi(-24), -1., 65504.]);
+        assert!(halves(&[0, 124]).is_err());
+        assert!(halves(&[1, 124]).is_err());
+    }
+}
