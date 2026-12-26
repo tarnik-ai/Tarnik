@@ -73,6 +73,10 @@ fn profile(root: &Path, name: &str) -> io::Result<Manifest> {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    args.decode.with_workspace(|| run(&args))
+}
+
+fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let open = || {
         Qwen4::open(
             &args.root,

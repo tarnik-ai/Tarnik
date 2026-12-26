@@ -32,6 +32,10 @@ struct Args {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    args.decode.with_workspace(|| run(&args))
+}
+
+fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let (layout, manifest, profile) =
         common::metadata(&args.root.join("params.json"), &args.manifest)?;
     let open = || Nano::open(&args.root, layout, args.decode.configure(manifest));

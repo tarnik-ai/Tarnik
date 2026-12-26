@@ -10,7 +10,7 @@ case ${1:-} in
 esac
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
-trap 'rm -f -- "$tmp/host" "$tmp/tiles.o" "$tmp/device"; rmdir -- "$tmp"' EXIT
+trap 'rm -f -- "$tmp/host" "$tmp/workspace" "$tmp/tiles.o" "$tmp/device"; rmdir -- "$tmp"' EXIT
 
 verify_tiles() {
     local -a features=()
@@ -23,6 +23,8 @@ verify_tiles() {
 }
 
 cxx=${CXX:-c++}
+"$cxx" -std=c++17 -O2 -pthread -Wall -Wextra -Werror tests/exlr8_workspace.cpp -o "$tmp/workspace"
+"$tmp/workspace"
 "$cxx" -x c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/exlr8_tiles.cu -o "$tmp/host"
 (unset TARNIK_EXLR8_CUDA_SM; verify_tiles "$tmp/host" 0)
 if [[ $mode == --cpu-only ]]; then exit 0; fi

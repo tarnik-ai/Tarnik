@@ -79,9 +79,11 @@ The JSON field `expert_projection` identifies the operator. The native path
 uses fused multiply-add, so bitwise equality with Rust is not expected.
 
 `Manifest::with_projector` supplies a checked `PackedProjection` and borrowed
-input and output slices per expert matrix. The synchronous CUDA bridge
-allocates one temporary device buffer, copies codes, activations and scales,
-launches a single projection and reads back the output before freeing the
+input and output slices per expert matrix. The CUDA examples reuse one
+device buffer within a single CLI invocation on one thread and device.
+It grows to the largest projection so far and is released at exit. Each
+call still copies codes, activations and scales, launches one projection
+and reads back its result synchronously. Standalone calls free their own
 buffer. A checksum failure prevents the call. Any operator error or nonfinite
 result discards the output. No fallback is implicit. Remove the runtime
 flag to switch back to Rust. The dense path, routing and state remain on CPU.

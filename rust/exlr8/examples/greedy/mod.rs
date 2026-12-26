@@ -43,6 +43,40 @@ pub fn greedy(logits: &[f32]) -> usize {
 }
 
 impl Decode {
+    /// The CLI opens exactly one model and runs it on the calling thread.
+    pub fn with_workspace(
+        &self,
+        run: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        #[cfg(feature = "native-projection")]
+        if self.native_projection {
+            unsafe extern "C" {
+                fn tarnik_exlr8_projection_scope(enter: u32) -> i32;
+            }
+            struct Scope<'a>(&'a mut i32);
+            impl Drop for Scope<'_> {
+                fn drop(&mut self) {
+                    // SAFETY: the guard never leaves this synchronous call.
+                    *self.0 = unsafe { tarnik_exlr8_projection_scope(0) };
+                }
+            }
+            // SAFETY: no pointers cross the ABI. Nested scopes are rejected.
+            if unsafe { tarnik_exlr8_projection_scope(1) } != 0 {
+                return Err("nested CUDA projection scope".into());
+            }
+            let mut released = 0;
+            {
+                let _scope = Scope(&mut released);
+                run()?;
+            }
+            if released != 0 {
+                return Err(format!("CUDA workspace release error {released}").into());
+            }
+            return Ok(());
+        }
+        run()
+    }
+
     pub fn configure(&self, manifest: Manifest) -> Manifest {
         #[cfg(feature = "native-projection")]
         if self.native_projection {

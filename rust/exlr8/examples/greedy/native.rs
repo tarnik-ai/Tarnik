@@ -28,7 +28,7 @@ pub fn project(p: &PackedProjection, input: &[f32], output: &mut [f32]) -> io::R
         Codebook::Pmul1xF16 => 1,
     };
     // SAFETY: lengths are from live slices, scale lengths match, and output
-    // is exclusively borrowed. The bridge retains no pointers on return.
+    // is exclusively borrowed. The bridge retains no borrowed host pointers.
     let rc = unsafe {
         tarnik_exlr8_project(
             p.codes.as_ptr(),
