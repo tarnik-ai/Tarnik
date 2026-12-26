@@ -74,6 +74,10 @@ const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
 typedef uint8_t* (*TarnikPleAllocate)(void* ctx, size_t bytes);
 const char* tarnik_load_fp8_ple(const char* dir, void* ctx, TarnikPleAllocate allocate);
 
+// Synchronous pread into len exclusive bytes. Return 0 on success, -1 on
+// early EOF, or a positive errno on error. The caller owns fd and dst.
+int tarnik_pread_exact(int fd, uint64_t offset, void* dst, size_t len);
+
 // Scatter rows of width bytes into a writable buffer. Both fd and dst are
 // borrowed synchronously. On error discard the partially written buffer.
 const char* tarnik_read_model_rows(int fd, uint64_t offset, void* dst, size_t dst_len,

@@ -69,7 +69,10 @@ All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
 * IQ borrows open descriptors for positional Q4IQ and GGUF reads. Rust scatters
   packed rows into the existing expert slots. The RAM PLE path revalidates
   the table on its own descriptor before filling the caller's host buffer.
-  The direct PLE path remains native.
+  Direct PLE workers use the same Rust read loop as contiguous tensors.
+  C++ owns block selection, alignment, staging and the buffered tail fallback.
+  On Linux, the CPU check exercises both paths with a sparse file above 4 GiB
+  and reports a skip if the test filesystem does not support direct I/O.
 * For NVFP4, Rust validates and maps each Q4B file. The C++ callback copies
   the payload synchronously and records device offsets. Rust releases the
   mapping before returning. Do not modify mapped files in place. An I/O error

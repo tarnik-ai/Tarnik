@@ -2,6 +2,53 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::{io, ptr};
 
+/// Read a contiguous extent. Preserve early EOF and errno for the PLE workers.
+///
+/// # Safety
+/// Borrow an open descriptor and len exclusively writable bytes for this call.
+/// A direct-I/O caller supplies the file's required alignment.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarnik_pread_exact(
+    fd: c_int,
+    offset: u64,
+    dst: *mut c_void,
+    len: usize,
+) -> c_int {
+    if dst.is_null()
+        || len > isize::MAX as usize
+        || (dst as usize).checked_add(len).is_none()
+        || offset > i64::MAX as u64 - len as u64
+    {
+        return libc::EINVAL;
+    }
+    let mut done = 0;
+    while done < len {
+        // SAFETY: each retry stays within the same exclusive allocation.
+        let got = unsafe {
+            libc::pread64(
+                fd,
+                dst.byte_add(done),
+                len - done,
+                (offset + done as u64) as i64,
+            )
+        };
+        if got < 0 {
+            let code = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO);
+            if code == libc::EINTR {
+                continue;
+            }
+            return code;
+        }
+        if got == 0 {
+            return -1;
+        }
+        done += got as usize;
+    }
+    0
+}
+
 /// Scatter tightly packed file rows directly into equally spaced host slots.
 /// Return null on success. Discard the destination on error after a partial read.
 ///
@@ -30,8 +77,16 @@ pub unsafe extern "C" fn tarnik_read_model_rows(
     {
         return c"Invalid model read extent".as_ptr();
     }
-    // A Qwen4 expert bank has 256 rows. A single row also covers ordinary
-    // tensors, raw slices and the entire RAM PLE table.
+    // Contiguous tensors use the same read loop as direct PLE blocks.
+    if rows == 1 || stride == width {
+        // SAFETY: the extent checks above cover the contiguous payload.
+        return if unsafe { tarnik_pread_exact(fd, offset, dst, width * rows) } == 0 {
+            ptr::null()
+        } else {
+            c"Short model read or I/O error".as_ptr()
+        };
+    }
+    // A Qwen4 expert bank has 256 rows.
     let mut vec = [libc::iovec {
         iov_base: ptr::null_mut(),
         iov_len: 0,

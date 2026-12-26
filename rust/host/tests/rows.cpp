@@ -1,7 +1,9 @@
 // Check the actual C ABI with a sparse file, nonzero stride and a short tail.
 #include "tarnik_host.h"
+#include <algorithm>
 #include <array>
 #include <cassert>
+#include <cerrno>
 #include <cstdio>
 #include <unistd.h>
 
@@ -28,14 +30,20 @@ int main() {
     assert(read(start, length, width, stride, SIZE_MAX));
     assert(read(start, length, width, SIZE_MAX, 2));
     assert(read(INT64_MAX, length, width, stride, n));
+    assert(tarnik_pread_exact(fd, UINT64_MAX, p, 1) == EINVAL);
+    assert(tarnik_pread_exact(-1, start, p, 1) == EBADF);
+    assert(tarnik_pread_exact(fd, start, nullptr, 1) == EINVAL);
     for (auto b : out) assert(b == 255);
     assert(!read(start, length, width, stride, n));
     for (size_t i = 0; i < length; ++i) {
         auto col = i % stride;
         assert(p[i] == (col < width ? src[i / stride * width + col] : 255));
     }
+    assert(!read(start, src.size(), width, width, n));
+    assert(std::equal(src.begin(), src.end(), p));
     assert(!ftruncate(fd, start + src.size() - 1));
     assert(read(start, length, width, stride, n));
+    assert(tarnik_pread_exact(fd, start, p, src.size()) == -1);
     assert(out.front() == 255 && out.back() == 255);
     assert(lseek(fd, 0, SEEK_CUR) == 0);
     assert(!std::fclose(f));

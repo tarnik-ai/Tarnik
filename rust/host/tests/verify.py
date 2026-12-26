@@ -92,6 +92,9 @@ def check(tmp):
 
     records = []
     for variant, flags in [("cpp", []), ("rust", ["-DTARNIK_RUST_HOST", *link])]:
+        direct = build("direct-" + variant, "rust/host/tests/direct.cpp",
+                       ["-Wl,--wrap=pread,--wrap=pread64,--wrap=tarnik_pread_exact", *flags])
+        subprocess.run([direct, tmp / "sparse.XXXXXX"], check=True)
         cache = build("checkpoints-" + variant, "rust/host/tests/checkpoints.cpp", flags)
         history = subprocess.check_output([cache], stderr=subprocess.DEVNULL)
         if variant == "cpp":

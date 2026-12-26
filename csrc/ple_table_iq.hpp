@@ -1,6 +1,7 @@
 // ple_table_iq.hpp — external PLE n-gram GGUF table: metadata parse/validation, CPU row
 // resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and Linux O_DIRECT
 // reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
+// Tarnik modification: optionally read direct-I/O blocks through Rust on Linux.
 //
 // The PLE table is the first GGUF tensor: per_layer_token_embd.weight [128, rows]
 // (ne0 = 128 fast axis => one row per n-gram head entry, row_bytes = 4 blocks):
@@ -24,6 +25,9 @@
 #include "model_format_iq.hpp"
 
 #if defined(__linux__)
+#ifdef TARNIK_RUST_HOST
+#include "tarnik_host.h"
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <cstdlib>
@@ -452,25 +456,26 @@ struct PleDirect {
                 if (i >= my->size()) break;
                 uint64_t off = (uint64_t)(*my)[i] * alg;  // absolute alg-aligned file offset
                 uint8_t* dst = arena + i * alg;
-                size_t done = 0;
                 size_t want = (off >= file_size) ? 0 : std::min<size_t>(alg, (size_t)std::min<uint64_t>(alg, file_size - off));
                 int rfd = (want < alg) ? fd_buf : fd;  // partial tail block: buffered fd (O_DIRECT length must be block-aligned)
+#ifdef TARNIK_RUST_HOST
+                const int status = tarnik_pread_exact(rfd, off, dst, want);
+#else
+                size_t done = 0;
+                int status = 0;
                 while (done < want) {
                     ssize_t g = ::pread(rfd, dst + done, want - done, (off_t)(off + done));
-                    if (g < 0) {
-                        if (errno == EINTR) continue;
-                        if (!io_failed.exchange(true)) io_err = std::string("pread failed at block ") +
-                            std::to_string((*my)[i]) + ": " + strerror(errno);
-                        break;
-                    }
-                    if (g == 0) {
-                        if (!io_failed.exchange(true)) io_err = "pread hit EOF (truncated PLE table)";
-                        break;
-                    }
+                    if (g < 0 && errno == EINTR) continue;
+                    if (g <= 0) { status = g < 0 ? errno : -1; break; }
                     done += (size_t)g;
                 }
+#endif
                 if (want < alg) memset(dst + want, 0, alg - want);  // tail block: zero-pad past EOF
-                if (done < want) next_idx.store(my->size());  // short read: bail out of remaining reads
+                if (status) {
+                    if (!io_failed.exchange(true)) io_err = status < 0 ? "pread hit EOF (truncated PLE table)" :
+                        std::string("pread failed at block ") + std::to_string((*my)[i]) + ": " + strerror(status);
+                    next_idx.store(my->size());
+                }
             }
             {
                 std::lock_guard<std::mutex> lk(mu);  // predicate under mu: no lost wakeup
