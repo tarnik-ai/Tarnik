@@ -119,7 +119,9 @@ struct Decoder<'a> {
     tool: Option<Vec<u32>>,
     eos: bool,
     stop: Stop,
-    warnings: [usize; 3],
+    literal: usize,
+    malformed: (usize, usize),
+    undeclared: (usize, usize),
 }
 
 impl Decoder<'_> {
@@ -170,9 +172,15 @@ impl Decoder<'_> {
                 self.reply.tool(call);
             }
             Err(why) => {
-                self.warnings[if why == Reject::Malformed { 0 } else { 2 }] += 1;
                 let tail = if closed { toolcalls::END } else { "" };
-                self.content(&format!("{}{inner}{tail}", toolcalls::START), false);
+                let raw = format!("{}{inner}{tail}", toolcalls::START);
+                let (count, chars) = match why {
+                    Reject::Malformed => &mut self.malformed,
+                    Reject::Undeclared => &mut self.undeclared,
+                };
+                *count += 1;
+                *chars += raw.chars().count();
+                self.content(&raw, false);
             }
         }
         Ok(())
@@ -206,12 +214,52 @@ impl Decoder<'_> {
             self.tool = Some(vec![]);
         } else {
             if id == self.tokens.tool {
-                self.warnings[1] += 1;
+                self.literal += 1;
             }
             self.partial.push(id);
             self.flush(false)?;
         }
         Ok(())
+    }
+
+    fn log(&self, report: &Report) {
+        use crate::diagnostics::line;
+        let id = &self.reply.id;
+        let (text, calls) = self.reply.output_counts();
+        for (kind, (count, chars)) in [
+            ("tool_call_text_without_tools", (self.literal, text)),
+            ("tool_call_undeclared_fn", self.undeclared),
+            ("tool_call_parse_failed", self.malformed),
+        ] {
+            if count != 0 {
+                line(format_args!(
+                    "[warn] {kind} req={id} count={count} text_chars={chars}"
+                ));
+            }
+        }
+        let tools = self
+            .tools
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let api = match self.opts.api {
+            Api::Responses => "responses-",
+            Api::Anthropic => "anthropic-",
+            _ => "",
+        };
+        let mode = if self.opts.stream { "stream" } else { "sync" };
+        line(format_args!(
+            "[gen] {api}{mode} prompt={} comp={} {} finish={} tools={tools} text_chars={text} \
+             tool_calls={calls} tool_parse_failed={} tc_text_no_tools={} tc_undeclared_fn={} id={id}",
+            report.prompt,
+            report.completion,
+            report.rates(),
+            report.finish_reason,
+            self.malformed.0,
+            self.literal,
+            self.undeclared.0
+        ));
     }
 }
 
@@ -257,6 +305,7 @@ fn timings(prompt: usize, phases: &[Phase], injected: usize, stop: Option<String
         return report;
     }
     let (mut timed, mut decoded, mut seconds, mut accepted) = (0, 0, 0., 0.);
+    let (mut missing, mut untimed) = (0, 0);
     let mut details = Vec::new();
     for phase in phases {
         let s = &phase.stats;
@@ -288,8 +337,18 @@ fn timings(prompt: usize, phases: &[Phase], injected: usize, stop: Option<String
                     _ => steps as f64 / s.decode_tps,
                 };
             }
+        } else if !extra {
+            // A discarded native tail has timings, but for a different token count.
+            missing += 1;
+            untimed += k;
         }
         details.push(item);
+    }
+    if missing != 0 {
+        crate::diagnostics::line(format_args!(
+            "[warn] phase_stats_missing phases={missing}/{} tokens={untimed}",
+            phases.len()
+        ));
     }
     data["timing_complete"] = json!(timed == n);
     data["timed_tokens"] = json!(timed);
@@ -375,14 +434,17 @@ impl Runtime<'_> {
             tool: None,
             eos: false,
             stop: Stop::default(),
-            warnings: [0; 3],
+            literal: 0,
+            malformed: (0, 0),
+            undeclared: (0, 0),
         };
         if !send(tx, decoder.reply.take()).await {
             return Err(EngineError::Cancelled);
         }
         let mut sampling = opts.sampling.clone();
         let room = opts.max_tokens;
-        let mut limit = opts.first_limit(room, self.args.thinking_answer_reserve);
+        let first_limit = opts.first_limit(room, self.args.thinking_answer_reserve);
+        let mut limit = first_limit;
         let guard = opts.thinking() && !self.args.no_thinking_loop_guard;
         let guarded_answer = opts.thinking() && (guard || opts.budget > 0 || limit < room);
         let mut phases = vec![];
@@ -505,17 +567,27 @@ impl Runtime<'_> {
         decoder.finish_tool(false).map_err(EngineError::Server)?;
         decoder.flush(true).map_err(EngineError::Server)?;
         decoder.content("", true);
-        let mut report = timings(prompt, &phases, injected, decoder.stop.matched);
+        let mut report = timings(prompt, &phases, injected, decoder.stop.matched.take());
+        if phases.len() > 1 {
+            let first = phases[0].stats.completion_tokens;
+            let last = &phases.last().unwrap().stats;
+            let budget = if opts.budget == 0 && first_limit < room {
+                first_limit
+            } else {
+                opts.budget
+            };
+            crate::diagnostics::line(format_args!(
+                "[gen] thinking-budget think_budget_hit={} phase1_hit_max_new={} budget={budget} room={room} \
+                 phase1={first} close={injected} phase2={} phase2_prefill={:.0} tok/s",
+                u8::from(injected > 0),
+                u8::from(first >= first_limit),
+                last.completion_tokens,
+                last.prefill_tps
+            ));
+        }
         report.truncated = interrupted
             || (unclosed && opts.api == Api::Responses)
             || (!decoder.eos && report.stop.is_none() && report.completion >= room);
-        let [bad, literal, unknown] = decoder.warnings;
-        if bad + literal + unknown != 0 {
-            crate::diagnostics::line(format_args!(
-                "[gen] id={} tool_parse_failed={bad} tc_text_no_tools={literal} tc_undeclared_fn={unknown}",
-                decoder.reply.id
-            ));
-        }
         if opts.api == Api::Responses {
             report.stop_reason = if decoder.eos {
                 "eos"
@@ -526,6 +598,7 @@ impl Runtime<'_> {
             };
         }
         let result = decoder.reply.finish(&mut report);
+        decoder.log(&report);
         if !send(tx, decoder.reply.take()).await {
             return Err(EngineError::Cancelled);
         }

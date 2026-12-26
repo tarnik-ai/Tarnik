@@ -120,7 +120,7 @@ def worker(trace):
             continue
 
         reply = [*map(ord, "ok"), serve.STOP_TOKEN_IM_END]
-        if prompt == "think":
+        if prompt in ("think", "untimed"):
             reply = [ord("r"), ord("r"), serve.TOK_THINK_END, *reply]
         elif prompt in ("spaced", "blank"):
             text = "\nplan \n" if prompt == "spaced" else " \n"
@@ -143,6 +143,9 @@ def worker(trace):
         elif prompt == "tool":
             reply = [serve.TOK_TOOL_CALL_START, *map(ord, CALL),
                      serve.TOK_TOOL_CALL_END, serve.STOP_TOKEN_IM_END]
+        elif prompt == "blocks":
+            reply = [serve.TOK_TOOL_CALL_START, *map(ord, CALL), serve.TOK_TOOL_CALL_END] * 2
+            reply.extend([serve.TOK_TOOL_CALL_START, ord("?"), serve.TOK_TOOL_CALL_END, serve.STOP_TOKEN_IM_END])
         elif prompt.startswith("echo"):
             reply = [*map(ord, prompt[4:]), serve.STOP_TOKEN_IM_END]
         reply = reply[:int(limit)]
@@ -155,6 +158,9 @@ def worker(trace):
                 # The first token in a resumed-sampling trace consumes no draw.
                 mask = "".join("1" if offset + i else "0" for i in range(len(batch)))
                 print("TR " + mask if cmd == "GEN_SPCR" else "T", ",".join(map(str, batch)))
+        if prompt == "untimed":
+            print(f"DONE {len(reply)} 100 0 1")
+            continue
         ms = 20 if "</think>" in prompt else 10
         print(f"DONE {len(reply)} 100 10 1 reused=0 prefilled={len(ids)} prefill_ms={ms} decode_ms={ms}")
 
@@ -623,6 +629,61 @@ class ServerParity(_ServerCase):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(echo, range(4))), ["0", "1", "2", "3"])
+
+
+class ToolDiagnostics(_ServerCase):
+    def records(self, path, body):
+        log = self.trace.with_name("server.log")
+        offset = log.stat().st_size
+        self.request(path, body)
+        for _ in range(100):
+            lines = log.read_bytes()[offset:].decode().splitlines()
+            if any(line.startswith("[gen]") and " tools=" in line for line in lines):
+                return [line for line in lines if line.startswith(("[warn]", "[gen]"))]
+            time.sleep(0.01)
+        self.fail(lines)
+
+    def test_phase_warnings_exclude_deliberately_discarded_tokens(self):
+        for prompt, cap, budget, close, hit in (("untimed", 8, 2, 1, 1), ("natural", 8, 2, 0, 1),
+                                                ("loop", 162, 0, 1, 0)):
+            with self.subTest(prompt=prompt):
+                records = self.records(CHAT, chat(prompt, reasoning_effort="high", max_tokens=cap,
+                                                  thinking_budget=budget))
+                self.assertEqual([r for r in records if r.startswith("[warn] phase_stats_missing")],
+                                 ["[warn] phase_stats_missing phases=1/2 tokens=2"] if prompt == "untimed" else [])
+                self.assertIn(f"[gen] thinking-budget think_budget_hit={close} phase1_hit_max_new={hit} "
+                              f"budget={budget or 98} room={cap} ", "\n".join(records))
+                self.assertIn(f"timing_complete={int(prompt == 'natural')}", records[-1])
+
+    def test_one_warning_per_kind_then_generation_counts(self):
+        raw = len(serve.TAG_TC_START + CALL + serve.TAG_TC_END)
+        bad = len(serve.TAG_TC_START + "?" + serve.TAG_TC_END)
+        for path in (CHAT, RESPONSES, MESSAGES):
+            for stream in (False, True):
+                for name in (None, "demo", "other"):
+                    with self.subTest(path=path, stream=stream, name=name):
+                        body = chat("blocks") if path != RESPONSES else {"input": "blocks", "reasoning_effort": "off"}
+                        if name:
+                            tool = {"name": name, "parameters": {"type": "object"}}
+                            body["tools"] = [{CHAT: {"type": "function", "function": tool},
+                                             RESPONSES: dict(tool, type="function"),
+                                             MESSAGES: dict(name=name, input_schema=tool["parameters"])}[path]]
+                        lines = self.records(path, dict(body, stream=stream, max_tokens=512))
+                        text = bad if name == "demo" else 2 * raw + bad
+                        expected = []
+                        if not name:
+                            expected.append(("tool_call_text_without_tools", 3, text))
+                        if name == "other":
+                            expected.append(("tool_call_undeclared_fn", 2, 2 * raw))
+                        if name:
+                            expected.append(("tool_call_parse_failed", 1, bad))
+                        self.assertEqual(len(lines), 1 + len(expected), lines)
+                        for line, (kind, count, chars) in zip(lines, expected):
+                            self.assertRegex(line, rf"^\[warn\] {kind} req=\S+ count={count} text_chars={chars}$")
+                        self.assertIn(f" tools={int(bool(name))} text_chars={text} tool_calls={2 if name == 'demo' else 0}"
+                                      f" tool_parse_failed={int(bool(name))} tc_text_no_tools={0 if name else 3}"
+                                      f" tc_undeclared_fn={2 if name == 'other' else 0}", lines[-1])
+                        self.assertNotIn(CALL, "".join(lines))
 
 
 class VisionDiscovery(_ServerCase):

@@ -25,6 +25,31 @@ pub struct Report {
 }
 
 impl Report {
+    pub(crate) fn rates(&self) -> String {
+        let show = |value: Option<f64>, precision, suffix: &str| {
+            value
+                .map(|v| format!("{v:.precision$}{suffix}"))
+                .unwrap_or_else(|| "n/a".into())
+        };
+        let mut rates = format!(
+            "prefill={} tok/s decode={} tok/s accept={}",
+            show(self.prefill, 0, ""),
+            show(self.decode, 1, ""),
+            show(self.accept, 2, "x")
+        );
+        let d = &self.details;
+        if let Some(complete) = d["timing_complete"].as_bool() {
+            rates.push_str(&format!(
+                " timing_complete={} timed_tokens={} untimed_tokens={} injected_tokens={}",
+                u8::from(complete),
+                d["timed_tokens"],
+                d["untimed_tokens"],
+                d["injected_tokens"]
+            ));
+        }
+        rates
+    }
+
     fn usage(&self, api: Api) -> Value {
         let (prompt, completion, total) =
             (self.prompt, self.completion, self.prompt + self.completion);
@@ -321,6 +346,21 @@ impl<'a> Reply<'a> {
         self.calls.push(call);
     }
 
+    fn visible_text(&self) -> &str {
+        if self.options.api == Api::Chat
+            && !self.options.stream
+            && !self.reasoning.trim().is_empty()
+        {
+            self.text.trim_start_matches('\n')
+        } else {
+            &self.text
+        }
+    }
+
+    pub(crate) fn output_counts(&self) -> (usize, usize) {
+        (self.visible_text().chars().count(), self.calls.len())
+    }
+
     pub fn finish(&mut self, report: &mut Report) -> Value {
         self.close();
         let has_tools = !self.calls.is_empty();
@@ -349,11 +389,7 @@ impl<'a> Reply<'a> {
                     return Value::Null;
                 }
                 let reasoning = self.reasoning.trim();
-                let text = if reasoning.is_empty() {
-                    self.text.as_str()
-                } else {
-                    self.text.trim_start_matches('\n')
-                };
+                let text = self.visible_text();
                 let mut message = json!({"role":"assistant","content": (!text.is_empty() || !has_tools).then_some(text)});
                 if !reasoning.is_empty() {
                     message["reasoning_content"] = json!(reasoning);

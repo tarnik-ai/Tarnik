@@ -1,5 +1,10 @@
 # Tool-call contract（工具调用契约）
 
+**Tarnik 修改，2026-12-27**　可选 Rust 服务端的 Qwen 路径也遵守以下六种请求的工具门控、计数和告警规则。
+运行 `python3 -m unittest tests.test_server_parity.ToolDiagnostics` 验证 Python，
+再设置 `TARNIK_TEST_SERVER` 指向 Rust 可执行文件重跑。用例检查多次异常合并为每类一条告警，
+并区分缺少计时与主动丢弃的推测 token。Rust 默认写 stderr，`--log-file` 可显式保存副本。
+
 日期：2026-12-19。来源：Trident 运行 `runs/quick-jobs/tmpliu9v66d` 崩溃调查 + 用户原则 v3 定稿。
 实现：`tools/serve.py` 的 `ToolCallGate`（六条路径：chat sync/stream、responses sync/stream、anthropic sync/stream）。
 
