@@ -1,5 +1,6 @@
 //! Local, opt-in Rust HTTP frontend for the existing Tarnik native worker.
 mod info;
+mod search;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
@@ -225,8 +226,10 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let show = path == "/api/show";
+    let search = matches!(path, "/v1/search" | "/search");
     let api = match path {
-        "/chat/completions" | "/v1/chat/completions" | "/api/show" => Api::Chat,
+        _ if search || show => Api::Chat,
+        "/chat/completions" | "/v1/chat/completions" => Api::Chat,
         "/responses" | "/v1/responses" => Api::Responses,
         "/messages" | "/v1/messages" => Api::Anthropic,
         "/messages/count_tokens" | "/v1/messages/count_tokens" => Api::Count,
@@ -239,7 +242,11 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
             );
         }
     };
-    let cap = if show { 65536 } else { 64 * 1024 * 1024 };
+    let cap = if show || search {
+        65536
+    } else {
+        64 * 1024 * 1024
+    };
     if length > cap {
         return if show {
             invalid(api, "body too large")
@@ -269,6 +276,19 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
     }
     if show {
         return app.show(&bytes);
+    }
+    if search {
+        let body = if bytes.is_empty() {
+            json!({})
+        } else if let Ok(v) = serde_json::from_slice(&bytes) {
+            v
+        } else {
+            return invalid(api, "Invalid JSON body");
+        };
+        return match search::search(body).await {
+            Ok(value) => Json(value).into_response(),
+            Err(reason) => invalid(api, &reason),
+        };
     }
     let app2 = app.clone();
     let prepared = tokio::task::spawn_blocking(move || app2.prepare(api, bytes)).await;

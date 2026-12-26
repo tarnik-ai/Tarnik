@@ -10,10 +10,14 @@ axum = "0.7"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
+form_urlencoded = "1"
 futures-util = "0.3"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 memchr = "2"
 minijinja = { version = "2", features = ["preserve_order"] }
+quick-xml = { version = "0.42", features = ["escape-html"] }
 regex = "1"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
@@ -23,6 +27,7 @@ time = { version = "0.3", features = ["formatting"] }
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+tower = { version = "0.5", features = ["util"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]

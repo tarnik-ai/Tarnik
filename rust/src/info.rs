@@ -118,7 +118,7 @@ impl Server {
             "track":plan.track,"backend":plan.track,"models_dir":(!custom).then_some(&plan.models),
             "precision":precision,"host":self.address.ip().to_string(),"api_key_valid":valid_key,
             "mode":arg.mode,"sampling_enabled":plan.sampling,"vision":vision,
-            "features":if vision{vec!["vision"]}else{vec![]},"pid":std::process::id()})
+            "features":if vision{vec!["search","vision"]}else{vec!["search"]},"pid":std::process::id()})
     }
 
     fn telemetry(&self) -> Value {

@@ -257,6 +257,16 @@ class ServerParity(_ServerCase):
                         {"Host": "external.invalid", "x-api-key": "parity-fixture"}]:
             self.assertEqual(self.request("/v1/models", headers=headers)["data"][0]["id"], "parity")
 
+    def test_search_offline_validation(self):
+        before = self.commands()
+        self.assertIn("search", self.request("/health")["features"])
+        for path in ("/v1/search", "/search"):
+            for body, code in [(b"{", 400), ([], 400), ({"query": "  "}, 400), (b" " * 65537, 413)]:
+                with self.subTest(path=path, status=code):
+                    self.assertEqual(self.request(path, body, code)["error"]["type"], "invalid_request_error")
+            self.request(path, {}, 401, {"Host": "external.invalid"})
+        self.assertEqual(self.commands(), before)
+
     def test_messages_count_sync_and_stream(self):
         body = chat([{"type": "text", "text": "hello"}], thinking={"type": "disabled"}, max_tokens=8)
         before = self.commands()
