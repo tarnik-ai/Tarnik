@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
-Tarnik modifications: service identity, tokenizers 1.x, launch preview and IQ settings.
+Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ settings and background Windows processes.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -460,6 +460,7 @@ def probe_gpu_memory() -> Dict[str, Any]:
                 "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
                 "--format=csv,noheader,nounits",
             ],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
             stderr=subprocess.DEVNULL,
             timeout=2,
@@ -511,6 +512,7 @@ def detect_nvidia_gpu() -> Tuple[str, int, int]:
                 "--query-gpu=index,name,memory.total,compute_cap",
                 "--format=csv,noheader,nounits",
             ],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
             stderr=subprocess.DEVNULL,
         ).strip().splitlines()
@@ -1408,6 +1410,7 @@ class EngineWorker:
             self.proc = subprocess.Popen(
                 self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True, bufsize=1, env=env, pass_fds=pass_fds,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except BaseException:
             self.stop()

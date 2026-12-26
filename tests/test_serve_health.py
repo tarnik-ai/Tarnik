@@ -1,3 +1,4 @@
+# Tarnik modifications: ensure probes and worker stay console-free on Windows.
 import io
 import json
 import unittest
@@ -9,6 +10,19 @@ from tools import serve
 
 
 class HealthExposureTests(unittest.TestCase):
+    def test_background_children_use_no_window_when_available(self):
+        with patch.object(serve.sys, "platform", "win32"), \
+                patch.object(serve.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
+                patch.object(serve.subprocess, "check_output", return_value="") as probe, \
+                patch.object(serve.subprocess, "Popen", side_effect=OSError("missing")) as worker:
+            serve.detect_nvidia_gpu()
+            serve.probe_gpu_memory()
+            with self.assertRaises(OSError):
+                serve.EngineWorker(["dummy"])
+            self.assertEqual(probe.call_count, 2)
+            for call in [*probe.call_args_list, worker.call_args]:
+                self.assertEqual(call.kwargs["creationflags"], 0x08000000)
+
     def health(self, address, key, headers=b"", path="/health"):
         ctx = SimpleNamespace(
             api_key=key,
