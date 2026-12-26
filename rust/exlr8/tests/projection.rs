@@ -214,13 +214,25 @@ fn sylvester(values: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-fn dense(matrix: Matrix<'_>, down: bool, shared: bool) -> Vec<f64> {
+fn diagonals(matrix: Matrix<'_>, down: bool, shared: bool) -> (Vec<f64>, Vec<f64>) {
     let (rows, cols) = matrix.shape();
     let (h, i) = if down { (cols, rows) } else { (rows, cols) };
     let n = usize::from(!shared);
     let outer =
         |j: usize| [2., 0.5, 1.][(n * h / 128 + j / 128) % 3] * if j % 5 < 2 { -1. } else { 1. };
     let inner = |j: usize| [0.5, -1., 0.25][(n * i + j) % 3];
+    let hidden = (0..h).map(outer).collect();
+    let intermediate = (0..i).map(inner).collect();
+    if down {
+        (intermediate, hidden)
+    } else {
+        (hidden, intermediate)
+    }
+}
+
+fn dense(matrix: Matrix<'_>, down: bool, shared: bool) -> Vec<f64> {
+    let (rows, cols) = matrix.shape();
+    let (suh, svh) = diagonals(matrix, down, shared);
     let e: Encoding = matrix.encoding();
     let tile_bytes = e.tile_bytes();
     let tiles: Vec<_> = (0..rows * cols / 256)
@@ -233,7 +245,7 @@ fn dense(matrix: Matrix<'_>, down: bool, shared: bool) -> Vec<f64> {
         .collect();
     let x = sylvester(
         &(0..rows)
-            .map(|j| f64::from(activation(j)) * if down { inner(j) } else { outer(j) })
+            .map(|j| f64::from(activation(j)) * suh[j])
             .collect::<Vec<_>>(),
     );
     let y: Vec<_> = (0..cols)
@@ -254,8 +266,99 @@ fn dense(matrix: Matrix<'_>, down: bool, shared: bool) -> Vec<f64> {
     sylvester(&y)
         .iter()
         .enumerate()
-        .map(|(j, v)| v * if down { outer(j) } else { inner(j) })
+        .map(|(j, v)| v * svh[j])
         .collect()
+}
+
+#[test]
+#[ignore = "requires tests/check_exlr8_tiles.sh to build the C++ probe"]
+fn projection_parity() -> Result<()> {
+    use std::{
+        env,
+        io::Write,
+        process::{Command, Stdio},
+    };
+    use tarnik_exlr8::Codebook;
+    use Projection::*;
+    let gpu = env::var("TARNIK_EXLR8_TEST_GPU").as_deref() == Ok("1");
+    for (p, shared, padded, h, i) in [
+        (Up, false, false, 128, 128),
+        (Gate, false, false, 384, 256),
+        (Up, false, true, 384, 256),
+        (Down, false, false, 384, 256),
+        (Up, true, false, 384, 256),
+        (Down, true, true, 384, 256),
+        (Gate, false, true, 2048, 512),
+        (Down, false, false, 768, 4096),
+        (Down, true, true, 3072, 4096),
+    ] {
+        let f = fixture(p, shared, padded, h, i);
+        let m = f.manifest.matrix(5, f.expert, p)?;
+        let (rows, cols) = m.shape();
+        let (suh, svh) = diagonals(m, p == Down, shared);
+        let book = match m.encoding().codebook() {
+            Codebook::Mul1F16 => 0,
+            Codebook::Pmul1xF16 => 1,
+        };
+        // The selected expert is the last one in the synthetic width tensor.
+        let bytes = f.codes.data.len() / if shared { 1 } else { 2 };
+        let stride = bytes / (i / 128);
+        let mut probe = Command::new(env::var_os("TARNIK_EXLR8_PROBE").unwrap());
+        if gpu {
+            probe.arg("--gpu");
+        }
+        let mut child = probe
+            .arg("--projection")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        for n in [
+            rows,
+            cols,
+            stride,
+            book,
+            usize::from(m.encoding().twice_k()),
+            usize::from(p == Down),
+        ] {
+            stdin.write_all(&(n as u32).to_le_bytes())?;
+        }
+        stdin.write_all(&f.codes.data[f.codes.data.len() - bytes..])?;
+        for value in f
+            .input
+            .iter()
+            .copied()
+            .chain(suh.into_iter().chain(svh).map(|x| x as f32))
+        {
+            stdin.write_all(&value.to_le_bytes())?;
+        }
+        drop(stdin);
+        let result = child.wait_with_output()?;
+        assert!(result.status.success());
+        assert_eq!(result.stdout.len(), cols * 4);
+        let mut reference = vec![0.; cols];
+        f.run(&mut reference)?;
+        let mut max = 0.0f32;
+        for (j, (value, expected)) in result
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(reference)
+            .enumerate()
+        {
+            let error = (f32::from_le_bytes(*value) - expected).abs();
+            assert!(
+                error <= 0.0001,
+                "{p:?} H={h} I={i} column {j} error {error}"
+            );
+            max = max.max(error);
+        }
+        println!(
+            "projection={p:?} H={h} I={i} shared={shared} padded={padded} gpu={gpu} max_abs={max}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
