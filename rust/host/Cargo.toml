@@ -10,7 +10,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 crc32fast = "1"
-tarnik-hostio = { path = "../hostio" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+tarnik-hostio = { path = "../hostio" }
