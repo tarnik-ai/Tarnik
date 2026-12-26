@@ -1,7 +1,7 @@
 # Tarnik Rust server preview
 
 This opt-in foreground server speaks the [native worker protocol](../docs/native-stdin.md).
-It reuses one local engine, a local Qwen tokenizer and the bundled chat UI.
+By default it reuses one local engine, a local Qwen tokenizer and the bundled chat UI.
 The standard installer, `qwen4 serve` and daemon still use the Python reference.
 The [optional Linux Rust Host](host/README.md) can be tested separately with
 either frontend. The Rust server does not require this engine build.
@@ -9,7 +9,8 @@ Use a separate loopback port for comparisons. The Rust executable needs no Pytho
 
 Two standalone CPU libraries provide [EXLR8 v4 expert and model math](exlr8/README.md)
 and [Tekken v15 text encoding](tekken/README.md). They carry no weights or
-vocabularies. Neither changes the served model or the native worker protocol.
+vocabularies. [Nano text chat](#mistral-5-nano-text-chat) requires an explicit
+worker, tokenizer and model switch.
 
 ## Build and preview
 
@@ -78,7 +79,45 @@ The two servers use the same local file layout. No model conversion is required.
   It does not test the live service.
 
 For a CPU-only model run, the [Qwen4 EXLR8 example](exlr8/README.md#connect-the-qwen4-cpu-reference-to-the-shared-server)
-provides an optional greedy worker for a verified local v3-32g directory.
+provides an optional greedy worker for a verified local v3-32g or v3-24g directory.
+
+## Mistral 5 Nano text chat
+
+Use the [offline Nano reference](exlr8/README.md#offline-nano-text-reference)
+to check the local files and selected profile first. From the repository
+root, set `MODEL` to that same directory, including the pinned `tekken.json`.
+After building the server above, start a separate foreground process.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-exlr8 --example nano_text
+worker="$PWD/rust/target/release/examples/nano_text"
+profile="$MODEL/manifests/exlr8-manifest-k1p5.json"
+rust/target/release/tarnik-server --mistral-nano --tokenizer "$MODEL" \
+  --host 127.0.0.1 --port 18081 --max-tokens 1 \
+  --engine-cmd "\"$worker\" \"$MODEL\" \"$profile\" --serve-stdin --max-seq 256"
+```
+
+Use a one-token probe from another terminal. Even short prompts can take
+minutes on CPU. The worker keeps open files and resets the prefix per turn.
+
+```sh
+curl -fsS http://127.0.0.1:18081/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"mistral-5-nano","messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low","temperature":0,"max_tokens":1}'
+```
+
+* Only text Chat (JSON or SSE), health, version, models and metrics are
+  available. Use string content and a final user turn. The default model ID
+  is `mistral-5-nano`. The tokenizer accepts `low`, `high` (default) and
+  `max` for `reasoning_effort`. This setting goes into the prompt.
+* Decoding is greedy. Use one of `max_tokens` and `max_completion_tokens`.
+  Streaming accepts `stream_options.include_usage`. Generated special tokens
+  including EOS count toward usage and are omitted from text. Tools, media,
+  sampling, Qwen thinking controls and unknown fields are rejected.
+* The server reserves 16 positions and clamps generation to the remaining
+  context. A server `--max-seq` may lower the worker limit. The example
+  takes the limit from the worker command. Use `--dry-run --json` to verify
+  the launch settings and tokenizer without starting the worker.
 
 ## Reproduce on Linux without a GPU
 

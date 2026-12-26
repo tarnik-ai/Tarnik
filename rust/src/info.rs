@@ -97,17 +97,26 @@ impl Stats {
 }
 
 impl Server {
+    fn identity(&self) -> (&'static str, &str) {
+        if self.args.mistral_nano {
+            ("tarnik", "custom")
+        } else {
+            ("qwen4_fast", &self.launch.track)
+        }
+    }
+
     fn models(&self) -> Vec<&str> {
         let mut ids = vec![self.args.model_id.as_str()];
-        if ids[0] != LEGACY {
+        if !self.args.mistral_nano && ids[0] != LEGACY {
             ids.push(LEGACY);
         }
         ids
     }
 
     pub fn health(&self, full: bool, valid_key: bool) -> Value {
+        let (service, backend) = self.identity();
         if !full {
-            return json!({"status":"ok","service":"qwen4_fast"});
+            return json!({"status":"ok","service":service});
         }
         let arg = &self.args;
         let plan = &self.launch;
@@ -115,41 +124,51 @@ impl Server {
         let vision = plan.vision;
         let precision =
             (!custom && plan.track == "nvfp4").then_some(if arg.fp4 { "fp4" } else { "fp6" });
-        json!({"status":"ok","service":"qwen4_fast","model":arg.model_id,"max_seq":plan.max_seq,
-            "track":plan.track,"backend":plan.track,"models_dir":(!custom).then_some(&plan.models),
+        json!({"status":"ok","service":service,"model":arg.model_id,"max_seq":plan.max_seq,
+            "track":plan.track,"backend":backend,"models_dir":(!custom).then_some(&plan.models),
             "precision":precision,"host":self.address.ip().to_string(),"api_key_valid":valid_key,
             "mode":arg.mode,"sampling_enabled":plan.sampling,"vision":vision,
-            "features":if vision{vec!["search","vision"]}else{vec!["search"]},"pid":std::process::id()})
+            "features":if arg.mistral_nano {vec!["chat"]} else if vision{vec!["search","vision"]}else{vec!["search"]},"pid":std::process::id()})
     }
 
     async fn telemetry(&self) -> Value {
         let mut cache = self.device.lock().await;
-        if cache
-            .as_ref()
-            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(2))
+        if !self.args.mistral_nano
+            && cache
+                .as_ref()
+                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(2))
         {
             let metal = self.launch.track == "metal" || cfg!(target_os = "macos");
             let gpu = device::probe(metal, self.launch.device.as_deref()).await;
             *cache = Some((Instant::now(), gpu));
         }
-        let gpu = &cache.as_ref().unwrap().1;
-        let total = (gpu.mib > 0).then_some(gpu.mib);
         let stats = self.stats.lock().unwrap();
         let last = &stats.last;
-        let mut v = json!({"status":"ok","service":"qwen4_fast","model":self.args.model_id,
-            "backend":self.launch.track,"track":self.launch.track,"max_seq":self.launch.max_seq,
+        let (service, backend) = self.identity();
+        let mut v = json!({"status":"ok","service":service,"model":self.args.model_id,
+            "backend":backend,"track":self.launch.track,"max_seq":self.launch.max_seq,
             "mode":self.args.mode,"sampling_enabled":self.launch.sampling,
             "sampling_candidate_limit":self.launch.sampling.then_some(64),
             "default_temp":self.args.default_temp.unwrap_or(if self.launch.sampling{1.}else{0.}),
-            "default_top_p":self.args.default_top_p,"default_top_k":self.args.default_top_k,
+            "default_top_p":(!self.args.mistral_nano).then_some(self.args.default_top_p),
+            "default_top_k":(!self.args.mistral_nano).then_some(self.args.default_top_k),
             "default_reasoning_effort":self.args.reasoning_effort,"pid":std::process::id(),
             "uptime_sec":self.started.elapsed().as_secs_f64(),
             "requests_total":stats.requests,"active_requests":stats.active,
             "last_prompt_tokens":last.prompt,"last_completion_tokens":last.completion,
             "last_timing_complete":last.details["timing_complete"],"last_finish_reason":last.finish_reason,
-            "last_stop_reason":last.stop_reason,"last_response_id":last.response_id,
-            "vram_used_mb":gpu.used,"vram_total_mb":total,"gpu_vram_used_mb":gpu.used,"gpu_vram_total_mb":total,
-            "gpu_name":gpu.name,"gpu_util_pct":gpu.util,"gpu_temp_c":gpu.temperature,"memory_type":gpu.memory});
+            "last_stop_reason":last.stop_reason,"last_response_id":last.response_id});
+        if let Some((_, gpu)) = cache.as_ref() {
+            let total = (gpu.mib > 0).then_some(gpu.mib);
+            v["vram_used_mb"] = json!(gpu.used);
+            v["vram_total_mb"] = json!(total);
+            v["gpu_vram_used_mb"] = json!(gpu.used);
+            v["gpu_vram_total_mb"] = json!(total);
+            v["gpu_name"] = json!(gpu.name);
+            v["gpu_util_pct"] = json!(gpu.util);
+            v["gpu_temp_c"] = json!(gpu.temperature);
+            v["memory_type"] = json!(gpu.memory);
+        }
         for (k, n) in [
             ("last_prefill_tps", last.prefill),
             ("last_decode_tps", last.decode),
@@ -253,7 +272,7 @@ impl Server {
             "/v1/models" | "/models" | "/api/v0/models" => {
                 json!({"object":"list","data":ids.iter().map(|id|json!({
                 "id":id,"object":"model","created":time::OffsetDateTime::now_utc().unix_timestamp(),
-                "owned_by":"qwen4_fast","context_length":max,"max_model_len":max})).collect::<Vec<_>>()})
+                "owned_by":self.identity().0,"context_length":max,"max_model_len":max})).collect::<Vec<_>>()})
             }
             _ => {
                 return (

@@ -4,6 +4,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::Result;
 
+/// SHA-256 of the published Nano 95B preview and EXLR8 profile's tekken.json.
+pub const NANO_SHA256: &str = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c";
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {

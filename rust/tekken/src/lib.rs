@@ -147,6 +147,11 @@ impl Tekken {
         self.model.get_vocab_size() + self.specials.len()
     }
 
+    /// Whether this ID ends an ordinary UTF-8 run, including non-control specials.
+    pub fn is_special(&self, id: u32) -> bool {
+        (id as usize) < self.specials.len()
+    }
+
     /// Only call this for a known marker chosen by the message formatter.
     pub fn special(&self, marker: &str) -> Option<&SpecialToken> {
         self.specials.iter().find(|s| s.token_str == marker)
@@ -194,10 +199,9 @@ impl Tekken {
     /// Decode consecutive ordinary tokens together. A special ID always
     /// ends the current UTF-8 run, even when its marker is omitted.
     pub fn decode(&self, ids: &[u32], policy: SpecialPolicy) -> Result<String> {
-        let special = |id: u32| (id as usize) < self.specials.len();
         let mut text = String::new();
-        for run in ids.chunk_by(|&a, &b| special(a) == special(b)) {
-            if !special(run[0]) {
+        for run in ids.chunk_by(|&a, &b| self.is_special(a) == self.is_special(b)) {
+            if !self.is_special(run[0]) {
                 text.push_str(&String::from_utf8_lossy(&self.decode_bytes(run)?));
                 continue;
             }

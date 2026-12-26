@@ -448,7 +448,8 @@ The persistent worker accepts the same text-only `GEN nospec` requests
 as the Qwen4 reference. It uses Nano's 262144-entry vocabulary and EOS
 ID 2 by default. The worker returns stop IDs in the generated stream and
 clears the sequence after every request. Use raw token IDs prepared for
-the selected Nano checkpoint.
+the selected Nano checkpoint or connect the worker to the
+[shared HTTP server](../README.md#mistral-5-nano-text-chat).
 
 ```sh
 printf 'GEN nospec 1 - 17,29\nQUIT\n' | \

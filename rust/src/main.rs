@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 use tarnik_server::{
     device::Device,
     engine::{EngineError, Worker},
-    generate::{Input, Runtime, Sender, Tokens},
+    generate::{Input, Runtime, Sender, Tokens, nano::Nano},
     launch::{Args, Launch},
     media, messages,
     options::{Api, Options},
@@ -34,12 +34,16 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+enum Text {
+    Qwen(Box<(Tokenizer, Tokens)>),
+    Nano(Box<Nano>),
+}
+
 struct Server {
     args: Args,
     launch: Launch,
     address: SocketAddr,
-    tokenizer: Tokenizer,
-    tokens: Tokens,
+    text: Text,
     worker: AsyncMutex<Worker>,
     version: String,
     stats: Mutex<info::Stats>,
@@ -182,6 +186,29 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
         || method != Method::POST && length != 0
     {
         return invalid(Api::Chat, "Invalid or unsupported request framing");
+    }
+    if app.args.mistral_nano
+        && !matches!(
+            path,
+            "/chat/completions"
+                | "/v1/chat/completions"
+                | "/models"
+                | "/v1/models"
+                | "/health"
+                | "/api/health"
+                | "/v1/health"
+                | "/metrics"
+                | "/metrics.json"
+                | "/version"
+                | "/api/version"
+        )
+    {
+        return error(
+            Api::Chat,
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "Not found",
+        );
     }
     if method == Method::GET {
         match path {
@@ -339,6 +366,10 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
 
 impl Server {
     fn prepare(&self, api: Api, bytes: Bytes) -> Result<Input, String> {
+        let tokenizer = match &self.text {
+            Text::Nano(nano) => return nano.prepare(&bytes, &self.args),
+            Text::Qwen(qwen) => &qwen.0,
+        };
         let mut body: Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("Invalid JSON body: {e}"))?;
         drop(bytes);
@@ -361,16 +392,16 @@ impl Server {
         }
         let media = media::prepare(&mut msgs, self.launch.vision)?;
         let msgs = messages::normalize(msgs)?;
-        let prompt = self.tokenizer.render(
+        let prompt = tokenizer.render(
             &msgs,
             &tools,
             options.enable_thinking,
             options.effort.as_deref(),
             options.preserve_thinking,
         )?;
-        let mut ids = self.tokenizer.encode_chat(&prompt)?;
-        let pad = self.tokenizer.token_id("<|image_pad|>").unwrap_or(248056);
-        let images = media.expand(&mut ids, pad, |text| self.tokenizer.encode(text))?;
+        let mut ids = tokenizer.encode_chat(&prompt)?;
+        let pad = tokenizer.token_id("<|image_pad|>").unwrap_or(248056);
+        let images = media.expand(&mut ids, pad, |text| tokenizer.encode(text))?;
         if ids.is_empty() && api != Api::Count {
             return Err("empty tokenized prompt".into());
         }
@@ -469,10 +500,14 @@ impl Server {
             _=cancel.cancelled()=>return Err(EngineError::Cancelled),
             worker=self.worker.lock()=>worker,
         };
+        let (tokenizer, tokens) = match &self.text {
+            Text::Nano(nano) => return nano.generate(&mut worker, input, tx, cancel).await,
+            Text::Qwen(qwen) => qwen.as_ref(),
+        };
         let runtime = Runtime {
             args: &self.args,
-            tokenizer: &self.tokenizer,
-            tokens: &self.tokens,
+            tokenizer,
+            tokens,
         };
         runtime.generate(&mut worker, input, tx, cancel).await
     }
@@ -515,12 +550,21 @@ async fn serve(args: Args) -> Result<(), String> {
         return Err("non-loopback binding requires --api-key or QWEN4_API_KEY".into());
     }
     let mut launch = args.resolve().await?;
+    let nano = args
+        .mistral_nano
+        .then(|| Nano::load(&launch.tokenizer))
+        .transpose()?;
     if args.validate_models {
         tarnik_hostio::preflight(&launch.argv)
             .map_err(|e| format!("model validation failed: {e}"))?;
     }
     if args.dry_run {
         let mut plan = launch.preview(args.engine_cmd.is_some());
+        if args.mistral_nano {
+            plan["track"] = json!(launch.track);
+            plan["model"] = json!(args.model_id);
+            plan["mode"] = json!(args.mode);
+        }
         if args.validate_models {
             plan["validated_model_headers"] = json!(true);
         }
@@ -549,13 +593,23 @@ async fn serve(args: Args) -> Result<(), String> {
         }
     };
     let address = listener.local_addr().map_err(|e| e.to_string())?;
-    let tokenizer = Tokenizer::load(&launch.tokenizer)?;
-    let tokens = Tokens::new(&tokenizer, &args)?;
+    let text = if let Some(nano) = nano {
+        Text::Nano(Box::new(nano))
+    } else {
+        let tokenizer = Tokenizer::load(&launch.tokenizer)?;
+        let tokens = Tokens::new(&tokenizer, &args)?;
+        Text::Qwen(Box::new((tokenizer, tokens)))
+    };
     let worker = Worker::spawn_on(std::mem::take(&mut launch.argv), launch.device.clone())
         .await
         .map_err(|e| e.to_string())?;
     let version = if worker.version.is_empty() {
-        "qwen4_fast (unversioned)".into()
+        if args.mistral_nano {
+            "mistral-nano (unversioned)"
+        } else {
+            "qwen4_fast (unversioned)"
+        }
+        .into()
     } else {
         worker.version.clone()
     };
@@ -564,8 +618,7 @@ async fn serve(args: Args) -> Result<(), String> {
         args,
         launch,
         address,
-        tokenizer,
-        tokens,
+        text,
         worker: AsyncMutex::new(worker),
         version,
         stats: Mutex::default(),

@@ -21,8 +21,21 @@ pub struct Args {
         default_value = ""
     )]
     pub api_key: String,
-    #[arg(long, default_value = "qwen4-35b-a3b")]
+    #[arg(
+        long,
+        default_value = "qwen4-35b-a3b",
+        default_value_if("mistral_nano", "true", "mistral-5-nano")
+    )]
     pub model_id: String,
+    /// Serve greedy Mistral 5 Nano text chats using DIR/tekken.json and an explicit stdin worker.
+    #[arg(long, requires_all = ["engine_cmd", "tokenizer"], conflicts_with_all = [
+        "track", "mmproj", "fp4", "fp6", "expert_profile", "kv", "prefix_cache_slots",
+        "reasoning_effort", "thinking_budget", "thinking_answer_reserve", "thinking_budget_note",
+        "no_thinking_loop_guard", "allow_sampling", "default_top_p", "default_top_k",
+        "default_presence_penalty", "default_frequency_penalty", "default_repetition_penalty",
+        "default_min_p",
+    ])]
+    pub mistral_nano: bool,
     #[arg(long)]
     pub tokenizer: Option<PathBuf>,
     #[arg(long)]
@@ -59,7 +72,7 @@ pub struct Args {
     pub vram_reserve_mb: Option<u32>,
     #[arg(long,default_value_t=-1,allow_hyphen_values=true)]
     pub prefix_cache_slots: i32,
-    #[arg(long,default_value="hybrid",value_parser=["hybrid","dflash2","nospec"])]
+    #[arg(long,default_value="hybrid",default_value_if("mistral_nano","true","nospec"),value_parser=["hybrid","dflash2","nospec"])]
     pub mode: String,
     #[arg(long,default_value="high",value_parser=["off","low","high","xhigh"])]
     pub reasoning_effort: String,
@@ -240,7 +253,7 @@ impl Args {
             ));
         }
         let reserve = match (self.vram_reserve_mb, std::env::var("QWEN4_VRAM_RESERVE_MB")) {
-            (None, Ok(s)) if !s.trim().is_empty() => Some(
+            (None, Ok(s)) if !self.mistral_nano && !s.trim().is_empty() => Some(
                 s.trim()
                     .parse::<u32>()
                     .ok()
@@ -421,6 +434,51 @@ impl Args {
             }
             cmd
         };
+        // The Nano worker accepts only plain GEN. Never append flags found by
+        // scanning the custom executable for Qwen-specific protocol strings.
+        if self.mistral_nano {
+            let greedy = "Mistral 5 Nano requires a greedy text worker and nospec mode";
+            if self.mode != "nospec" || self.default_temp.unwrap_or_default() != 0. {
+                return Err(greedy.into());
+            }
+            let context = "Mistral 5 Nano requires 18 <= context <= worker limit <= 1048576";
+            let mut limit = None;
+            let mut args = argv.iter().skip(1).map(String::as_str);
+            while let Some(arg) = args.next() {
+                let mut parts = arg.splitn(2, '=');
+                match parts.next().unwrap() {
+                    "--max-seq" if limit.is_some() => {
+                        return Err("duplicate worker --max-seq".into());
+                    }
+                    "--max-seq" => {
+                        limit = Some(parts.next().or_else(|| args.next()).ok_or(context)?)
+                    }
+                    "--mmproj" | "--allow-sampling" | "--temp" | "--prefix-cache-slots" => {
+                        return Err(greedy.into());
+                    }
+                    _ => {}
+                }
+            }
+            let worker = limit
+                .unwrap_or("65536")
+                .parse::<usize>()
+                .map_err(|_| context)?;
+            let max_seq = self.max_seq.map_or(worker, |n| n as usize);
+            if !(18..=worker).contains(&max_seq) || worker > 1 << 20 {
+                return Err(context.into());
+            }
+            return Ok(Launch {
+                argv,
+                track: "mistral-nano".into(),
+                tokenizer,
+                max_seq,
+                sampling: false,
+                vision: false,
+                slots: 0,
+                device: None,
+                models,
+            });
+        }
         let max_seq = param(&argv, "--max-seq")
             .unwrap_or("65536")
             .parse::<usize>()
@@ -480,6 +538,40 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nano_limits_follow_the_explicit_worker() {
+        let mut args = Args::try_parse_from([
+            "server",
+            "--mistral-nano",
+            "--tokenizer",
+            ".",
+            "--engine-cmd",
+            "worker --serve-stdin --max-seq=33",
+        ])
+        .unwrap();
+        let resolve = |args: &Args| args.resolve_for(Device::default());
+        let launch = resolve(&args).unwrap();
+        assert_eq!((launch.max_seq, launch.slots), (33, 0));
+        assert!(!launch.vision && !launch.sampling);
+        assert_eq!(args.mode, "nospec");
+        args.max_seq = Some(32);
+        assert_eq!(resolve(&args).unwrap().max_seq, 32);
+        args.max_seq = Some(34);
+        assert!(resolve(&args).is_err());
+        args.max_seq = None;
+        for flags in [
+            "--max-seq 17",
+            "--max-seq 33 --max-seq=32",
+            "--max-seq",
+            "--max-seq=1048577",
+            "--allow-sampling",
+            "--mmproj=vision",
+        ] {
+            args.engine_cmd = Some(format!("worker {flags}"));
+            assert!(resolve(&args).is_err(), "{flags}");
+        }
+    }
 
     #[cfg(not(target_os = "macos"))]
     #[test]

@@ -6,7 +6,10 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{fs, io, path::PathBuf};
 use tarnik_exlr8::mistral5::{Nano, MAX_CONTEXT, VOCAB};
-use tarnik_tekken::{chat::Chat, SpecialPolicy, Tekken};
+use tarnik_tekken::{
+    chat::{Chat, NANO_SHA256},
+    SpecialPolicy, Tekken,
+};
 
 const DEFAULT_STOPS: &[u32] = &[2]; // </s> in the pinned Tekken v15 vocabulary
 
@@ -46,9 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let chat: Chat = serde_json::from_reader(input)?;
         let bytes = fs::read(args.root.join("tekken.json"))?;
-        if format!("{:x}", Sha256::digest(&bytes))
-            != "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
-        {
+        if format!("{:x}", Sha256::digest(&bytes)) != NANO_SHA256 {
             return Err("unrecognized Nano tekken.json bytes".into());
         }
         let tok = Tekken::from_json(&bytes)?;
