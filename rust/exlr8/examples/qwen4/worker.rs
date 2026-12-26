@@ -56,11 +56,16 @@ fn parse(line: &str, max_seq: usize) -> Result<Request, &'static str> {
     })
 }
 
-pub(super) fn serve(mut model: Qwen4, max_seq: usize) -> io::Result<()> {
+pub(super) fn serve(mut model: Qwen4, max_seq: usize, operator: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
+    let backend = if operator == "rust-cpu" {
+        "CPU"
+    } else {
+        operator
+    };
     writeln!(
         out,
-        "version: tarnik-exlr8 {} Qwen4 v3-32g CPU",
+        "version: tarnik-exlr8 {} Qwen4 v3-32g {backend}",
         env!("CARGO_PKG_VERSION")
     )?;
     writeln!(out, "READY")?;

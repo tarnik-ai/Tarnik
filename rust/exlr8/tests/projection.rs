@@ -4,6 +4,10 @@ use std::io::{Cursor, Result};
 use tarnik_exlr8::{Encoding, Expert, Manifest, Matrix, Projection, Shard};
 use xxhash_rust::xxh64::xxh64;
 
+#[cfg(feature = "native-projection")]
+#[path = "../examples/greedy/native.rs"]
+mod native;
+
 const ALIGN: usize = 65536;
 const SET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -345,6 +349,18 @@ fn projection_parity() -> Result<()> {
         assert_eq!(result.stdout.len(), cols * 4);
         let mut reference = vec![0.; cols];
         m.matvec(&mut index, &mut codes, &f.input, &mut reference)?;
+        #[cfg(feature = "native-projection")]
+        {
+            assert_eq!(gpu, env!("TARNIK_EXLR8_OPERATOR").starts_with("cuda-"));
+            let manifest = f.manifest.with_projector(native::project);
+            let m = manifest.matrix(5, f.expert, p)?;
+            let mut out = vec![0.; cols];
+            m.matvec(&mut index, &mut codes, &f.input, &mut out)?;
+            assert!(out
+                .iter()
+                .zip(&reference)
+                .all(|(a, b)| (a - b).abs() <= 0.0001));
+        }
         let mut max = 0.0f32;
         for (j, (value, expected)) in result
             .stdout
@@ -585,6 +601,43 @@ fn pack_checks_all_units_and_excludes_unverified_padding() -> Result<()> {
     let mut corrupt = Shard::open(Cursor::new(source))?;
     let err = m.pack(&mut index, &mut corrupt).unwrap_err();
     assert!(err.to_string().contains("checksum mismatch"));
+    let manifest = f
+        .manifest
+        .with_projector(|_, _, _| panic!("unchecked data"));
+    let m = manifest.matrix(5, f.expert, f.projection)?;
+    let mut out = vec![7.; m.shape().1];
+    let err = m
+        .matvec(&mut index, &mut corrupt, &f.input, &mut out)
+        .unwrap_err();
+    assert!(err.to_string().contains("checksum mismatch"));
+    assert!(out.iter().all(|&x| x == 7.));
+    Ok(())
+}
+
+#[test]
+fn packed_projector_must_finish_before_publishing() -> Result<()> {
+    let f = fixture(Projection::Down, false, false, 384, 256);
+    let mut index = Shard::open(Cursor::new(f.index.bytes()))?;
+    let mut codes = Shard::open(Cursor::new(f.codes.bytes()))?;
+    let mut out = vec![7.; 384];
+    let mut manifest = f.manifest.with_projector(|p, x, y| {
+        assert_eq!(p.input_scale.len(), x.len());
+        assert_eq!(p.output_scale.len(), y.len());
+        y[0] = x[0];
+        Ok(())
+    });
+    for expected in ["nonfinite", "copy failed"] {
+        let m = manifest.matrix(5, f.expert, f.projection)?;
+        let err = m
+            .matvec(&mut index, &mut codes, &f.input, &mut out)
+            .unwrap_err();
+        assert!(err.to_string().contains(expected));
+        assert!(out.iter().all(|&x| x == 7.));
+        manifest = manifest.with_projector(|_, _, y| {
+            y.fill(9.);
+            Err(std::io::Error::other("copy failed"))
+        });
+    }
     Ok(())
 }
 

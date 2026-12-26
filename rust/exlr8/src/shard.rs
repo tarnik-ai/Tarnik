@@ -497,8 +497,8 @@ impl Matrix<'_> {
         })
     }
 
-    /// Compute x W. Uses the selected index rows, one compressed unit, and one
-    /// decoded tile at a time. All checks must pass before output is modified.
+    /// Compute x W. The default streams one compressed unit at a time. A
+    /// custom projector gets one checked matrix. On error output is unchanged.
     pub fn matvec<I: Read + Seek, C: Read + Seek>(
         &self,
         index: &mut Shard<I>,
@@ -508,6 +508,19 @@ impl Matrix<'_> {
     ) -> Result<()> {
         if (input.len(), output.len()) != self.shape() {
             return Err(invalid("matvec shape mismatch"));
+        }
+        if let Some(project) = self.projector {
+            if input.iter().any(|v| !v.is_finite()) {
+                return Err(invalid("nonfinite matvec input"));
+            }
+            let packed = self.pack(index, codes)?;
+            let mut y = vec![f32::NAN; output.len()];
+            project(&packed, input, &mut y)?;
+            if y.iter().any(|v| !v.is_finite()) {
+                return Err(invalid("nonfinite matvec result"));
+            }
+            output.copy_from_slice(&y);
+            return Ok(());
         }
         let mut data = self.prepare(index, codes)?;
         let mut x = std::mem::take(&mut data.input_scale);

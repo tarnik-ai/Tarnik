@@ -16,7 +16,7 @@ use tarnik_exlr8::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Qwen4 v3-32g CPU reference. Read a JSON array of token IDs on stdin."
+    about = "Qwen4 v3-32g reference. Read a JSON array of token IDs on stdin."
 )]
 struct Args {
     /// Local directory with config.json, manifests/, dense/, ple/ and experts/
@@ -33,7 +33,7 @@ struct Args {
 
 // Pin metadata to the v3-32g files at revision 05f3b69a. The caller verifies
 // the selected model payloads against the same release.
-fn open(root: &Path) -> io::Result<Qwen4> {
+fn profile(root: &Path) -> io::Result<Manifest> {
     let checked = |name: &str, size, hash: &str| {
         let path = root.join(name);
         let info = fs::metadata(&path)?;
@@ -58,13 +58,18 @@ fn open(root: &Path) -> io::Result<Qwen4> {
         3321,
         "0bd67c6855143df495bd896e48fc5eca6b3c086eff442a22bb8ea1a846ae1d81",
     )?;
-    Qwen4::open(root, Manifest::parse(&bytes)?)
+    Manifest::parse(&bytes)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    let open = || Qwen4::open(&args.root, args.decode.configure(profile(&args.root)?));
     if args.serve_stdin {
-        return Ok(worker::serve(open(&args.root)?, args.max_seq as usize)?);
+        return Ok(worker::serve(
+            open()?,
+            args.max_seq as usize,
+            args.decode.operator(),
+        )?);
     }
     let ids: Vec<u32> = serde_json::from_reader(io::stdin().lock())?;
     if ids.is_empty()
@@ -74,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("invalid Qwen4 prompt or generation limit".into());
     }
-    let mut model = open(&args.root)?;
+    let mut model = open()?;
     let logits = model.prefill(&ids)?;
     let (result, _) = args
         .decode
@@ -104,7 +109,7 @@ mod tests {
     fn incremental_and_batched_prefill_match() -> io::Result<()> {
         let root =
             PathBuf::from(std::env::var_os("TARNIK_QWEN4_DIR").expect("set TARNIK_QWEN4_DIR"));
-        let mut model = open(&root)?;
+        let mut model = Qwen4::open(&root, profile(&root)?)?;
         let together = model.prefill(&[17, 29, 41, 53])?;
         model.reset();
         let first = model.step(17)?;

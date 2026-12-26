@@ -13,14 +13,18 @@ tmp=$(mktemp -d)
 trap 'rm -f -- "$tmp/host" "$tmp/tiles.o" "$tmp/device"; rmdir -- "$tmp"' EXIT
 
 verify_tiles() {
+    local -a features=()
+    if [[ $2 == 0 || -n ${TARNIK_EXLR8_CUDA_SM:-} ]]; then
+        features=(--features native-projection)
+    fi
     TARNIK_EXLR8_PROBE=$1 TARNIK_EXLR8_TEST_GPU=$2 \
-        cargo test --locked --offline --manifest-path rust/exlr8/Cargo.toml \
+        cargo test --locked --offline --manifest-path rust/exlr8/Cargo.toml "${features[@]}" \
             --test cuda_tiles --test projection -- --ignored --exact decode_tiles projection_parity --nocapture
 }
 
 cxx=${CXX:-c++}
 "$cxx" -x c++ -std=c++17 -O2 -Wall -Wextra -Werror tests/exlr8_tiles.cu -o "$tmp/host"
-verify_tiles "$tmp/host" 0
+(unset TARNIK_EXLR8_CUDA_SM; verify_tiles "$tmp/host" 0)
 if [[ $mode == --cpu-only ]]; then exit 0; fi
 
 if (( !$# )); then set -- nvcc; fi
@@ -35,6 +39,6 @@ for compiler in "$@"; do
     if [[ -x $dump ]]; then "$dump" --dump-resource-usage "$tmp/tiles.o"; fi
     if [[ $mode == --gpu ]]; then
         "$compiler" -ccbin "$cxx" "$tmp/tiles.o" -o "$tmp/device"
-        verify_tiles "$tmp/device" 1
+        NVCC=$compiler CXX=$cxx verify_tiles "$tmp/device" 1
     fi
 done

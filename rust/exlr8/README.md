@@ -33,7 +33,8 @@ cargo run --locked --offline --example inspect -- --experts /path/to/experts /pa
 
 Tests compare both complete integer tables and three tile hash prefixes with the [published vectors](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L341-L359). Additional full hashes come from a separate bitstring implementation with the same synthetic byte sequence. A direct f64 matrix product over decoded tiles and explicit Sylvester entries checks five projection cases. The optional timer reports nine warm single-threaded in-memory multiplies after one warmup. It includes integrity checks and scale transforms and excludes shard opening, disk I/O and model inference.
 
-The shell test sends Rust-validated projections to a C++17 CPU probe. With
+The shell test sends Rust-validated projections to a C++17 CPU probe and
+checks the same cases through the optional in-process bridge below. With
 no flags it also compiles CUDA objects for SM 80, 86, 89, 90, 100 and 120.
 Only `--gpu` runs on a device. Successful compilation alone establishes
 neither device correctness nor performance.
@@ -43,6 +44,49 @@ requires the selected index and widths under the standard
 `exlr8-layer-LLL.TAG.safetensors` names and checks every selected projection
 shape and encoding against the local headers. No tensor bytes are read.
 Validate a release's file hashes separately before using the payloads.
+
+## Optional native expert projections
+
+Both text examples default to the streaming Rust multiply. Build with
+`native-projection` and pass `--native-projection` to use the linked operator.
+With no CUDA SM set, the operator uses C++17 on the CPU. Use separate target
+directories for comparisons and keep running workers on the same binary.
+
+From this crate, build the host comparison first.
+
+```sh
+unset TARNIK_EXLR8_CUDA_SM
+cargo build --locked --offline --release --features native-projection \
+  --target-dir ../target/cpp --example qwen4_text --example nano_text
+printf '[17]' | ../target/cpp/release/examples/qwen4_text "$MODEL" --native-projection
+```
+
+For an offline CUDA build, set `NVCC` and `CXX` to a compatible toolchain.
+Set `TARNIK_EXLR8_CUDA_SM` to one of 80, 86, 89, 90, 100 or 120. The
+following command only compiles and links.
+
+```sh
+TARNIK_EXLR8_CUDA_SM=86 cargo build --locked --offline --release \
+  --features native-projection --target-dir ../target/sm86 \
+  --example qwen4_text --example nano_text
+```
+
+On an available matching device, run
+`TARNIK_EXLR8_CUDA_SM=86 bash ../../tests/check_exlr8_tiles.sh --gpu "$NVCC"`
+before trying a model. For the same inputs, compare both the generated IDs
+and the complete `--logits-out` vectors from the default and native commands.
+The JSON field `expert_projection` identifies the operator. The native path
+uses fused multiply-add, so bitwise equality with Rust is not expected.
+
+`Manifest::with_projector` supplies a checked `PackedProjection` and borrowed
+input and output slices per expert matrix. The synchronous CUDA bridge
+allocates one temporary device buffer, copies codes, activations and scales,
+launches a single projection and reads back the output before freeing the
+buffer. A checksum failure prevents the call. Any operator error or nonfinite
+result discards the output. No fallback is implicit. Remove the runtime
+flag to switch back to Rust. The dense path, routing and state remain on CPU.
+This path is for numerical validation. Device execution, performance and
+model quality remain unverified.
 
 ## Qwen4-35B-A3B CPU expert block
 
@@ -402,7 +446,7 @@ The [Qwen4 JSON profiles](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-
 The [Nano release](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/experts) labels its v4 expert files `exlr8-e4m3-v2`. Only its specific manifest set and file weights ID are recognized under this label. The width files name the codebook without constants. The reader requires `pmul1x-f16` routed tensors at K1.5, K2 or K3 and `mul1-f16` shared tensors at K6. The [reference loader](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/exlr8/src/experts.rs#L435-L440) identifies the codebook from the tensor suffix. Other releases carrying this label are rejected. Payload tests use synthetic data. Actual checkpoints, model quality and GPU performance remain unverified.
 
 This library omits binary manifests, per-unit width changes, mixed codebooks,
-native stores, other dense overrides, PLE, tensor parallelism, Nano vision and MTP.
+native stores, other dense overrides, tensor parallelism, Nano vision and MTP.
 Dense and PLE manifest options are outside expert validation. Unsupported
 expert formats require another reader.
 

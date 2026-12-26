@@ -1,4 +1,4 @@
-use crate::{invalid, unique_map, Codebook, Encoding};
+use crate::{invalid, unique_map, Codebook, Encoding, PackedProjection};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,6 +27,8 @@ impl Projection {
     }
 }
 
+type Projector = fn(&PackedProjection, &[f32], &mut [f32]) -> Result<()>;
+
 /// One validated expert projection. All its 128-channel units share one encoding.
 #[derive(Debug, Clone, Copy)]
 pub struct Matrix<'a> {
@@ -39,6 +41,7 @@ pub struct Matrix<'a> {
     pub(crate) hidden: usize,
     pub(crate) intermediate: usize,
     pub(crate) encoding: Encoding,
+    pub(crate) projector: Option<Projector>,
 }
 
 impl Matrix<'_> {
@@ -108,6 +111,7 @@ type Widths = [Vec<Encoding>; 3];
 #[derive(Debug)]
 pub struct Manifest {
     set_id: String,
+    projector: Option<Projector>,
     pub(crate) qwen_dense: Option<&'static str>,
     pub(crate) qwen_ple_bf16: bool,
     hidden: usize,
@@ -235,6 +239,7 @@ impl Manifest {
             .map(|(_, dir)| dir);
         Ok(Self {
             set_id: doc.set_id,
+            projector: None,
             qwen_dense,
             qwen_ple_bf16: doc.ple == "bf16",
             hidden: doc.hidden_size,
@@ -243,6 +248,13 @@ impl Manifest {
             experts: doc.num_experts,
             layers,
         })
+    }
+
+    /// Replace the streaming multiply for all expert matrices of this model.
+    /// The function must finish writing the entire output before returning.
+    pub fn with_projector(mut self, project: Projector) -> Self {
+        self.projector = Some(project);
+        self
     }
 
     pub fn set_id(&self) -> &str {
@@ -306,6 +318,7 @@ impl Manifest {
             hidden,
             intermediate: self.intermediate,
             encoding: *encoding,
+            projector: self.projector,
         })
     }
 }

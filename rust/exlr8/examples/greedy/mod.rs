@@ -1,4 +1,6 @@
 //! Shared greedy decoding and final-logit export for the CPU examples.
+#[cfg(feature = "native-projection")]
+mod native;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -6,6 +8,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
 };
+use tarnik_exlr8::Manifest;
 
 #[derive(clap::Args)]
 pub struct Decode {
@@ -14,6 +17,10 @@ pub struct Decode {
     /// Save the final logits in a new file as little-endian f32 values
     #[arg(long)]
     logits_out: Option<PathBuf>,
+    /// Use the linked C++ or CUDA expert projection
+    #[cfg(feature = "native-projection")]
+    #[arg(long)]
+    native_projection: bool,
 }
 
 pub fn greedy(logits: &[f32]) -> usize {
@@ -21,8 +28,24 @@ pub fn greedy(logits: &[f32]) -> usize {
 }
 
 impl Decode {
+    pub fn configure(&self, manifest: Manifest) -> Manifest {
+        #[cfg(feature = "native-projection")]
+        if self.native_projection {
+            return manifest.with_projector(native::project);
+        }
+        manifest
+    }
+
+    pub fn operator(&self) -> &'static str {
+        #[cfg(feature = "native-projection")]
+        if self.native_projection {
+            return env!("TARNIK_EXLR8_OPERATOR");
+        }
+        "rust-cpu"
+    }
+
     pub fn run(
-        self,
+        &self,
         profile: &str,
         input_tokens: usize,
         mut logits: Vec<f32>,
@@ -46,10 +69,11 @@ impl Decode {
             }
         }
         let bytes: Vec<_> = logits.into_iter().flat_map(f32::to_le_bytes).collect();
-        if let Some(path) = self.logits_out {
+        if let Some(path) = &self.logits_out {
             fs::File::create_new(path)?.write_all(&bytes)?;
         }
         let result = json!({"profile":profile,"input_tokens":input_tokens,"generated_ids":generated,
+        "expert_projection":self.operator(),
         "selected_logits":scores,"stop_reason":stop_reason,
         "final_logits_sha256":format!("{:x}",Sha256::digest(&bytes))});
         Ok((result, generated))
@@ -65,6 +89,8 @@ mod tests {
         let opts = Decode {
             max_new_tokens: 3,
             logits_out: None,
+            #[cfg(feature = "native-projection")]
+            native_projection: false,
         };
         let (result, ids) = opts.run(
             "fixture",

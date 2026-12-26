@@ -9,7 +9,7 @@ use tarnik_exlr8::mistral5::{Nano, MAX_CONTEXT, VOCAB};
 use tarnik_tekken::{chat::Chat, SpecialPolicy, Tekken};
 
 #[derive(Parser)]
-#[command(about = "CPU-only reference for a locally verified Mistral 5 Nano release")]
+#[command(about = "Text reference for a locally verified Mistral 5 Nano release")]
 struct Args {
     /// Directory containing params.json, dense/, experts/ and optionally tekken.json
     root: PathBuf,
@@ -52,7 +52,7 @@ fn run(args: Args) -> Result<Value, Box<dyn std::error::Error>> {
     {
         return Err("invalid Nano prompt or generation limit".into());
     }
-    let mut model = Nano::open(&args.root, layout, manifest)?;
+    let mut model = Nano::open(&args.root, layout, args.decode.configure(manifest))?;
     let logits = model.prefill(&ids)?;
     let (mut result, generated) = args
         .decode
