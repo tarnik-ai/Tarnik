@@ -39,6 +39,13 @@ int main() {
     save(cache, 256, ids, images, false);
     assert(cache.find_best_slot(ids, images) == 2);
     assert(cache.find_best_slot(ids, images, true) == 1);
+    // A text edit can rule out the deepest visually eligible checkpoint.
+    ids[128] = 9;
+    assert(cache.find_best_slot(ids, images) == 1);
+    ids[127] = 9;
+    assert(cache.find_best_slot(ids, images) == 0);
+    assert(cache.find_best_slot(ids, images, true) == -1);
+    ids[127] = ids[128] = 7;
     ++images[1].serial;
     assert(cache.find_best_slot(ids, images) == 1);
     ++images[0].p0;

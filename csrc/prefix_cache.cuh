@@ -1,5 +1,6 @@
 #pragma once
-// Tarnik modification: share one token chain across the optional Rust Host checkpoints.
+// Tarnik modification: share one token chain across Rust Host checkpoints and
+// limit token comparisons to candidates with matching visual and draft state.
 #ifdef TARNIK_RUST_HOST
 #include "tarnik_host.h"
 #endif
@@ -196,41 +197,40 @@ struct HybridPrefixCacheT {
     // image; slots covering images require the exact same encoded images.
     int find_best_slot(const std::vector<int64_t>& new_ids, const std::vector<VisRec>& new_recs, bool need_df = false) const {
         if (!enabled || new_ids.size() <= 64) return -1;
-#ifdef TARNIK_RUST_HOST
-        size_t limit = 0;
-        for (const auto& s : slots) {
-            if (s.pos > 0 && (size_t)s.pos < new_ids.size() && (!need_df || s.has_df))
-                limit = std::max(limit, (size_t)s.pos);
-        }
-        limit = tarnik_checkpoint_limit(saved_ids.data(), new_ids.data(), std::min(limit, saved_ids.size()));
-        if (!limit) return -1;
+        auto deepest = [&](size_t limit) {
+            int best_idx = -1, best_pos = 0;
+            for (int i = 0; i < (int)slots.size(); ++i) {
+                const Slot& s = slots[i];
+                if (s.pos <= best_pos || (size_t)s.pos > limit || (need_df && !s.has_df)) continue;
+#ifndef TARNIK_RUST_HOST
+                if ((int)s.prefix_ids.size() != s.pos) continue;
+                if (std::memcmp(s.prefix_ids.data(), new_ids.data(), (size_t)s.pos * sizeof(int64_t)) != 0) continue;
 #endif
-        int best_idx = -1;
-        int best_pos = 0;
-        for (int i = 0; i < (int)slots.size(); ++i) {
-            const Slot& s = slots[i];
-            if (s.pos <= 0 || (size_t)s.pos >= new_ids.size()) continue;
-            if (need_df && !s.has_df) continue;
-#ifdef TARNIK_RUST_HOST
-            if ((size_t)s.pos > limit) continue;
-#else
-            if ((int)s.prefix_ids.size() != s.pos) continue;
-            if (std::memcmp(s.prefix_ids.data(), new_ids.data(), (size_t)s.pos * sizeof(int64_t)) != 0) continue;
-#endif
-            size_t j = 0;
-            bool vis_ok = true;
-            for (const auto& r : new_recs) {
-                if (r.first >= s.pos) continue;  // image lies entirely after this checkpoint
-                if (j >= s.vis_recs.size() || !(r == s.vis_recs[j])) { vis_ok = false; break; }
-                ++j;
-            }
-            if (!vis_ok || j != s.vis_recs.size()) continue;
-            if (s.pos > best_pos) {
+                size_t j = 0;
+                bool vis_ok = true;
+                for (const auto& r : new_recs) {
+                    if (r.first >= s.pos) continue;  // image lies entirely after this checkpoint
+                    if (j >= s.vis_recs.size() || !(r == s.vis_recs[j])) { vis_ok = false; break; }
+                    ++j;
+                }
+                if (!vis_ok || j != s.vis_recs.size()) continue;
                 best_pos = s.pos;
                 best_idx = i;
             }
-        }
-        return best_idx;
+            return best_idx;
+        };
+#ifdef TARNIK_RUST_HOST
+        // All slots share the same token chain. A mismatch restricts every
+        // candidate to the last complete matching block, regardless of slot order.
+        const int idx = deepest(std::min(saved_ids.size(), new_ids.size() - 1));
+        if (idx < 0) return -1;
+        const size_t depth = slots[idx].pos;
+        const size_t matched = tarnik_checkpoint_limit(saved_ids.data(), new_ids.data(), depth);
+        if (matched == depth) return idx;
+        return matched ? deepest(matched) : -1;
+#else
+        return deepest(new_ids.size() - 1);
+#endif
     }
 
     int choose_victim_slot(int pos) const {
