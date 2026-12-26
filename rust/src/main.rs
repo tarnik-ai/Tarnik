@@ -600,9 +600,13 @@ async fn serve(args: Args) -> Result<(), String> {
         let tokens = Tokens::new(&tokenizer, &args)?;
         Text::Qwen(Box::new((tokenizer, tokens)))
     };
-    let worker = Worker::spawn_on(std::mem::take(&mut launch.argv), launch.device.clone())
-        .await
-        .map_err(|e| e.to_string())?;
+    let cmd = std::mem::take(&mut launch.argv);
+    let mut stop = Box::pin(signal());
+    let worker = match Worker::spawn_until(cmd, launch.device.clone(), &mut stop).await {
+        Ok(worker) => worker,
+        Err(EngineError::Cancelled) => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
     let version = if worker.version.is_empty() {
         if args.mistral_nano {
             "mistral-nano (unversioned)"
@@ -642,7 +646,7 @@ async fn serve(args: Args) -> Result<(), String> {
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        signal().await;
+        stop.await;
         shutdown.cancel();
     });
     // A client that has stopped reading cannot finish a graceful HTTP drain.

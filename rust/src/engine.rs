@@ -191,6 +191,15 @@ impl Worker {
     }
 
     pub async fn spawn_on(cmd: Vec<String>, device: Option<String>) -> Result<Self, EngineError> {
+        Self::spawn_until(cmd, device, std::future::pending()).await
+    }
+
+    /// Stop and reap the child if shutdown is requested before READY.
+    pub async fn spawn_until(
+        cmd: Vec<String>,
+        device: Option<String>,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<Self, EngineError> {
         if cmd.first().is_none_or(String::is_empty) {
             return Err(Server("missing engine command".into()));
         }
@@ -213,11 +222,11 @@ impl Worker {
             version: String::new(),
             previous: Vec::new(),
         };
-        worker.start().await?;
+        worker.start(shutdown).await?;
         Ok(worker)
     }
 
-    async fn start(&mut self) -> Result<(), EngineError> {
+    async fn start(&mut self, cancelled: impl Future<Output = ()>) -> Result<(), EngineError> {
         self.previous.clear();
         self.caps.clear();
         self.version.clear();
@@ -243,12 +252,25 @@ impl Worker {
             #[cfg(target_os = "linux")]
             cancel,
         };
+        let ready = tokio::select! {
+            biased;
+            _ = cancelled => Err(Cancelled),
+            ready = self.wait_ready(&mut process) => ready,
+        };
+        if let Err(err) = ready {
+            process.kill().await;
+            return Err(err);
+        }
+        self.process = Some(process);
+        Ok(())
+    }
+
+    async fn wait_ready(&mut self, process: &mut Process) -> Result<(), EngineError> {
         let mut buf = Vec::new();
         loop {
             buf.clear();
             let line = process.line(&mut buf, self.timeout).await?;
             if line == "READY" {
-                self.process = Some(process);
                 return Ok(());
             }
             if let Some(version) = line.strip_prefix("version:") {
@@ -430,10 +452,7 @@ impl Worker {
                 self.process = None;
             }
             if self.process.is_none() {
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(Cancelled),
-                    started = self.start() => started?,
-                }
+                self.start(cancel.cancelled()).await?;
             }
             let mut prefix = 0;
             if request.images.is_empty() && self.previous.len() >= 64 {

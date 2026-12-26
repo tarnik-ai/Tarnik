@@ -22,6 +22,9 @@ def fixture(path):
     cancel = int(os.environ["QWEN4_CANCEL_FD"])
     with open(path, "a", buffering=1) as trace:
         print(os.getpid(), file=trace)
+        if "--loading" in sys.argv:
+            time.sleep(2)  # Model initialization has not reached the stdin loop.
+            return
         print("CAPS cancel_id")
         print("READY")
         for line in sys.stdin:
@@ -58,7 +61,7 @@ def fixture(path):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux cancellation descriptors")
 class Lifecycle(unittest.TestCase):
-    def setUp(self):
+    def launch(self, *, loading=False):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -70,6 +73,8 @@ class Lifecycle(unittest.TestCase):
             self.port = sock.getsockname()[1]
         cmd = [sys.executable, "-u", str(Path(__file__).resolve()), "--fixture", str(self.trace),
                "--max-seq", "1048576"]
+        if loading:
+            cmd.append("--loading")
         self.proc = subprocess.Popen(
             [os.environ["TARNIK_TEST_SERVER"], "--port", str(self.port), "--tokenizer", str(root),
              "--engine-cmd", shlex.join(cmd)],
@@ -78,7 +83,8 @@ class Lifecycle(unittest.TestCase):
         self.addCleanup(self.stop)
         self.wait_for(lambda: self.lines())
         self.worker = Path("/proc") / self.lines()[0]
-        self.wait_for(lambda: self.status()["active_requests"] == 0)
+        if not loading:
+            self.wait_for(lambda: self.status()["active_requests"] == 0)
 
     def lines(self):
         return self.trace.read_text().splitlines()
@@ -126,6 +132,7 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(sum(s.isdecimal() for s in self.lines()), 1)
 
     def test_client_never_reads_stream(self):
+        self.launch()
         conn = self.request("slow", stream=True, max_tokens=524288)
         self.wait_for(lambda: "sent 4096" in self.lines())
         time.sleep(0.3)
@@ -136,6 +143,7 @@ class Lifecycle(unittest.TestCase):
         self.recovered()
 
     def test_disconnect_while_queued(self):
+        self.launch()
         waiting = self.request("wait")
         self.wait_for(lambda: "wait" in self.lines())
         queued = self.request("never")
@@ -146,7 +154,14 @@ class Lifecycle(unittest.TestCase):
         self.recovered()
         self.assertNotIn("never", self.lines())
 
+    def test_shutdown_before_worker_ready(self):
+        self.launch(loading=True)
+        self.stop()
+        self.assertEqual(self.proc.returncode, 0)
+        self.assertFalse(self.worker.exists())
+
     def test_shutdown_reaps_active_worker(self):
+        self.launch()
         self.request("wait", stream=True)
         self.wait_for(lambda: "wait" in self.lines())
         self.stop()
@@ -155,6 +170,7 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(self.worker.exists())
 
     def test_shutdown_while_worker_ignores_cancel(self):
+        self.launch()
         self.request("stuck", stream=True)
         self.wait_for(lambda: "stuck" in self.lines())
         self.stop()
@@ -162,6 +178,7 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse(self.worker.exists())
 
     def test_shutdown_while_stream_is_blocked(self):
+        self.launch()
         self.request("slow", stream=True, max_tokens=524288)
         self.wait_for(lambda: "sent 4096" in self.lines())
         time.sleep(0.3)
