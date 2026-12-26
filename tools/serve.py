@@ -3461,9 +3461,20 @@ def make_handler(ctx: ServerContext):
                 self.close_connection = True
                 self._send_json(413, {"error": {"message": "Request body too large", "type": "invalid_request_error"}})
                 return
+            # JSON exponents can overflow even in nested tool arguments.
+            # Keep field-specific errors from _validate_body when available.
+            nonfinite = False
+
+            def number(text: str) -> float:
+                nonlocal nonfinite
+                value = float(text)
+                if not math.isfinite(value):
+                    nonfinite = True
+                return value
+
             try:
                 raw_body = self._read_exactly(clen)
-                body = json.loads(raw_body.decode("utf-8"))
+                body = json.loads(raw_body.decode("utf-8"), parse_float=number, parse_constant=number)
             except Exception as e:
                 self._send_json(400, {"error": {"message": f"Invalid JSON body: {e}", "type": "invalid_request_error"}})
                 return
@@ -3472,6 +3483,8 @@ def make_handler(ctx: ServerContext):
                     else "anthropic" if path in ("/v1/messages", "/messages")
                     else "responses" if path in ("/v1/responses", "/responses") else "chat")
             err = _validate_body(body, kind)
+            if not err and nonfinite:
+                err = "Request numbers must be finite"
             if not err and kind != "count" and getattr(ctx, "track", None) == "metal":
                 neutral = {"temperature": 0, "top_p": 1, "presence_penalty": 0, "frequency_penalty": 0,
                            "repetition_penalty": 1, "min_p": 0}

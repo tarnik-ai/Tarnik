@@ -518,6 +518,25 @@ class ServerParity(_ServerCase):
         self.assertEqual(choice["finish_reason"], "stop")
         self.assertEqual(choice["message"]["content"], serve.TAG_TC_START + CALL + serve.TAG_TC_END)
 
+    def test_overflow_in_structured_tool_history(self):
+        args = {"nested": [1, {"id": "overflow"}]}
+        first = {"role": "user", "content": "hi"}
+        call = {"id": "a", "type": "function", "function": {"name": "demo", "arguments": args}}
+        history = [first, {"role": "assistant", "tool_calls": [call]},
+                   {"role": "tool", "tool_call_id": "a", "content": "ok"}]
+        items = [first, {"type": "function_call", "name": "demo", "call_id": "a", "arguments": args},
+                 {"type": "function_call_output", "call_id": "a", "output": "ok"}]
+        messages = [first, {"role": "assistant", "content": [
+            {"type": "tool_use", "id": "a", "name": "demo", "input": args}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "ok"}]}]
+        before = self.commands()
+        for path, body in ((CHAT, {"messages": history}), (RESPONSES, {"input": items}),
+                           (MESSAGES, {"messages": messages}), (COUNT, {"messages": messages})):
+            with self.subTest(path=path):
+                payload = json.dumps(body).replace('"overflow"', "1e600").encode()
+                self.request(path, payload, 400)
+        self.assertEqual(self.commands(), before)
+
     def test_nonfinite_budgets_do_not_reach_worker(self):
         before = self.commands()
         for path in (CHAT, RESPONSES, MESSAGES, COUNT):
