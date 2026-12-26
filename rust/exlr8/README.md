@@ -91,7 +91,29 @@ are normalized to sum to [3.16](https://github.com/kindlingai/tessera/blob/3ae14
 The CPU reference chooses lower IDs first on ties and rejects non-finite
 inputs and zero normalization mass. GPU tie order is unverified.
 
-This does not run the model. Missing pieces include GDP and sparse MQA,
+### Sparse selection and MQA
+
+`mistral5::sparse_index_row` takes one [projected index query, normalized
+keys and unscaled signed head weights](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L416-L457).
+The four 128-wide heads [score each visible key](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/kimi_k31.rs#L778-L798)
+in f32 by summing `max(dot(q[h], key), 0) * (weight[h] / sqrt(512))`.
+Pass the absolute position for either prefill or decode. Up to 2048 valid
+indices are returned in [decreasing score order, ties by lower position](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/ir/graph/src/node.rs#L589-L593).
+Padding is omitted. Active inputs and scores must be finite.
+
+`mistral5::sparse_mqa_row` computes one text position from already projected
+and dequantized queries [16, 256], shared keys and values [positions, 256],
+and 1–2048 unique absolute KV indices such as those from `sparse_index_row`. The
+[NoPE parameters](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/9cd610c3f4de49ebdaed5ca745acee74757713d6/params.json)
+and [public attention path](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L461-L533)
+give the shared KV geometry, causal mask and 1/16 score scale. Future rows
+are masked. The current row is eligible. The CPU reference accumulates a
+stable softmax in f64 and returns fp32 heads before the output projection.
+Run `cargo test --locked --offline --test mistral5_attention` from this crate
+to compare synthetic prefill and decode rows with a dense masked reference.
+
+Index normalization, input and output projections, FP8 storage and tree masking
+are outside this reference. Other missing model stages include GDP,
 wide residual streams, the shortcut and shared FFNs, [Tekken
 tokenization](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/tokenize/src/tekken.rs#L47-L86),
 chat formatting, vision and multi-token prediction.

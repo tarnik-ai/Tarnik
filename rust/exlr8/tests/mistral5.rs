@@ -118,3 +118,6 @@ fn architecture_and_expert_layout_are_checked_independently() {
     m["layers"].as_object_mut().unwrap().remove("62");
     assert!(check(&m).is_err());
 }
+
+#[path = "mistral5/gdp.rs"]
+mod gdp;

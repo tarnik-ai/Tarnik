@@ -4,6 +4,11 @@ use crate::{invalid, Codebook, Expert, Manifest, Projection};
 use serde_json::Value;
 use std::io::Result;
 
+mod attention;
+pub use attention::{sparse_index_row, sparse_mqa_row};
+mod gdp;
+pub use gdp::{gdp_head_step, GdpHeadInput};
+
 const EXPERTS: usize = 512;
 const TOP: usize = 10;
 const SCALE: f32 = 3.16;
@@ -21,9 +26,9 @@ impl Layout {
         for (key, expected) in [
             ("/dim", 3072),
             ("/n_layers", 72),
-            ("/n_heads", 16),
+            ("/n_heads", attention::HEADS as u64),
             ("/n_kv_heads", 1),
-            ("/head_dim", 256),
+            ("/head_dim", attention::DIM as u64),
             ("/hidden_dim", 12288),
             ("/vocab_size", 262144),
             ("/residual/wide_residual/num_residuals", 3),
@@ -33,9 +38,9 @@ impl Layout {
             ("/gdp/v_head_dim", 64),
             ("/gdp/conv_kernel_size", 4),
             ("/gdp/num_householder", 3),
-            ("/dsa/topk", 2048),
-            ("/dsa/n_heads", 4),
-            ("/dsa/head_dim", 128),
+            ("/dsa/topk", attention::TOP_K as u64),
+            ("/dsa/n_heads", attention::INDEX_HEADS as u64),
+            ("/dsa/head_dim", attention::INDEX_DIM as u64),
             ("/dsa/rope_head_dim", 0),
             ("/moe/num_experts", EXPERTS as u64),
             ("/moe/num_experts_per_tok", TOP as u64),
