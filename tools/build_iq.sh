@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
-# Build a qwen4_fast engine stamped with its build identity:
-#   <fork-owner>-<YYMMDD build date>-<short HEAD>-<branch>[-dirty]
-# e.g. skygunner-261219-754cbb6-dev
+# Build a Tarnik engine stamped with its build identity:
+#   tarnik-<VERSION>-<short HEAD>[-dirty]
+# e.g. tarnik-0.5.0-rc.1-754cbb6
+# VERSION is the single version source (repo-root VERSION file).
 #
 #   tools/build_iq.sh                  # IQ engine   -> ./qwen4_fast_iq  (sm_86)
 #   tools/build_iq.sh --blackwell      # Blackwell   -> ./qwen4_fast     (sm_120a)
 #   tools/build_iq.sh /tmp/engine      # custom output path
 #
-# Overrides: QWEN4_FORK_OWNER, NVCC, CCBIN, ARCH.
+# Overrides: QWEN4_FORK_OWNER (legacy stamp prefix), NVCC, CCBIN, ARCH.
+# Binary names qwen4_fast_iq / qwen4_fast are kept as legacy compatibility
+# entries; the product brand is Tarnik (see VERSION / README).
 # A plain nvcc build without -DQWEN4_BUILD_VERSION reports "unknown", never a
 # stale version, so the stamp cannot lie about what a binary was built from.
 set -euo pipefail
@@ -15,7 +18,6 @@ cd -- "$(dirname -- "$0")/.."
 
 NVCC="${NVCC:-/opt/cuda-12.8/bin/nvcc}"
 CCBIN="${CCBIN:-/usr/bin/g++-13}"
-OWNER="${QWEN4_FORK_OWNER:-skygunner}"
 
 engine=iq
 out=""
@@ -41,10 +43,7 @@ else
     [ -n "$out" ] || out=qwen4_fast_iq
 fi
 
-version="${OWNER}-$(date +%y%m%d)-$(git rev-parse --short HEAD)-$(git rev-parse --abbrev-ref HEAD)"
-# Only the compiled sources decide "dirty": unrelated worktree edits must not
-# make a clean engine build look modified.
-git diff --quiet HEAD -- csrc 2>/dev/null || version="${version}-dirty"
+version=$(bash tools/build_version.sh)
 
 echo "[build] $src -> $out (arch=$arch)"
 echo "[build] version=$version"

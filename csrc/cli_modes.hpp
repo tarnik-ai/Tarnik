@@ -1,4 +1,5 @@
 #pragma once
+// Tarnik modification: report the same build identity before any device initialization.
 
 #include <algorithm>
 #include <cstdint>
@@ -9,6 +10,16 @@
 #include <vector>
 
 namespace q4_cli {
+
+#ifndef QWEN4_BUILD_VERSION
+#define QWEN4_BUILD_VERSION "unknown"
+#endif
+
+inline bool print_version(int argc, char** argv) {
+    std::printf("version: %s\n", QWEN4_BUILD_VERSION);
+    std::fflush(stdout);
+    return argc == 2 && std::string_view(argv[1]) == "--version";
+}
 
 // CUDA IQ and Metal share the Q4IQ CLI, Blackwell uses Q4B.
 enum class Backend { IQ, Blackwell };

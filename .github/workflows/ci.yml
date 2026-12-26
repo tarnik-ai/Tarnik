@@ -1,3 +1,4 @@
+# Tarnik modifications: verify version scripts and native cancellation on CPU.
 name: CI
 
 on:
@@ -33,6 +34,8 @@ jobs:
           set -euo pipefail
           bash -n install.sh
           bash -n deploy.sh
+          bash -n tools/build_iq.sh
+          bash tools/build_version.sh
           grep -qE '^main "\$@"$' install.sh
 
       - name: Syntax-check PowerShell installer (deploy.ps1)
@@ -180,6 +183,8 @@ jobs:
           "$RUNNER_TEMP/cli" "$RUNNER_TEMP/cli-input"
           g++ -std=c++17 -Icsrc tests/test_gguf_trunk.cpp -o "$RUNNER_TEMP/gguf"
           "$RUNNER_TEMP/gguf"
+          g++ -std=c++17 -Icsrc tests/test_generation_cancel.cpp -o "$RUNNER_TEMP/cancel"
+          "$RUNNER_TEMP/cancel"
 
   build-macos-metal:
     runs-on: macos-15
@@ -190,13 +195,13 @@ jobs:
         run: |
           make -f Makefile.metal
           test -x ./qwen4_fast_metal
-          file ./qwen4_fast_metal
-          file ./qwen4_fast_metal | grep -q "arm64"
+          file ./qwen4_fast_metal | grep "arm64"
+          ./qwen4_fast_metal --version | grep -Fx "version: $(bash tools/build_version.sh)"
           ls -lh ./qwen4_fast_metal
 
       - name: Package macOS arm64 artifact
         run: |
-          tar -czf qwen4_fast-macos-arm64.tar.gz qwen4_fast_metal THIRD_PARTY_NOTICES.md LICENSE
+          tar -czf qwen4_fast-macos-arm64.tar.gz qwen4_fast_metal VERSION THIRD_PARTY_NOTICES.md LICENSE
           ls -lh qwen4_fast-macos-arm64.tar.gz
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

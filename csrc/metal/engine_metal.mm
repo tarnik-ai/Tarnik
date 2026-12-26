@@ -2104,7 +2104,9 @@ struct Qwen4MetalEngine {
     }
 };
 
+// Tarnik modification: report the build before initializing Metal.
 int main(int argc, char** argv) {
+    if (q4_cli::print_version(argc, argv)) return 0;
     std::string model_path   = "./models_hf/iq3_xxs/qwen4_iq.q4iq";
     std::string ple_path     = "./models_hf/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
     std::string dflash_path  = "";

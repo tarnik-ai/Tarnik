@@ -4618,16 +4618,9 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
 // ============================================================================
 // CLI Driver
 // ============================================================================
-// Build identity, stamped by tools/build_iq.sh:
-//   <fork-owner>-<YYMMDD build date>-<short HEAD>-<branch>
-// Ad-hoc nvcc builds omit the macro and honestly report "unknown".
-#ifndef QWEN4_BUILD_VERSION
-#define QWEN4_BUILD_VERSION "unknown"
-#endif
-
+// Tarnik modification: --version works without weights or a GPU.
 int main(int argc, char** argv) {
-    printf("version: %s\n", QWEN4_BUILD_VERSION);
-    fflush(stdout);
+    if (q4_cli::print_version(argc, argv)) return 0;
     std::string model_path   = "/root/models/qwen4_iq.q4iq";
     std::string ple_path     = "/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf";
     std::string mmproj_path;
