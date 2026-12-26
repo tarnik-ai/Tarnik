@@ -196,7 +196,9 @@ impl Decoder<'_> {
         } else if id == self.tokens.end && self.think {
             self.flush(true)?;
             self.think = false;
-            self.newline = true;
+            // Without a stop filter, synchronous Chat trims only the assembled answer.
+            self.newline =
+                self.opts.api != Api::Chat || self.opts.stream || !self.opts.stops.is_empty();
         } else if id == self.tokens.tool && !self.tools.is_empty() {
             self.flush(true)?;
             self.tool = Some(vec![]);

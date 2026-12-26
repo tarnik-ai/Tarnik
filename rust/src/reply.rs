@@ -190,6 +190,11 @@ impl<'a> Reply<'a> {
         if !reasoning {
             self.text.push_str(piece);
         }
+        // Synchronous Messages collects one leading thought. Only tools split text.
+        if api == Api::Anthropic && !self.options.stream && reasoning {
+            self.reasoning.push_str(piece);
+            return;
+        }
         if api == Api::Chat {
             if reasoning {
                 self.reasoning.push_str(piece);
@@ -343,8 +348,13 @@ impl<'a> Reply<'a> {
                     self.pending.extend_from_slice(b"data: [DONE]\n\n");
                     return Value::Null;
                 }
-                let mut message = json!({"role":"assistant","content": (!self.text.is_empty() || !has_tools).then_some(&self.text)});
                 let reasoning = self.reasoning.trim();
+                let text = if reasoning.is_empty() {
+                    self.text.as_str()
+                } else {
+                    self.text.trim_start_matches('\n')
+                };
+                let mut message = json!({"role":"assistant","content": (!text.is_empty() || !has_tools).then_some(text)});
                 if !reasoning.is_empty() {
                     message["reasoning_content"] = json!(reasoning);
                 }
@@ -393,6 +403,10 @@ impl<'a> Reply<'a> {
                     self.event("message_delta",json!({"delta":{"stop_reason":reason,"stop_sequence":report.stop},"usage":usage}));
                     self.event("message_stop", json!({}));
                     return Value::Null;
+                }
+                if !self.reasoning.is_empty() {
+                    self.items
+                        .insert(0, json!({"type":"thinking","thinking":self.reasoning}));
                 }
                 if self.items.is_empty() {
                     self.items.push(json!({"type":"text","text":""}));

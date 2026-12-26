@@ -125,6 +125,10 @@ def worker(trace):
         elif prompt in ("spaced", "blank"):
             text = "\nplan \n" if prompt == "spaced" else " \n"
             reply = [*map(ord, text), serve.TOK_THINK_END, ord("\n"), *reply]
+        elif prompt == "late-think":
+            reply = [ord("a"), serve.TOK_THINK_START, ord("b"), serve.TOK_THINK_END, ord("\n"), *reply]
+        elif prompt == "think-tool":
+            reply = [ord("a"), serve.TOK_TOOL_CALL_START, *map(ord, CALL), serve.TOK_TOOL_CALL_END, *reply]
         elif prompt == "natural":
             reply = [serve.TOK_THINK_END, ord("o")]
         elif prompt == "natural</think>o":
@@ -386,7 +390,29 @@ class ServerParity(_ServerCase):
         self.assertEqual("".join(e["choices"][0]["delta"].get("reasoning_content", "")
                                  for e in deltas), "\nplan \n")
         body = chat("blank", reasoning_effort="high", max_tokens=128)
-        self.assertNotIn("reasoning_content", self.request(CHAT, body)["choices"][0]["message"])
+        msg = self.request(CHAT, body)["choices"][0]["message"]
+        self.assertNotIn("reasoning_content", msg)
+        self.assertEqual(msg["content"], "\nok")
+        self.assertEqual(self.request(CHAT, dict(body, stop=["!"]))["choices"][0]["message"]["content"], "ok")
+        msg = self.request(CHAT, chat("late-think"))["choices"][0]["message"]
+        self.assertEqual((msg["reasoning_content"], msg["content"]), ("b", "a\nok"))
+
+    def test_messages_group_thinking_only_in_sync_replies(self):
+        result = self.request(MESSAGES, chat("late-think", max_tokens=128))
+        self.assertEqual(result["content"], [{"type": "thinking", "thinking": "b"},
+                                            {"type": "text", "text": "aok"}])
+        self.assertEqual((result["stop_reason"], result["usage"]["output_tokens"]), ("end_turn", 8))
+        schema = {"type": "object", "properties": {"id": {"type": "integer"}}}
+        body = chat("think-tool", reasoning_effort="high", max_tokens=256,
+                    tools=[dict(name="demo", input_schema=schema)])
+        result = self.request(MESSAGES, body)
+        thought, tool = result["content"]
+        self.assertEqual(thought, {"type": "thinking", "thinking": "aok"})
+        self.assertEqual((tool["type"], tool["name"], tool["input"]), ("tool_use", "demo", {"id": TOOL_ID}))
+        self.assertEqual((result["stop_reason"], result["usage"]["output_tokens"]), ("tool_use", len(CALL) + 6))
+        events = self.request(MESSAGES, dict(body, stream=True))
+        self.assertEqual([e["content_block"]["type"] for e in events if e["type"] == "content_block_start"],
+                         ["thinking", "tool_use", "thinking"])
 
     def test_thinking_limits_on_wire(self):
         for options, expected in [({}, 32256), (dict(max_tokens=512), 342),
