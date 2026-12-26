@@ -3,6 +3,7 @@
 // reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
 // Tarnik modification: optional Rust FIFO index, ordering and direct I/O on Linux.
 // Tarnik modification: define 64-bit wraparound for the PLE hash.
+// Tarnik modification: optionally resolve linear and tree PLE rows in Rust.
 //
 // The PLE table is the first GGUF tensor: per_layer_token_embd.weight [128, rows]
 // (ne0 = 128 fast axis => one row per n-gram head entry, row_bytes = 4 blocks):
@@ -230,6 +231,14 @@ static bool ple_parse_gguf(const std::string& path, PleGgufInfo& out, bool valid
 static void ple_resolve_rows(const int64_t* tok, int B, const int64_t* prev2, const TreeSpecIQ* ts,
                              const int64_t* mult, const int64_t* offs, const int64_t* vsz,
                              int64_t* out_rows /* [B*16] token-major, head-major */) {
+#if defined(__linux__) && defined(TARNIK_RUST_HOST)
+    static_assert(PLE_NUM_HEADS == 16 && PLE_EOS_ID == 248044);
+    const auto* tree = ts && !ts->is_linear ? ts->ple_prev : nullptr;
+    if (B > 0 && !tarnik_ple_resolve_rows(tok, B, prev2, tree, mult, offs, vsz, out_rows)) {
+        fprintf(stderr, "ERROR: invalid PLE row batch or tree history\n");
+        std::exit(1);
+    }
+#else
     for (int b = 0; b < B; ++b) {
         int64_t t0 = tok[b];
         int64_t t1, t2;
@@ -256,6 +265,7 @@ static void ple_resolve_rows(const int64_t* tok, int B, const int64_t* prev2, co
             out_rows[(size_t)b * PLE_NUM_HEADS + h] = rem + offs[h];
         }
     }
+#endif
 }
 
 // ============================================================================

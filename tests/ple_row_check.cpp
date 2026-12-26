@@ -2,6 +2,7 @@
 // production service is up). Validates csrc/ple_table_iq.hpp against the independent
 // Python golden reference (tools/ple_row_golden.py):
 // Tarnik modification: cover wrapping PLE products and a negative mixed value.
+// Tarnik modification: reject out-of-range tree references in the Linux Rust ABI.
 //   1. GGUF parse + malformed-input rejection (magic/name/dims/type/rows/truncation)
 //   2. Golden row resolution: linear + tree (TreeSpec ple_prev) sequences
 //   3. Golden decode parity: f32-bit-exact IQ4_NL / Q8_0 / BF16 row dequant
@@ -106,6 +107,13 @@ int main(int argc, char** argv) {
         ple_resolve_rows(tok, 1, prev, nullptr, mult, offs, sizes, rows);
         for (int h = 0; h < 16; ++h)
             check(rows[h] == (h < 8 ? 80 : 38), "signed PLE hash with wrapping products");
+#if defined(__linux__) && defined(TARNIK_RUST_HOST)
+        const int8_t before[][2] = {{-3, -1}}, after[][2] = {{-2, 1}};
+        check(!tarnik_ple_resolve_rows(tok, 1, prev, before, mult, offs, sizes, rows),
+              "reject tree reference before two-token history");
+        check(!tarnik_ple_resolve_rows(tok, 1, prev, after, mult, offs, sizes, rows),
+              "reject tree reference beyond truncated batch");
+#endif
     }
 
     // ---- 1. malformed-input rejection -------------------------------------

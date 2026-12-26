@@ -95,16 +95,16 @@ impl<R: Read + Seek> DenseShard<R> {
         })
     }
 
-    pub(crate) fn read_i64(&mut self, name: &str, len: usize) -> Result<Vec<i64>> {
-        let start = self.header.start(name, "I64", &[len])?;
+    pub(crate) fn read_i64<const N: usize>(&mut self, name: &str) -> Result<[i64; N]> {
+        let start = self.header.start(name, "I64", &[N])?;
         self.source.seek(SeekFrom::Start(start))?;
-        (0..len)
-            .map(|_| {
-                let mut bytes = [0; 8];
-                self.source.read_exact(&mut bytes)?;
-                Ok(i64::from_le_bytes(bytes))
-            })
-            .collect()
+        let mut values = [0; N];
+        for value in &mut values {
+            let mut bytes = [0; 8];
+            self.source.read_exact(&mut bytes)?;
+            *value = i64::from_le_bytes(bytes);
+        }
+        Ok(values)
     }
 
     /// Read a tensor by its exact stored name and shape, without applying scales.
@@ -329,9 +329,9 @@ fn qwen_vectors_convolution_taps_and_hash_parameters() -> Result<()> {
         d.read_f32("conv", &[2, 1, 4])?,
         [0., 1., 2., 3., 4., 5., 6., 7.]
     );
-    assert_eq!(d.read_i64("offsets", 2)?, [8, 1 << 41]);
+    assert_eq!(d.read_i64::<2>("offsets")?, [8, 1 << 41]);
     assert!(d.read_f32("conv", &[2, 4]).is_err());
     assert!(d.read_f32("offsets", &[2]).is_err());
-    assert!(d.read_i64("bias", 2).is_err());
+    assert!(d.read_i64::<2>("bias").is_err());
     Ok(())
 }

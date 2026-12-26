@@ -74,6 +74,12 @@ const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
 typedef uint8_t* (*TarnikPleAllocate)(void* ctx, size_t bytes);
 const char* tarnik_load_fp8_ple(const char* dir, void* ctx, TarnikPleAllocate allocate);
 
+// Linux IQ. Borrow n tokens, optional n tree pairs (at most 8) and the
+// validated pack constants. Write n * 16 rows. Discard rows on failure.
+bool tarnik_ple_resolve_rows(const int64_t* tokens, size_t n, const int64_t prev[2],
+    const int8_t (*tree)[2], const int64_t mult[3], const int64_t offs[16],
+    const int64_t sizes[16], int64_t* rows);
+
 // One exclusive FIFO index per reader. C++ retains all row data.
 typedef struct TarnikPleCache TarnikPleCache;
 TarnikPleCache* tarnik_ple_cache_new(size_t capacity);

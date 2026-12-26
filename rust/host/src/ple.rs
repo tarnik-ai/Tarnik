@@ -1,11 +1,80 @@
-//! Synchronous RAM-mode PLE load. No caller pointers survive the call.
+//! Synchronous PLE row resolution and RAM loads. No caller pointers survive the call.
 use crate::rows::tarnik_read_model_rows;
 use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::panic::catch_unwind;
-use tarnik_hostio::{FP8_SHARD_BYTES, Fp8Shard, ModelFile, PLE_TENSOR, fp8_ple};
+use tarnik_hostio::{FP8_SHARD_BYTES, Fp8Shard, ModelFile, PLE_TENSOR, fp8_ple, ple_rows};
+
+/// # Safety
+/// Borrow n tokens, optional n tree pairs and the IQ pack's validated head
+/// ranges. Output is an exclusive, disjoint allocation of n * 16 row IDs.
+/// On false the caller must discard any rows already written.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarnik_ple_resolve_rows(
+    tokens: *const i64,
+    n: usize,
+    prev: *const [i64; 2],
+    tree: *const [i8; 2],
+    mult: *const [i64; 3],
+    offsets: *const [i64; 16],
+    sizes: *const [i64; 16],
+    out: *mut [MaybeUninit<i64>; 16],
+) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let arrays = [
+        tokens,
+        prev.cast(),
+        mult.cast(),
+        offsets.cast(),
+        sizes.cast(),
+        out.cast(),
+    ];
+    if n > isize::MAX as usize / size_of::<[i64; 16]>()
+        || (!tree.is_null() && n > 8)
+        || arrays.iter().any(|p| p.is_null() || !p.is_aligned())
+    {
+        return false;
+    }
+    // SAFETY: IQ validates metadata at load. The caller borrows the inputs
+    // synchronously and provides separate space for every token's 16 heads.
+    let (tokens, out, prev, mult, offsets, sizes) = unsafe {
+        (
+            std::slice::from_raw_parts(tokens, n),
+            std::slice::from_raw_parts_mut(out, n),
+            *prev,
+            &*mult,
+            &*offsets,
+            &*sizes,
+        )
+    };
+    let mut history = prev;
+    for (b, (&token, rows)) in tokens.iter().zip(out).enumerate() {
+        if !tree.is_null() {
+            // SAFETY: each tree node supplies its own pair of predecessor indices.
+            let pair = unsafe { *tree.add(b) };
+            for (slot, index) in history.iter_mut().zip(pair) {
+                *slot = match index {
+                    -2 => prev[0],
+                    -1 => prev[1],
+                    i if (i as usize) < n => tokens[i as usize],
+                    _ => return false,
+                };
+            }
+        }
+        for (dst, row) in rows
+            .iter_mut()
+            .zip(ple_rows(token, history, mult, offsets, sizes))
+        {
+            dst.write(row);
+        }
+        history = [history[1], token];
+    }
+    true
+}
 
 /// Return null on success, otherwise a static diagnostic. Discard the
 /// destination on error since a failed read can leave a partial table.

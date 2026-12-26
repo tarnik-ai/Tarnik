@@ -69,7 +69,11 @@ All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
 * IQ borrows open descriptors for positional Q4IQ and GGUF reads. Rust scatters
   packed rows into the existing expert slots. The RAM PLE path revalidates
   the table on its own descriptor before filling the caller's host buffer.
-  For direct PLE, Rust owns the FIFO row index for each reader. Cache hits
+  For direct PLE, Rust resolves the 16 row IDs per token into the caller's
+  scratch buffer. Linear batches and tree branches use the same wrapping
+  products and EOS boundary as the Qwen4 EXLR8 CPU path. The RAM lookup
+  kernel remains on the device.
+  Rust owns the FIFO row index for each direct reader. Cache hits
   stay fixed until all rows in the batch have been assembled. Only then
   does Rust assign slots to new rows in request order. The C++ reader owns
   the index handle and the row bytes. It releases the handle when changing

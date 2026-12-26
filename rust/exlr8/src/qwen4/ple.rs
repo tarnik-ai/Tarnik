@@ -4,9 +4,9 @@ use crate::{invalid, DenseShard};
 use std::fs::File;
 use std::io::Result;
 use std::path::Path;
+use tarnik_hostio::{ple_rows, PLE_EOS_ID};
 
 const PREFIX: &str = "model.language_model.layers.1.ple.";
-const EOS: i64 = 248_044;
 const VOCAB: u32 = 248_320;
 const ROWS: usize = 1_250_028;
 const WIDTH: usize = 2048;
@@ -23,9 +23,9 @@ fn stream_gate(score: f32) -> f32 {
 
 pub(super) struct Ple {
     tables: Vec<DenseShard<File>>,
-    multipliers: Vec<i64>,
-    offsets: Vec<i64>,
-    sizes: Vec<i64>,
+    multipliers: [i64; 3],
+    offsets: [i64; 16],
+    sizes: [i64; 16],
     norm_key: Vec<f32>,
     norm_query: Vec<f32>,
     norm_conv: Vec<f32>,
@@ -36,10 +36,10 @@ pub(super) struct Ple {
 
 impl Ple {
     pub(super) fn open(root: &Path, dense: &mut DenseShard<File>) -> Result<Self> {
-        let mut ids = |tag: &str, n| dense.read_i64(&format!("{PREFIX}ple_embedding.{tag}"), n);
-        let multipliers = ids("layer_multipliers", 3)?;
-        let offsets = ids("ngram_heads_offsets", 16)?;
-        let sizes = ids("ngram_heads_vocab_sizes", 16)?;
+        let ids = |tag: &str| format!("{PREFIX}ple_embedding.{tag}");
+        let multipliers = dense.read_i64(&ids("layer_multipliers"))?;
+        let offsets = dense.read_i64(&ids("ngram_heads_offsets"))?;
+        let sizes = dense.read_i64(&ids("ngram_heads_vocab_sizes"))?;
         if multipliers
             .iter()
             .any(|m| m.checked_mul(i64::from(VOCAB - 1)).is_none())
@@ -66,26 +66,28 @@ impl Ple {
             multipliers,
             offsets,
             sizes,
-            previous: [EOS; 2],
+            previous: [PLE_EOS_ID; 2],
             history: std::array::from_fn(|_| vec![0.; CHANNELS]),
         })
     }
 
     pub(super) fn reset(&mut self) {
-        self.previous = [EOS; 2];
+        self.previous = [PLE_EOS_ID; 2];
         for row in &mut self.history {
             row.fill(0.);
         }
     }
 
     fn embedding(&mut self, token: i64) -> Result<Vec<f32>> {
-        let mut mixed = (token * self.multipliers[0]) ^ (self.previous[1] * self.multipliers[1]);
         let mut x = Vec::with_capacity(WIDTH);
-        for h in 0..16 {
-            if h == 8 {
-                mixed ^= self.previous[0] * self.multipliers[2];
-            }
-            let index = (self.offsets[h] + mixed.rem_euclid(self.sizes[h])) as usize;
+        for row in ple_rows(
+            token,
+            self.previous,
+            &self.multipliers,
+            &self.offsets,
+            &self.sizes,
+        ) {
+            let index = row as usize;
             let shard = index / ROWS;
             let local = index % ROWS;
             // The first eight files carry eleven logical shards each, the last four ten.
@@ -155,12 +157,8 @@ impl Ple {
         hidden.copy_from_slice(&out);
         self.history.rotate_left(1);
         self.history[8] = key;
-        // EOS cuts the n-gram context for the following token, not the convolution.
-        self.previous = if token == EOS {
-            [EOS; 2]
-        } else {
-            [self.previous[1], token]
-        };
+        // ple_rows applies the EOS boundary only to the n-gram context.
+        self.previous = [self.previous[1], token];
         Ok(())
     }
 }

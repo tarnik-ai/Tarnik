@@ -14,6 +14,27 @@ use std::io::{self, BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom};
 use std::path::Path;
 
 pub const PLE_TENSOR: &str = "per_layer_token_embd.weight";
+pub const PLE_EOS_ID: i64 = 248_044;
+
+/// Qwen4 PLE rows for one token. History is [t-2, t-1]. Callers validate
+/// positive sizes and in-table offset ranges once when opening the model.
+#[inline]
+pub fn ple_rows<'a>(
+    token: i64,
+    [older, last]: [i64; 2],
+    mult: &[i64; 3],
+    offsets: &'a [i64; 16],
+    sizes: &'a [i64; 16],
+) -> impl Iterator<Item = i64> + 'a {
+    let older = if last == PLE_EOS_ID { last } else { older };
+    let two = token.wrapping_mul(mult[0]) ^ last.wrapping_mul(mult[1]);
+    let three = two ^ older.wrapping_mul(mult[2]);
+    (0..16).map(move |h| {
+        let mixed = if h < 8 { two } else { three };
+        let rem = mixed % sizes[h];
+        offsets[h] + if rem < 0 { rem + sizes[h] } else { rem }
+    })
+}
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Format {

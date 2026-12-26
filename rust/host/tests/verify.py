@@ -92,6 +92,8 @@ def check(tmp):
 
     records = []
     for variant, flags in [("cpp", []), ("rust", ["-DTARNIK_RUST_HOST", *link])]:
+        resolver = build("ple-rows-" + variant, "tests/ple_row_check.cpp", ["-I.", *flags])
+        subprocess.run([resolver, tmp / "ple"], check=True)
         direct = build("direct-" + variant, "rust/host/tests/direct.cpp",
                        ["-Wl,--wrap=pread,--wrap=pread64,--wrap=tarnik_pread_exact", *flags])
         subprocess.run([direct, tmp / "sparse.XXXXXX"], check=True)
