@@ -1,7 +1,11 @@
 //! Local tokenizer and Qwen chat-template rendering.
-use std::{fs, io, path::Path, sync::Mutex};
+use std::{
+    fmt, fs, io,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
-use minijinja::value::{ValueKind, from_args};
+use minijinja::value::{Object, ObjectRepr, ValueKind, from_args};
 use minijinja::{Environment, Error, ErrorKind, Value as JinjaValue, context};
 use serde::Serialize;
 use serde_json::Value;
@@ -66,6 +70,46 @@ pub fn python_json(value: &impl Serialize) -> Result<String, String> {
     String::from_utf8(out).map_err(|e| e.to_string())
 }
 
+// Keep IDs beyond MiniJinja's integer range opaque until the template emits JSON.
+#[derive(Debug)]
+struct LargeInteger(serde_json::Number);
+
+impl Object for LargeInteger {
+    fn repr(self: &Arc<Self>) -> ObjectRepr {
+        ObjectRepr::Plain
+    }
+
+    fn render(self: &Arc<Self>, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
+
+// MiniJinja normally quotes plain objects, including ones inside arrays or maps.
+struct TemplateJson(JinjaValue);
+
+impl Serialize for TemplateJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(object) = self.0.as_object() {
+            match object.repr() {
+                ObjectRepr::Map => {
+                    let pairs = object.try_iter_pairs().into_iter().flatten();
+                    return serializer.collect_map(pairs.map(|(k, v)| (k, Self(v))));
+                }
+                ObjectRepr::Seq | ObjectRepr::Iterable => {
+                    return serializer
+                        .collect_seq(object.try_iter().into_iter().flatten().map(Self));
+                }
+                _ => {
+                    if let Some(n) = self.0.downcast_object_ref::<LargeInteger>() {
+                        return n.0.serialize(serializer);
+                    }
+                }
+            }
+        }
+        self.0.serialize(serializer)
+    }
+}
+
 // With arbitrary_precision serde_json serializes numbers as an internal map.
 // Give the template native numbers so an integer tool ID never passes through f64.
 fn template_value(value: &Value) -> Result<JinjaValue, String> {
@@ -79,11 +123,16 @@ fn template_value(value: &Value) -> Result<JinjaValue, String> {
             .as_f64()
             .map(JinjaValue::from)
             .ok_or_else(|| "non-finite template number".into()),
-        Value::Number(n) => n
-            .as_i128()
-            .map(JinjaValue::from)
-            .or_else(|| n.as_u128().map(JinjaValue::from))
-            .ok_or_else(|| "integer outside the 128-bit template range, use a string".into()),
+        Value::Number(n) => {
+            // Match CPython's default limit on decimal integer conversion.
+            if n.as_str().trim_start_matches('-').len() > 4300 {
+                return Err("integer exceeds 4300 digits, use a string".into());
+            }
+            Ok(n.as_i128()
+                .map(JinjaValue::from)
+                .or_else(|| n.as_u128().map(JinjaValue::from))
+                .unwrap_or_else(|| JinjaValue::from_object(LargeInteger(n.clone()))))
+        }
         _ => Ok(JinjaValue::from_serialize(value)),
     }
 }
@@ -188,8 +237,9 @@ impl Tokenizer {
         let source = generation.replace_all(&template, "").replace("\r\n", "\n");
         let mut templates = Environment::new();
         templates.set_keep_trailing_newline(true);
-        templates.add_filter("tojson", |value: &JinjaValue| {
-            python_json(value).map_err(|e| Error::new(ErrorKind::InvalidOperation, e))
+        templates.add_filter("tojson", |value: JinjaValue| {
+            python_json(&TemplateJson(value))
+                .map_err(|e| Error::new(ErrorKind::InvalidOperation, e))
         });
         templates.add_function("raise_exception", |message: String| -> Result<(), Error> {
             Err(Error::new(ErrorKind::InvalidOperation, message))
@@ -344,22 +394,30 @@ mod tests {
 
     #[test]
     fn tool_history_keeps_large_numeric_ids() {
-        let args = r#"{"id":123456789012345678901,"items":[-123456789012345678901]}"#;
+        let big = "9".repeat(40);
+        let args = &format!(r#"{{"id":123456789012345678901,"items":[-{big},"{big}"]}}"#);
         let saved = crate::toolcalls::parse_json(args).unwrap();
-        assert_eq!(saved.to_string(), args);
+        assert_eq!(&saved.to_string(), args);
         assert_eq!(
-            python_json(&template_value(&saved).unwrap()).unwrap(),
-            r#"{"id": 123456789012345678901, "items": [-123456789012345678901]}"#
+            python_json(&TemplateJson(template_value(&saved).unwrap())).unwrap(),
+            format!(r#"{{"id": 123456789012345678901, "items": [-{big}, "{big}"]}}"#)
         );
     }
 
     #[test]
     fn template_numeric_limits() {
-        for n in [i128::MIN.to_string(), u128::MAX.to_string()] {
+        for n in [
+            i128::MIN.to_string(),
+            u128::MAX.to_string(),
+            "9".repeat(4300),
+            format!("-{}", "1".repeat(4300)),
+        ] {
             let value: Value = serde_json::from_str(&n).unwrap();
-            assert_eq!(python_json(&template_value(&value).unwrap()).unwrap(), n);
+            let rendered = template_value(&value).unwrap();
+            assert_eq!(rendered.to_string(), n);
+            assert_eq!(python_json(&TemplateJson(rendered)).unwrap(), n);
         }
-        for text in ["340282366920938463463374607431768211456", "1e600"] {
+        for text in ["9".repeat(4301).as_str(), "1e600"] {
             let value: Value = serde_json::from_str(text).unwrap();
             assert!(template_value(&value).is_err());
         }
@@ -376,7 +434,7 @@ mod tests {
             r#"{"z":[1e-5,1e-7,1e-4,1e16,-0.0,2.9926345365518198e-21,272495022564861.62],"a":"Résumé <中文> & \"quoted\""}"#
         ).unwrap();
         assert_eq!(
-            python_json(&template_value(&schema).unwrap()).unwrap(),
+            python_json(&TemplateJson(template_value(&schema).unwrap())).unwrap(),
             r#"{"z": [1e-05, 1e-07, 0.0001, 1e+16, -0.0, 2.9926345365518198e-21, 272495022564861.62], "a": "Résumé <中文> & \"quoted\""}"#
         );
     }
@@ -427,6 +485,10 @@ case('empty',[])
 case('numeric-ids',[
     msg('user','lookup'),msg('assistant','',tool_calls=[call('a','demo',{'x':123456789012345678901,'nested':[-123456789012345678901]})]),
     msg('tool','ok',tool_call_id='a')])
+case('large-ids',[
+    msg('user','lookup'),msg('assistant','',tool_calls=[call('a','demo',{
+        'x':2**128,'nested':[{'n':-(2**127)-1,'s':str(2**128)},int('9'*4300)]})]),
+    msg('tool','ok',tool_call_id='a')],tools=[dict(name='demo',parameters={'default':2**128})])
 case('tool-args',[
     msg('user','check'),msg('assistant','',tool_calls=[call('a','weather',{'z':2,'a':'München','nested':{'list':[1,'中',False,None]}}),call('b','date',{})]),
     msg('tool','second',tool_call_id='b'),msg('tool','first',tool_call_id='a')])
@@ -487,7 +549,7 @@ case('long-turns',[msg(r,c) for _ in range(40) for r,c in [('user','First.'+' ap
                 counts.1 += 1;
             }
         }
-        assert_eq!((counts.0, counts.1), (29, 5));
+        assert_eq!((counts.0, counts.1), (30, 5));
         eprintln!(
             "{} prompts, {} rejected, {} matching token IDs",
             counts.0, counts.1, counts.2
