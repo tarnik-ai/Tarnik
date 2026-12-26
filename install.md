@@ -1,8 +1,8 @@
 # 给安装 Agent 的提示词
 
-请帮我安装并验证 [qwen4_fast FastCache 的 dev 分支](https://github.com/skygunner/qwen4_fast/tree/dev)。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
+请帮我安装并验证 [Tarnik](https://github.com/tarnik-ai/Tarnik)（独立公开项目，源自 qwen4_fast）。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
 
-复现 [Gray K](CHANGELOG.md) 时，使用预发布页同一标签的源码和新引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
+Tarnik 灰度版请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
 
 ## 1. 先问我
 
@@ -16,11 +16,11 @@
 
 检查操作系统、`nvidia-smi`、可用显存、内存、磁盘空间、CUDA Toolkit、兼容的 C++17 编译器、Python 3 和端口占用。遇到不兼容平台或端口冲突时说明原因，不要结束其他服务。
 
-如果已经在本 fork 的 `dev` 工作树，直接进入 `git rev-parse --show-toplevel` 输出的目录，保留本地修改。否则在我选择的父目录执行以下命令，遇到同名目录先检查内容。
+如果已经在 Tarnik 工作树，直接进入 `git rev-parse --show-toplevel` 输出的目录，保留本地修改。否则在我选择的父目录执行以下命令，遇到同名目录先检查内容。
 
 ```bash
-git clone --branch dev --single-branch https://github.com/skygunner/qwen4_fast.git
-cd qwen4_fast
+git clone https://github.com/tarnik-ai/Tarnik.git
+cd Tarnik
 ```
 
 后续命令均从克隆目录执行。优先复用可用环境。示例默认使用 `./.venv/bin/python`，已有环境可用 `QWEN4_PYTHON` 指定 Python 可执行文件的绝对路径。需要新建时执行以下命令。
@@ -32,7 +32,7 @@ python3 -m venv .venv
 
 ## 3. 按部署机的 CPU 和 GPU 重新构建
 
-首次部署、更新引擎源码或头文件、迁移到另一台主机或无法确认现有二进制的目标架构时，从当前 `dev` 源码重新编译 `qwen4_fast_iq`。在实际运行服务的机器和环境里检测硬件。虚拟机以客体可见的指令集为准。先备份已有的自定义二进制，保留回退路径。
+首次部署、更新引擎源码或头文件、迁移到另一台主机或无法确认现有二进制的目标架构时，从当前 Tarnik 源码重新编译 `qwen4_fast_iq`。在实际运行服务的机器和环境里检测硬件。虚拟机以客体可见的指令集为准。先备份已有的自定义二进制，保留回退路径。
 
 ```bash
 LC_ALL=C lscpu
@@ -54,8 +54,11 @@ set -e
 nvcc --list-gpu-code | grep -Fx -- "$GPU_ARCH"
 cpu_flags=()
 # cpu_flags=(-Xcompiler=-mavx2,-mfma,-mf16c)
+stamp=$(bash tools/build_version.sh)
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch="$GPU_ARCH" \
+  -DQWEN4_BUILD_VERSION="\"$stamp\"" \
   "${cpu_flags[@]}" csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+./qwen4_fast_iq --version
 ```
 
 交付时记录 CPU 型号、检测到的指令集、GPU 型号、目标架构、CUDA 版本和实际编译命令。确认启动脚本调用本次构建的 `./qwen4_fast_iq`。更新后重启已获准管理的服务。用 `qwen4 stop --port 8080` 停止托管服务或同一源码目录下手动启动的 Linux 服务，端口按实际配置替换。若 PID 与健康接口不符或无法确认身份，先核对端口和进程，勿强制终止。
@@ -101,7 +104,7 @@ export QWEN4_PORT=8080
 
 Direct 默认开启预取和 262144 行 FIFO 缓存。完整单块输入从 512 tokens 起可重叠读取。重复长代码较多时，可在脚本副本的 `--engine-cmd` 内试 `--ple-direct-cache 524288`。每个参数只写一次。不要默认启用 `--debug=true`，诊断时只分享脱敏的统计行。
 
-- 等待 `=== qwen4_fast fastcache ready ===`，核对实际端口、上下文、分块大小和缓存槽位。确认 `GET /health` 的 `max_seq` 与启动日志相符。Direct 模式核对启动日志中的行数和预取状态。
+- 等待 `=== Tarnik fastcache ready ===`，核对实际端口、上下文、分块大小和缓存槽位。确认 `GET /health` 的 `max_seq` 与启动日志相符。Direct 模式核对启动日志中的行数和预取状态。
 - 用本机地址访问 `GET /v1/models`，用返回的模型 ID 向 `POST /v1/chat/completions` 发送一条短消息，确认得到有效响应。启用密钥时，通过请求头传入 Bearer 密钥，并验证无密钥请求被拒绝。
 - 启用前缀缓存时，在同一进程中重复发送一个超过一块的相同提示，检查第二次日志的 `[prefix-cache] reused` 是否大于 0。固定温度为 0，确认两次回复一致。
 - 报告仓库路径、提交号、模型位置、启动脚本、网页和 API 地址、测试结果及停止方法。前台服务用 Ctrl+C 停止。不要把 `0.0.0.0` 当作客户端访问地址。

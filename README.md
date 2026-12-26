@@ -6,7 +6,25 @@ Tarnik is an independently maintained open-source continuation of [qwen4_fast](h
 
 The current engine targets Qwen4-35B-A3B. Additional model architectures are planned, not yet claimed as supported. Existing executable names, configuration and API behavior are retained during migration. No new Tarnik binary release has been validated yet.
 
-- [Legacy usage documentation](readme-fork.md)
+## Getting started
+
+For a local CUDA IQ build, follow the [source installation guide](install.md). Read the [release checklist and rollback instructions](docs/releases/0.5.0/RELEASE-READINESS.md) before trying a candidate. A prerelease needs its exact tag. The default installer and `qwen4 update` use the stable channel on [Tarnik Releases](https://github.com/tarnik-ai/Tarnik/releases).
+
+Start the server with your local weights and the matching launcher. The default loopback endpoint can be checked with:
+
+```sh
+curl -fsS http://127.0.0.1:8080/health
+curl -fsS http://127.0.0.1:8080/version
+curl -fsS http://127.0.0.1:8080/v1/models
+curl -fsS http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello."}],"reasoning_effort":"off","max_tokens":64}'
+```
+
+With authentication enabled, pass the configured bearer token in the Authorization header. The binary also supports `--version` without loading weights. Report problems on [Tarnik Issues](https://github.com/tarnik-ai/Tarnik/issues) with the build version and redacted reproduction steps.
+
+- [中文入门](docs/lang/README.zh-CN.md)
+- [Compatibility and tuning guide](readme-fork.md)
 - [Original upstream usage documentation at the migration baseline](docs/provenance/legacy-readme.md) (historical; upstream installation links are not Tarnik releases)
 - [Changelog](CHANGELOG.md)
 - [License](LICENSE) and [third-party notices](THIRD_PARTY_NOTICES.md)

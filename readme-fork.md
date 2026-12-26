@@ -1,6 +1,6 @@
-# qwen4_fast FastCache
+# Tarnik 遗留用法文档（原 qwen4_fast FastCache）
 
-这是 [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) 的社区分支，面向在本地运行 Qwen4-35B-A3B 的用户。本文以 Linux、NVIDIA 显卡和 IQ3_XXS 为例。CUDA IQ 引擎负责推理，Python 服务提供网页聊天、OpenAI 兼容接口和 Anthropic Messages 接口，可供编程助手调用。服务启动后看到 `=== qwen4_fast fastcache ready ===`，就能确认用的是本分支的服务程序。
+这是 [Tarnik](https://github.com/tarnik-ai/Tarnik) 的遗留用法文档（原 qwen4_fast FastCache 分支），面向在本地运行 Qwen4-35B-A3B 的用户。Tarnik 是源自 [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) 的独立公开项目。本文以 Linux、NVIDIA 显卡和 IQ3_XXS 为例。CUDA IQ 引擎负责推理，Python 服务提供网页聊天、OpenAI 兼容接口和 Anthropic Messages 接口，可供编程助手调用。服务启动后看到 `=== Tarnik fastcache ready ===`，就能确认用的是本项目的服务程序。
 
 已有原版 GGUF 的用户可参考 [CUDA IQ 直接加载指南](docs/gguf-live.md)，省去主干 Q4IQ 转换。
 
@@ -26,19 +26,17 @@ PLE 是模型用到的 n-gram 查找表。本分支支持 IQ4_NL、Q8_0 和 BF16
 
 ## 与上游的关系
 
-本仓库是上游 [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) 的 fork。`main` 分支与上游保持一致（同步镜像，不放本地改动）；`dev` 是本分支的开发主线，在其上做审计修复、正确性验证和性能工作。2026-12-18 已把上游截至 `d0e0fcf` 的 28 个提交合并进 `dev`，合并亲测了 Python 单测、双引擎编译、Gate A 投机一致性与 GSM8K/HumanEval 质量门禁。在 `dev` 验证过的通用修复会按分组提交上游 PR，减少两边差异。思考预算续写（B4）相关分支位于私有仓库，不在本文档范围。
+本仓库是独立公开项目 Tarnik，源自上游 [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast)（经由 FastCache fork）。初始公开基线为 commit `875dc0f`，保留完整公开 Git 历史与贡献者署名。`main` 是 Tarnik 公开主线；历史上 `dev` 曾作为开发主线并合并过上游截至 `d0e0fcf` 的 28 个提交（详见[来源文档](docs/provenance/fork-baseline.md)）。现有可执行文件名、QWEN4_* 环境变量、模型缓存路径与 API 行为在迁移期保持兼容。
 
 ## 构建版本标识
 
 引擎二进制启动时第一行会打印自己的构建标识：
 
 ```text
-version: skygunner-261219-754cbb6-dev
+version: tarnik-0.5.0-rc.1-2fe42de-dirty
 ```
 
-格式为 `fork 所有者-构建日期(YYMMDD)-HEAD 短提交-分支`，工作区有未提交改动时再追加 `-dirty`。通过 serve 启动时这一行会显示为 `[engine] version: …`，用来确认正在跑的到底是哪个构建。
-
-只有用 `tools/build_iq.sh` 构建才会打上标识；直接跑 nvcc 而不带 `-DQWEN4_BUILD_VERSION` 的构建会打印 `unknown`，不会谎报成一个提交。
+构建标识由 `VERSION` 和提交号前七位组成。无 Git 信息的源码包使用 `source`，已跟踪的引擎源码或版本文件有改动时追加 `-dirty`。通过 `./qwen4_fast_iq --version` 或运行中服务的 `GET /version` 查验引擎。未传入 `QWEN4_BUILD_VERSION` 的手动编译显示 `unknown`。
 
 ```bash
 tools/build_iq.sh              # IQ 引擎 -> ./qwen4_fast_iq
@@ -50,9 +48,9 @@ tools/build_iq.sh /tmp/eng     # 自定义输出路径
 
 ## 交给你的 Agent 安装配置
 
-把 [install.md](install.md) 交给 Agent，告诉它「请按这份说明安装 FastCache，先确认模型位置、端口和监听地址，再启动并验证」。已有模型可以直接复用。请检出本仓库的 `dev` 分支，并按 [部署机硬件重新构建](install.md#3-按部署机的-cpu-和-gpu-重新构建)。
+使用 [install.md](install.md) 从 Tarnik 的 `main` 分支或选定的发布标签构建。请先确认模型位置、端口和监听地址。已有模型可以直接复用。
 
-通用 `main/install.sh` 和 `main/deploy.ps1` 面向上游兼容的稳定安装流程。灰度预发布的 Linux/Windows CUDA 12.8、13.x IQ 包使用各自的资产命名。灰度测试请检出相应发布 tag，核对该发布的 `SHA256SUMS.txt`，按所用 CUDA 运行时和平台选包，再使用同一 tag 的 `tools/serve.py`。启动日志应同时核对引擎版本与服务源码版本。
+预发布版需要显式设置 `QWEN4_RELEASE_TAG`，使用同一标签的引擎与服务脚本。参见 [0.5.0 灰度安装与回退](docs/releases/0.5.0/RELEASE-READINESS.md)。
 
 ## 示例与推荐配置
 
@@ -66,7 +64,7 @@ IQ3 等低比特模型在部分任务中可能反复推敲，耗尽整次生成�
 
 - `--max-tokens` 控制思考与回答共用的默认总额度，服务端默认 32768。上下文充足时建议总额度大于思考预算。客户端指定的输出上限及剩余上下文也会限制生成。
 - 请求中的 `"thinking_budget": 0` 可单次取消显式思考预算。没有正数预算时，`--thinking-answer-reserve` 仍可预留回答空间，循环守卫仍可触发。两者分别由 `--thinking-answer-reserve 0` 和 `--no-thinking-loop-guard` 关闭。启动日志中的 `Thinking : budget 16,384` 表示默认预算启用，`think_budget_hit=1` 表示本次强制关闭了思考块。
-- 根目录的 BF16 脚本从 `QWEN4_GGUF_DIR` 查找 GGUF 模型目录，未设置时使用 `QWEN4_MODELS_DIR` 或 `./models`。可在个人的 `~/.qwen4_fast/bf16.env` 中设置目录和 `export QWEN4_API_KEY`。该文件由 Bash 加载，仅使用自己维护的文件，权限建议为 `600`。不要把密钥写进仓库。
+- 根目录的 BF16 和 Q8_0 脚本从 `QWEN4_GGUF_DIR` 查找 GGUF 模型目录，未设置时使用 `QWEN4_MODELS_DIR` 或 `./models`。可在个人的 `~/.qwen4_fast/bf16.env` 中设置目录和 `export QWEN4_API_KEY`。该文件由 Bash 加载，仅使用自己维护的文件，权限建议为 `600`。不要把密钥写进仓库。
 
 ### 启动示例
 
@@ -148,7 +146,7 @@ QWEN4_MODELS_DIR="$HOME/.qwen4_fast/models" \
 
 ## 可选视觉输入
 
-CUDA IQ 版支持通过聊天网页或 `/v1/chat/completions` 读取图片。先在服务环境安装 Pillow，准备与 Qwen4-35B-A3B 匹配的 `mmproj-F16.gguf`。将以下两行放进启动脚本的 `--engine-cmd` 引号内，确认文件位于模型目录。显存紧张时建议保留第二行，用 CPU 编码图像。省略第二行走 GPU 视觉路径，需要更多可用显存。
+CUDA IQ 版支持通过聊天网页或 `/v1/chat/completions` 读取图片。先在服务环境安装 Pillow，准备与 Qwen4-35B-A3B 匹配的 `mmproj-F16.gguf`。IQ4_NL RAM 示例会在模型目录存在该文件时自动启用 CPU 视觉。其他脚本可将以下两行放进启动脚本的 `--engine-cmd` 引号内，确认文件位于模型目录。显存紧张时建议保留第二行，用 CPU 编码图像。省略第二行走 GPU 视觉路径，需要更多可用显存。
 
 ```bash
         --mmproj '$iq/mmproj-F16.gguf'

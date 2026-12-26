@@ -1,4 +1,4 @@
-# Safety, Privacy & Operational Security
+# Tarnik safety, privacy and reporting
 
 `qwen4_fast` is designed to run **100% locally** on hardware you control, with zero cloud model calls and zero telemetry. This document details its network boundaries, config hygiene, weight provenance, and safe practices for agentic coding.
 
@@ -66,4 +66,4 @@ Use a dedicated evaluation machine for untrusted submissions. Namespace isolatio
 
 ## 6. Reporting Security Issues
 
-If you discover a security vulnerability (for example in `tools/serve.py` request handling, authentication, path validation, or native binary memory safety), please report it privately via **GitHub Security Advisories** on [`chenwainuo/qwen4_fast`](https://github.com/chenwainuo/qwen4_fast/security) rather than opening a public issue.
+If you discover a security vulnerability (for example in `tools/serve.py` request handling, authentication, path validation, or native binary memory safety), please report it privately via **GitHub Security Advisories** on [`tarnik-ai/Tarnik`](https://github.com/tarnik-ai/Tarnik/security) rather than opening a public issue.

@@ -1,4 +1,4 @@
-# Troubleshooting
+# Tarnik troubleshooting
 
 Start every diagnosis with the built-in health check and daemon log:
 
@@ -81,7 +81,7 @@ Wave 13 enforces a safe **`9.76 GiB`** desktop wired ceiling (`phys_footprint â‰
 - Never override `--max-seq` past your unified RAM tier; exceeding `recommendedMaxWorkingSetSize` triggers macOS kernel paging and destroys throughput.
 
 ### Building `qwen4_fast_metal` from source fails
-Prebuilt `qwen4_fast_metal` (`133 KiB`) downloads automatically with zero Xcode required. If you pass `--build-from-source` or run `make -f Makefile.metal`, install Xcode Command Line Tools first:
+A matching prebuilt `qwen4_fast_metal` can run without Xcode. If you pass `--build-from-source` or run `make -f Makefile.metal`, install Xcode Command Line Tools first:
 ```bash
 xcode-select --install
 make -f Makefile.metal
@@ -112,4 +112,6 @@ qwen4 update --check
 qwen4 update
 ```
 
-This fork checks the latest stable release of `skygunner/qwen4_fast`. The updater requires a matching platform archive and its SHA-256 entry. It updates binaries only. If no stable build is available, choose a compatible build from [fork releases](https://github.com/skygunner/qwen4_fast/releases) and use the scripts from the same tag. See the [Gray K guide](kv-gray-i.md). An explicit `QWEN4_RELEASE_API_URL` selects a custom release feed.
+Tarnik checks [stable releases](https://github.com/tarnik-ai/Tarnik/releases) by default. Before the first stable release, select a published candidate with `QWEN4_RELEASE_TAG` or [build from source](../install.md). A missing tag, platform archive or SHA-256 entry is a failed update. Keep the working installation and check the release page before retrying. Never substitute an upstream binary. The updater replaces binaries only. Use launcher scripts from the same tag. See [installation and rollback](releases/0.5.0/RELEASE-READINESS.md).
+
+`QWEN4_RELEASE_API_URL` selects a custom release feed. Only set it for a trusted source.

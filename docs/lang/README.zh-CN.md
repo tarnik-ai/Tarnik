@@ -1,15 +1,15 @@
 <div align="center">
 
-# `qwen4_fast`
+# Tarnik
 
 ### 为你的机器原生编译的 Qwen4-35B-A3B。
 
-FastCache 用户请先阅读 [Gray M 更新记录](../../CHANGELOG.md)和[验收记录](../../benchmarks/gray-m/checks.txt)。预发布版请校验下载包，使用同一标签的 IQ 引擎与服务代码。下方一键安装教程使用上游安装渠道。
+Tarnik 保留了 qwen4_fast 的命令和缓存路径。下方性能数据来自原项目的历史测试。当前版本的验证范围、灰度安装和回退步骤见 [0.5.0 验收说明](../releases/0.5.0/RELEASE-READINESS.md)。
 
-[![Release](https://img.shields.io/github/v/release/chenwainuo/qwen4_fast?label=release&color=0ea5e9)](https://github.com/chenwainuo/qwen4_fast/releases/latest)
+[![Release](https://img.shields.io/github/v/release/tarnik-ai/Tarnik?include_prereleases&label=release&color=0ea5e9)](https://github.com/tarnik-ai/Tarnik/releases)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](../../LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20Windows%20%C2%B7%20macOS-64748b)](#快速开始)
-[![Live Benchmarks](https://img.shields.io/badge/benchmarks-qwen4--fast.vercel.app-0ea5e9)](https://qwen4-fast.vercel.app/#benchmarks)
+[历史基准](../BENCHMARKS.md)
 [![Hugging Face Weights](https://img.shields.io/badge/weights-Hugging%20Face-f59e0b)](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)
 
 [快速开始](#快速开始) · [实测速度](#实测速度) · [精度与 KLD](#精度与-kld) · [编程工具与第三方 UI](#编程工具与第三方-ui) · [硬件指南](#硬件指南) · [文档](#文档) · [English](../../README.md)
@@ -20,17 +20,19 @@ FastCache 用户请先阅读 [Gray M 更新记录](../../CHANGELOG.md)和[验收
 
 ## 快速开始
 
+请先查看 [Tarnik 发布页](https://github.com/tarnik-ai/Tarnik/releases)。以下命令供稳定版发布后使用，会下载模型并启动服务。仅有预发布版时请按[灰度说明](../releases/0.5.0/RELEASE-READINESS.md)指定标签。未发布时请[从源码构建](../../install.md)。
+
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/install.sh | bash
 ```
 
 **Windows（PowerShell）：**
 ```powershell
-irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex
+irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex
 ```
 
-**无需 PyTorch，无需安装 CUDA Toolkit：** 自动识别显卡或 Mac 统一内存，拉取 **SHA-256 校验**的预编译原生二进制（Linux `12 MiB` / macOS `0.13 MiB` / Windows 自带 CUDA DLL 压缩包），通过 **`hf_xet` 分片直连**带全局实时 ETA 进度条将 Apache-2.0 权重下载至 **全局共享缓存 `~/.qwen4_fast/models`**（绝不重复下载），并直接启动 **OpenCode** 或内置本地网页聊天（`http://127.0.0.1:8080`）。
+安装器会校验下载包的 SHA-256，复用 `~/.qwen4_fast/models`。启动后访问 `http://127.0.0.1:8080/version` 核对引擎版本。[API 调用示例](../../README.md#getting-started)。
 
 ### 日常命令（`qwen4`）
 
@@ -39,7 +41,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 | `qwen4` / `qwen4 opencode` | 秒级复用后台热引擎（`<1s`）并在项目中启动 OpenCode |
 | `qwen4 chat` / `qwen4 --phone` | 打开本地浏览器聊天界面，或开启 Tailscale/局域网手机端（Bearer 令牌 + 二维码） |
 | `qwen4 connect <tool>` / `qwen4 doctor` | 一键接入 Claude Code、Codex、Pi、Hermes、Cline（`--write` / `--check`）；环境自检 |
-| `qwen4 update` / `qwen4 stop` | 更新脚本与预编译引擎；停止后台守护进程并释放显存 |
+| `qwen4 update` / `qwen4 stop` | 更新预编译引擎，服务脚本需另行匹配版本；停止后台守护进程并释放显存 |
 
 ---
 
@@ -98,7 +100,7 @@ irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | ie
 | **Apple M2 Pro** *(Metal 3.1 W12/13)* | 16 GB 统一内存 | `IQ3_XXS` | **19.4** *(W13)* | **56.6** *(W12)* | **69.8** | **214.4** *(pp8192)* | **4.3×** *(6.8× Metal)* | 91.5% |
 
 - **Apple Silicon Metal Wave 13 进展：** 裁剪草稿词表（`98K + 特殊 token 尾段`）将 `DFlash2` 草稿耗时压至 **`5.65 ms`**（GPU `5.42 ms`），`SamLookup` 后缀自动机 `T=64` 爆发验证将代码编辑接受率提升至 **`14.07×`**（`+47%`），`2×2` 预填充 `sgMMA` 达 **`214.4 tok/s`**（`pp8192`），原始 `NoSpec` 达 **`19.4 tok/s`** 且安全锁定 **`9.76 GiB`** 常驻内存上限（`10/10 0-Diff`），而原生 `llama.cpp` `-ngl 99` 在 16 GB Mac 上直接 OOM 崩溃。
-- **完整 17 设备榜单**（含 `L40S`、`RTX A6000`、`RTX 4070 Ti SUPER`、`RTX 4070 Ti`、`RTX 2000 Ada`）、宿主机说明（`*`）及 `2K → 1M` 长上下文大海捞针数据见 **[`docs/BENCHMARKS.md`](../BENCHMARKS.md)** 与 **[交互式榜单](https://qwen4-fast.vercel.app/#benchmarks)**。
+- **完整 17 设备榜单**（含 `L40S`、`RTX A6000`、`RTX 4070 Ti SUPER`、`RTX 4070 Ti`、`RTX 2000 Ada`）、宿主机说明（`*`）及 `2K → 1M` 长上下文大海捞针数据见 **[`docs/BENCHMARKS.md`](../BENCHMARKS.md)** 。
 
 ---
 

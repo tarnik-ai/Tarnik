@@ -4,7 +4,7 @@
 **RTX 3080 Ti IQ gray builds (2026-12-13):** [Joint prefill results, decode recheck and reproduction notes](../benchmarks/iq-261213/README.md).
 Every number in this document was directly measured on physical hardware (single-stream, zero synthetic extrapolation) with raw logs and per-problem JSONs committed in [`benchmarks/`](../benchmarks/).
 
-> **Interactive Dashboard:** [qwen4-fast.vercel.app/#benchmarks](https://qwen4-fast.vercel.app/#benchmarks)  
+> **Tarnik provenance** — These historical measurements apply to the builds named below. See the [original dashboard](https://qwen4-fast.vercel.app/#benchmarks).
 > **Single-Repo Weights (Apache-2.0):** [`chenwainuo/Qwen4-35B-A3B-qwen4_fast`](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)
 
 ---
