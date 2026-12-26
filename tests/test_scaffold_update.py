@@ -1,3 +1,4 @@
+# Tarnik modifications: check pinned release provenance and binary-only upgrades.
 import contextlib
 import hashlib
 import io
@@ -12,14 +13,16 @@ from unittest.mock import patch
 
 from tools import scaffold
 
-FORK_RELEASES = "https://github.com/skygunner/qwen4_fast/releases"
-LATEST = "https://api.github.com/repos/skygunner/qwen4_fast/releases/latest"
+FORK_RELEASES = "https://github.com/tarnik-ai/Tarnik/releases"
+LATEST = "https://api.github.com/repos/tarnik-ai/Tarnik/releases/latest"
+RC = "v0.5.0-rc.1"
+PINNED = f"https://api.github.com/repos/tarnik-ai/Tarnik/releases/tags/{RC}"
 
 
 def make_tarball(*extra) -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for name, payload in (("qwen4_fast", b"new-binary\n"), *extra):
+        for name, payload in (("qwen4_fast", b"new-binary\n"), ("qwen4_fast_iq", b"new-iq"), *extra):
             info = tarfile.TarInfo(name)
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
@@ -48,7 +51,7 @@ class UpdateTests(unittest.TestCase):
             "published_at": "2026-01-01T00:00:00Z",
             "prerelease": False,
             "draft": False,
-            "html_url": "https://github.com/skygunner/qwen4_fast/releases/tag/v9.9.9",
+            "html_url": "https://github.com/tarnik-ai/Tarnik/releases/tag/v9.9.9",
             "assets": [
                 {"name": self.asset_name, "size": len(self.archive),
                  "browser_download_url": self.archive_url},
@@ -74,7 +77,7 @@ class UpdateTests(unittest.TestCase):
         return fake_urlopen
 
     def run_update(self, routes, argv=(), env_extra=None):
-        env = {k: v for k, v in os.environ.items() if k != "QWEN4_RELEASE_API_URL"}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("QWEN4_RELEASE_", "QWEN4_REPO_"))}
         if env_extra:
             env.update(env_extra)
         out, err = io.StringIO(), io.StringIO()
@@ -107,6 +110,56 @@ class UpdateTests(unittest.TestCase):
             code, output = self.run_update({LATEST: error})
         self.assertEqual(code, 1)
         self.assertIn(FORK_RELEASES, output)
+        self.assertEqual(self.calls, [LATEST])
+
+    def test_pin_selects_exact_prerelease_and_ignores_previous_fork(self):
+        self.state_file.write_text(json.dumps({"binary_release_tag": RC, "binary_release_repo": "old/fork"}))
+        (self.repo / "VERSION").write_text("source")
+        self.archive = make_tarball(("VERSION", b"0.5.0-rc.1\n"), ("LICENSE", b"license"))
+        routes = self.good_routes(PINNED, hashlib.sha256(self.archive).hexdigest())
+        routes[PINNED] = self.api_bytes(self.good_release(tag_name=RC, prerelease=True))
+        code, output = self.run_update(routes, env_extra={"QWEN4_RELEASE_TAG": RC})
+        self.assertIsNone(code, output)
+        self.assertEqual(self.calls, [PINNED, self.archive_url, self.sums_url])
+        self.assertEqual((self.repo / "qwen4_fast_iq").read_bytes(), b"new-iq")
+        self.assertEqual((self.repo / "VERSION").read_text(), "source")
+        self.assertEqual(json.loads(self.state_file.read_text())["binary_release_repo"], "tarnik-ai/Tarnik")
+
+    def test_pin_refuses_missing_mismatched_and_draft_without_fallback(self):
+        with urllib.error.HTTPError(PINNED, 404, "Not Found", {}, None) as missing:
+            for response in (missing, TimeoutError("offline"), self.api_bytes(self.good_release()),
+                             self.api_bytes(self.good_release(tag_name=RC, draft=True))):
+                with self.subTest(response=response):
+                    self.calls.clear()
+                    code, output = self.run_update({PINNED: response}, env_extra={"QWEN4_RELEASE_TAG": RC})
+                    self.assertEqual(code, 1, output)
+                    self.assertEqual(self.calls, [PINNED])
+                    self.assertFalse(list(self.repo.iterdir()))
+
+    def test_stale_repo_cannot_change_default_and_explicit_repo_overrides_it(self):
+        self.state_file.write_text('{"binary_release_repo":"old/fork"}')
+        custom = "https://api.github.com/repos/mirror/builds/releases/latest"
+        for url, env in ((LATEST, {}), (custom, {"QWEN4_REPO_OWNER": "mirror", "QWEN4_REPO_NAME": "builds"})):
+            with self.subTest(url=url):
+                self.calls.clear()
+                code, output = self.run_update(self.good_routes(url), ["--check"], env)
+                self.assertIsNone(code, output)
+                self.assertEqual(self.calls, [url])
+
+    def test_unbound_or_other_install_cannot_suppress_upgrade(self):
+        for name in ("qwen4_fast", "qwen4_fast_iq"):
+            (self.repo / name).write_bytes(b"old")
+        for location in ({}, {"binary_release_root": str(self.root)}):
+            with self.subTest(location=location):
+                self.state_file.write_text(json.dumps(dict(binary_release_repo="tarnik-ai/Tarnik",
+                                                          binary_release_tag="v9.9.9", **location)))
+                self.calls.clear()
+                code, output = self.run_update(self.good_routes(LATEST))
+                self.assertIsNone(code, output)
+                self.assertEqual(self.calls, [LATEST, self.archive_url, self.sums_url])
+        self.calls.clear()
+        code, output = self.run_update(self.good_routes(LATEST))
+        self.assertIsNone(code, output)
         self.assertEqual(self.calls, [LATEST])
 
     def test_incompatible_release_refused_before_download(self):
@@ -151,7 +204,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(state.get("binary_release_tag"), "v9.9.9")
 
     def test_update_rolls_back_files_and_previous_backups(self):
-        self.archive = make_tarball(("THIRD_PARTY_NOTICES.md", b"added"), ("qwen4_fast_iq", b"new-iq"))
+        self.archive = make_tarball(("THIRD_PARTY_NOTICES.md", b"added"))
         self.sha = hashlib.sha256(self.archive).hexdigest()
         original = {"qwen4_fast": b"old", "qwen4_fast.prev": b"older", "qwen4_fast_iq": b"old-iq"}
         for name, payload in original.items():
@@ -199,6 +252,15 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertFalse(list(self.repo.iterdir()))
         self.assertFalse(self.state_file.exists())
+
+    def test_rejects_non_release_files_and_mislabeled_platform(self):
+        for extra in (("deploy.sh", b"not a binary"), ("VERSION", b"2.3.4")):
+            with self.subTest(extra=extra):
+                self.archive = make_tarball(extra)
+                routes = self.good_routes(LATEST, hashlib.sha256(self.archive).hexdigest())
+                code, output = self.run_update(routes)
+                self.assertEqual(code, 1, output)
+                self.assertFalse(list(self.repo.iterdir()))
 
     def test_hash_mismatch_aborts_without_modifying_existing(self):
         (self.repo / "qwen4_fast").write_text("old\n")

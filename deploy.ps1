@@ -1,9 +1,11 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  One-line Windows setup & launcher for qwen4_fast (RTX 3060 / 3080 Ti / 3090 / 40xx / 50xx / A100 / H100).
+  One-line Windows setup & launcher for Tarnik (RTX 3060 / 3080 Ti / 3090 / 40xx / 50xx / A100 / H100).
+  Tarnik is the independent public project derived from qwen4_fast (see README).
+  Tarnik modifications: pin Windows releases, verify the exact asset and preserve runtime backups.
   Run in PowerShell:
-    irm https://raw.githubusercontent.com/skygunner/qwen4_fast/main/deploy.ps1 | iex
+    irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex
 
 .DESCRIPTION
   Fast, resumable, zero-double-download Windows onboarding:
@@ -40,13 +42,12 @@ function Read-StateBinaryTag([string]$StatePath) {
         if (-not $raw -or -not $raw.Trim()) { return "" }
         $obj = $raw | ConvertFrom-Json
         if ($obj.binary_release_repo -ne "$RepoOwner/$RepoName") { return "" }
+        if ($obj.binary_release_root -ne $InstallDir) { return "" }
+        if ($obj.binary_release_tag -eq 'local-source' -and $obj.binary_release_target -ne $BinName) { return "" }
         if ($obj -and $obj.PSObject.Properties["binary_release_tag"] -and $obj.binary_release_tag) {
             return ([string]$obj.binary_release_tag).Trim()
         }
-        if ($obj -and $obj.PSObject.Properties["engine_version"] -and $obj.engine_version) {
-            return ([string]$obj.engine_version).Trim()
-        }
-    } catch {}
+    } catch { throw "Cannot read $StatePath. Refusing to replace it." }
     return ""
 }
 
@@ -58,12 +59,14 @@ function Write-StateBinaryTag([string]$StatePath, [string]$Tag) {
         try {
             $raw = Get-Content -Path $StatePath -Raw -Encoding UTF8
             if ($raw -and $raw.Trim()) { $obj = $raw | ConvertFrom-Json }
-        } catch {}
+        } catch { throw "Cannot read $StatePath. Refusing to replace it." }
     }
-    if (-not $obj -or ($obj -isnot [PSCustomObject])) {
-        $obj = [PSCustomObject]@{}
-    }
+    if ($null -eq $obj) { $obj = [PSCustomObject]@{} }
+    if ($obj -isnot [PSCustomObject]) { throw "Expected a JSON object in $StatePath. Refusing to replace it." }
     $obj | Add-Member -NotePropertyName "binary_release_repo" -NotePropertyValue "$RepoOwner/$RepoName" -Force
+    $obj | Add-Member -NotePropertyName "binary_release_root" -NotePropertyValue $InstallDir -Force
+    $target = if ($Tag -eq "local-source") { $BinName } else { "" }
+    $obj | Add-Member -NotePropertyName "binary_release_target" -NotePropertyValue $target -Force
     $obj | Add-Member -NotePropertyName "binary_release_tag" -NotePropertyValue $Tag -Force
     $json = ($obj | ConvertTo-Json -Depth 10) + "`n"
     $tmp = "$StatePath.tmp"
@@ -72,28 +75,36 @@ function Write-StateBinaryTag([string]$StatePath, [string]$Tag) {
 }
 
 function Resolve-LatestRelease([string]$Owner, [string]$Name, [string]$PinnedTag) {
+    $defaultAsset = "qwen4_fast-windows-x86_64.zip"
     $apiUrl = if ($PinnedTag) {
-        "https://api.github.com/repos/$Owner/$Name/releases/tags/$PinnedTag"
+        "https://api.github.com/repos/$Owner/$Name/releases/tags/$([Uri]::EscapeDataString($PinnedTag))"
     } else {
         "https://api.github.com/repos/$Owner/$Name/releases/latest"
     }
     try {
-        $rel = Invoke-RestMethod -Uri $apiUrl -Headers @{"User-Agent"="qwen4_fast"; "Accept"="application/vnd.github+json"} -TimeoutSec 10
-        if ($rel -and $rel.tag_name) {
-            $asset = $rel.assets | Where-Object { $_.name -match "windows.*\.zip$" } | Select-Object -First 1
-            $sumsAsset = $rel.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
-            if ($asset) {
-                return @{
-                    Tag          = ([string]$rel.tag_name).Trim()
-                    AssetName    = [string]$asset.name
-                    AssetUrl     = [string]$asset.browser_download_url
-                    AssetSize    = [int64]$asset.size
-                    SumsUrl      = if ($sumsAsset) { [string]$sumsAsset.browser_download_url } else { "" }
-                    HasSumsKnown = $true
-                }
-            }
+        $rel = Invoke-RestMethod -Uri $apiUrl -Headers @{"User-Agent"="tarnik"; "Accept"="application/vnd.github+json"} -TimeoutSec 10
+    } catch {
+        if ($PinnedTag -and $_.Exception.Response.StatusCode -eq 404) { throw "Release $PinnedTag not found." }
+        $rel = $null
+    }
+    if ($rel) {
+        if (-not $rel.tag_name -or $rel.draft -or ($rel.prerelease -and -not $PinnedTag) -or
+            ($PinnedTag -and $rel.tag_name -cne $PinnedTag)) {
+            throw "No matching published release at $apiUrl. Set QWEN4_RELEASE_TAG for a prerelease."
         }
-    } catch {}
+        $asset = $rel.assets | Where-Object { $_.name -ceq $defaultAsset } | Select-Object -First 1
+        $sums = $rel.assets | Where-Object { $_.name -ceq "SHA256SUMS.txt" } | Select-Object -First 1
+        if (-not $asset.browser_download_url -or -not $sums.browser_download_url) {
+            throw "Release $($rel.tag_name) must include $defaultAsset and SHA256SUMS.txt."
+        }
+        return @{
+            Tag       = [string]$rel.tag_name
+            AssetName = $defaultAsset
+            AssetUrl  = [string]$asset.browser_download_url
+            AssetSize = [int64]$asset.size
+            SumsUrl   = [string]$sums.browser_download_url
+        }
+    }
 
     # Fallback: resolve redirect without GitHub API rate limits
     $tag = $PinnedTag
@@ -103,7 +114,7 @@ function Resolve-LatestRelease([string]$Owner, [string]$Name, [string]$PinnedTag
             $req.Method = "HEAD"
             $req.AllowAutoRedirect = $true
             $req.Timeout = 10000
-            $req.UserAgent = "qwen4_fast"
+            $req.UserAgent = "tarnik"
             $resp = $req.GetResponse()
             $finalUri = $resp.ResponseUri.AbsoluteUri
             $resp.Close()
@@ -114,20 +125,19 @@ function Resolve-LatestRelease([string]$Owner, [string]$Name, [string]$PinnedTag
     }
     if (-not $tag) { return $null }
 
-    $defaultAsset = "qwen4_fast-windows-x86_64.zip"
+    $tagRef = [Uri]::EscapeDataString($tag)
     return @{
         Tag          = $tag
         AssetName    = $defaultAsset
-        AssetUrl     = "https://github.com/$Owner/$Name/releases/download/$tag/$defaultAsset"
+        AssetUrl     = "https://github.com/$Owner/$Name/releases/download/$tagRef/$defaultAsset"
         AssetSize    = 0
-        SumsUrl      = "https://github.com/$Owner/$Name/releases/download/$tag/SHA256SUMS.txt"
-        HasSumsKnown = $false
+        SumsUrl      = "https://github.com/$Owner/$Name/releases/download/$tagRef/SHA256SUMS.txt"
     }
 }
 
 function Verify-ReleaseSha256($ReleaseInfo, [string]$AssetName, [string]$LocalFile) {
     $tagLabel = if ($ReleaseInfo.Tag) { $ReleaseInfo.Tag } else { "latest" }
-    if ($ReleaseInfo.HasSumsKnown -and (-not $ReleaseInfo.SumsUrl)) {
+    if (-not $ReleaseInfo.SumsUrl) {
         throw "Missing SHA256SUMS.txt for $tagLabel."
     }
     $sumsUrl = $ReleaseInfo.SumsUrl
@@ -135,7 +145,7 @@ function Verify-ReleaseSha256($ReleaseInfo, [string]$AssetName, [string]$LocalFi
     $savedProg = $ProgressPreference
     $ProgressPreference = 'SilentlyContinue'
     try {
-        $resp = Invoke-WebRequest -UseBasicParsing -Uri $sumsUrl -Headers @{"User-Agent"="qwen4_fast"} -TimeoutSec 20
+        $resp = Invoke-WebRequest -UseBasicParsing -Uri $sumsUrl -Headers @{"User-Agent"="tarnik"} -TimeoutSec 20
         if ($resp.Content -is [byte[]]) {
             $sumsText = [System.Text.Encoding]::UTF8.GetString($resp.Content)
         } else {
@@ -173,14 +183,58 @@ function Verify-ReleaseSha256($ReleaseInfo, [string]$AssetName, [string]$LocalFi
 }
 
 function Backup-AndSwapFile([string]$SrcFile, [string]$DestFile) {
-    if (Test-Path $DestFile) {
-        $prevFile = "$DestFile.prev"
-        if (Test-Path $prevFile) {
-            Remove-Item -Path $prevFile -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $DestFile) {
+        $item = Get-Item -LiteralPath $DestFile -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to replace unsafe runtime path $DestFile."
         }
-        Move-Item -Path $DestFile -Destination $prevFile -Force
+        [IO.File]::Replace($SrcFile, $DestFile, "$DestFile.prev")
+    } else {
+        [IO.File]::Move($SrcFile, $DestFile)
     }
-    Move-Item -Path $SrcFile -Destination $DestFile -Force
+}
+
+function Install-ReleaseFiles([string]$StageDir, [string]$Tag) {
+    $files = @("qwen4_fast_iq.exe", "qwen4_fast.exe", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
+    $versionPath = Join-Path $StageDir "VERSION"
+    if ((Test-Path -LiteralPath $versionPath) -and $Tag.StartsWith("v") -and
+        ("v" + [IO.File]::ReadAllText($versionPath).Trim()) -cne $Tag) {
+        throw "Archive VERSION does not match $Tag."
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $InstallDir ".git"))) {
+        foreach ($name in @("VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            if (Test-Path -LiteralPath (Join-Path $StageDir $name)) { $files += $name }
+        }
+    }
+    foreach ($name in $files) {
+        if (-not (Test-Path -LiteralPath (Join-Path $StageDir $name) -PathType Leaf)) {
+            throw "Missing $name in Windows archive for $Tag."
+        }
+    }
+    $swapped = @{}
+    try {
+        foreach ($name in $files) {
+            $dest = Join-Path $InstallDir $name
+            $existed = Test-Path -LiteralPath $dest
+            if ($existed -and (Test-Path -LiteralPath "$dest.prev")) {
+                [IO.File]::Copy("$dest.prev", (Join-Path $StageDir "$name.prev"))
+            }
+            Backup-AndSwapFile -SrcFile (Join-Path $StageDir $name) -DestFile $dest
+            $swapped[$dest] = $existed
+        }
+        Write-StateBinaryTag -StatePath $StateFile -Tag $Tag
+    } catch {
+        foreach ($dest in $swapped.Keys) {
+            try {
+                if ($swapped[$dest]) {
+                    $staged = Join-Path $StageDir ([IO.Path]::GetFileName($dest))
+                    [IO.File]::Replace("$dest.prev", $dest, $staged)
+                    if (Test-Path -LiteralPath "$staged.prev") { [IO.File]::Move("$staged.prev", "$dest.prev") }
+                } else { [IO.File]::Delete($dest) }
+            } catch { Write-Warning "Could not restore $dest. Check $dest.prev before retrying." }
+        }
+        throw
+    }
 }
 
 function Publish-LauncherFile([string]$SrcFile, [string]$DestFile) {
@@ -224,8 +278,8 @@ function Sync-ReleaseLaunchers([string]$Tag) {
     }
 }
 
-$RepoOwner    = if ($env:QWEN4_REPO_OWNER) { $env:QWEN4_REPO_OWNER } else { "skygunner" }
-$RepoName     = if ($env:QWEN4_REPO_NAME)  { $env:QWEN4_REPO_NAME }  else { "qwen4_fast" }
+$RepoOwner    = if ($env:QWEN4_REPO_OWNER) { $env:QWEN4_REPO_OWNER } else { "tarnik-ai" }
+$RepoName     = if ($env:QWEN4_REPO_NAME)  { $env:QWEN4_REPO_NAME }  else { "Tarnik" }
 $HfRepo       = if ($env:QWEN4_HF_REPO)    { $env:QWEN4_HF_REPO }    else { "chenwainuo/Qwen4-35B-A3B-qwen4_fast" }
 $InstallDir   = if ($env:QWEN4_DIR)        { $env:QWEN4_DIR }        else { Join-Path $HOME "qwen4_fast" }
 $Port         = if ($env:QWEN4_PORT)       { $env:QWEN4_PORT }       else { "8080" }
@@ -233,7 +287,7 @@ $PinnedTag    = if ($env:QWEN4_RELEASE_TAG) { $env:QWEN4_RELEASE_TAG.Trim() } el
 $ForceUpgrade = ($env:QWEN4_FORCE_BINARY_UPDATE -eq "1") -or ($CliArgs -contains "--force-upgrade") -or ($CliArgs -contains "-ForceUpgrade")
 
 Write-Host ""
-Write-Host "=== qwen4_fast Windows Setup ===" -ForegroundColor Green
+Write-Host "=== Tarnik Windows Setup ===" -ForegroundColor Green
 
 # 1. Detect highest-VRAM NVIDIA GPU via nvidia-smi
 $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
@@ -287,12 +341,28 @@ if ($CcMajor -ge 12 -and $VramMb -ge 28000) {
 Write-Host "  Track  : $Track (auto-matched to your GPU)"
 
 # 2. Locate the installation directory.
-if (Test-Path (Join-Path (Get-Location) ".git")) {
+if (-not $env:QWEN4_DIR -and (Test-Path (Join-Path (Get-Location) ".git"))) {
     if (Test-Path (Join-Path (Get-Location) "tools\scaffold.py")) {
         $InstallDir = (Get-Location).Path
     }
 }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+$InstallDir = (Resolve-Path -LiteralPath $InstallDir).Path
+if (Test-Path -LiteralPath (Join-Path $InstallDir ".git")) {
+    $origin = git -C $InstallDir remote get-url origin
+    Assert-Ok "Checking installation origin"
+    $repo = if ($env:QWEN4_REPO_URL) { $env:QWEN4_REPO_URL } else { "https://github.com/$RepoOwner/$RepoName.git" }
+    if (($origin -replace '\.git$', '') -ne ($repo -replace '\.git$', '')) {
+        throw "This installation uses a different origin. Select a new QWEN4_DIR or explicitly set QWEN4_REPO_URL."
+    }
+    if ($PinnedTag) {
+        $head = git -C $InstallDir rev-parse HEAD
+        $pin = git -C $InstallDir rev-parse --verify "refs/tags/$PinnedTag^{commit}"
+        if ($LASTEXITCODE -ne 0 -or $head -ne $pin) {
+            throw "Check out $PinnedTag before installing its binaries or select a new QWEN4_DIR."
+        }
+    }
+}
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "tools") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "profiles") | Out-Null
 
@@ -346,6 +416,9 @@ $BinPath = Join-Path $InstallDir $BinName
 $InstalledTag = Read-StateBinaryTag $StateFile
 $ReleaseInfo = Resolve-LatestRelease -Owner $RepoOwner -Name $RepoName -PinnedTag $PinnedTag
 $LatestTag = if ($ReleaseInfo) { $ReleaseInfo.Tag } else { "" }
+if (-not $LatestTag -and ($ForceUpgrade -or -not $InstalledTag -or -not (Test-Path -LiteralPath $BinPath))) {
+    throw "Cannot resolve a stable release. Check https://github.com/$RepoOwner/$RepoName/releases or set QWEN4_RELEASE_TAG to an available prerelease."
+}
 
 $NeedDownload = $false
 $IsUpgrade = $false
@@ -360,7 +433,7 @@ if (-not (Test-Path $BinPath)) {
 } elseif (-not $LatestTag) {
     $tagSuffix = if ($InstalledTag) { " ($InstalledTag)" } else { "" }
     Write-Host "  Reusing existing $BinName$tagSuffix (offline / release check skipped)"
-} elseif ($InstalledTag -eq $LatestTag) {
+} elseif ($InstalledTag -ceq $LatestTag) {
     Write-Host "  Up to date: $BinName ($InstalledTag)" -ForegroundColor Green
 } else {
     $NeedDownload = $true
@@ -371,8 +444,8 @@ if (-not (Test-Path $BinPath)) {
 
 if ($NeedDownload) {
     $downloaded = $false
-    $zipPath = Join-Path $InstallDir ".qwen4_upgrade_$PID.zip"
-    $stageDir = Join-Path $InstallDir ".qwen4_stage_$PID"
+    $stageDir = Join-Path $InstallDir ".qwen4_stage_$([Guid]::NewGuid().ToString('N'))"
+    $zipPath = "$stageDir.zip"
     $downloadOk = $false
 
     try {
@@ -401,34 +474,11 @@ if ($NeedDownload) {
             # SHA-256 verification runs OUTSIDE fallback catch so mismatch ALWAYS hard-fails!
             Verify-ReleaseSha256 -ReleaseInfo $ReleaseInfo -AssetName $ReleaseInfo.AssetName -LocalFile $zipPath
 
-            if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force }
-            New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
-            Expand-Archive -Path $zipPath -DestinationPath $stageDir -Force
-
-            $stagedBin = Join-Path $stageDir $BinName
-            if (-not (Test-Path $stagedBin)) {
-                throw "Expected binary $BinName not found inside $($ReleaseInfo.AssetName)."
-            }
-
-            foreach ($item in (Get-ChildItem -Path $stageDir -File)) {
-                $destFile = Join-Path $InstallDir $item.Name
-                if ($item.Extension -ieq ".exe") {
-                    Backup-AndSwapFile -SrcFile $item.FullName -DestFile $destFile
-                } else {
-                    Move-Item -Path $item.FullName -Destination $destFile -Force
-                }
-            }
-            if (Test-Path $BinPath) {
-                $downloaded = $true
-                if ($ReleaseInfo.Tag) {
-                    Write-StateBinaryTag -StatePath $StateFile -Tag $ReleaseInfo.Tag
-                }
-                if ($IsUpgrade) {
-                    Write-Host "  Upgraded $BinName -> $($ReleaseInfo.Tag) (previous binary saved as $BinName.prev)" -ForegroundColor Green
-                } else {
-                    Write-Host "  Ready: $BinName ($($ReleaseInfo.Tag))" -ForegroundColor Green
-                }
-            }
+            New-Item -ItemType Directory -Path $stageDir | Out-Null
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $stageDir
+            Install-ReleaseFiles -StageDir $stageDir -Tag $ReleaseInfo.Tag
+            $downloaded = $true
+            Write-Host "  Ready: $BinName ($($ReleaseInfo.Tag))" -ForegroundColor Green
         } finally {
             Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
             Remove-Item -Path $stageDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -436,10 +486,11 @@ if ($NeedDownload) {
     }
 
     if (-not $downloaded) {
-        if ($IsUpgrade -and (-not $ForceUpgrade) -and (Test-Path $BinPath)) {
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+        if ($PinnedTag -or $ForceUpgrade) {
+            throw "Could not download $($ReleaseInfo.AssetName) for $LatestTag. Existing files unchanged."
+        } elseif ($IsUpgrade -and $InstalledTag -and (Test-Path $BinPath)) {
             Write-Host "  WARNING: Upgrade download unavailable; keeping existing $BinName." -ForegroundColor Yellow
-        } elseif ($IsUpgrade -and $ForceUpgrade) {
-            throw "Force upgrade requested, but could not download prebuilt $BinName from https://github.com/$RepoOwner/$RepoName/releases."
         } else {
             $nvcc = Get-Command "nvcc" -ErrorAction SilentlyContinue
             if (-not $nvcc) {
@@ -448,16 +499,26 @@ if ($NeedDownload) {
             if (-not (Test-Path (Join-Path $InstallDir "csrc\engine_iq.cu"))) {
                 throw "Local build requires full git repo: git clone https://github.com/$RepoOwner/$RepoName.git; cd $RepoName; powershell -ExecutionPolicy Bypass -File .\deploy.ps1"
             }
-            Write-Host "  Compiling $BinName locally for sm_$SmNum..."
-            if ($Track -eq "nvfp4") {
-                & nvcc -O3 -std=c++17 -Icsrc "-gencode=arch=compute_120a,code=sm_120a" --use_fast_math csrc\engine.cu -o qwen4_fast.exe.new -lcudart -lcublasLt
-                Assert-Ok "Compiling qwen4_fast.exe"
-                Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast.exe.new") -DestFile $BinPath
-            } else {
-                & nvcc -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe.new
-                Assert-Ok "Compiling qwen4_fast_iq.exe"
-                Backup-AndSwapFile -SrcFile (Join-Path $InstallDir "qwen4_fast_iq.exe.new") -DestFile $BinPath
+            $version = (Get-Content -LiteralPath "VERSION" -Raw).Trim()
+            if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$') { throw "Invalid VERSION" }
+            $revision = "source"
+            if (Test-Path -LiteralPath ".git") {
+                $revision = (git rev-parse HEAD).Substring(0, 7)
+                git diff --quiet HEAD -- csrc VERSION
+                if ($LASTEXITCODE -ne 0) { $revision += "-dirty" }
             }
+            $stamp = [IO.Path]::GetTempFileName()
+            try {
+                [IO.File]::WriteAllText($stamp, ('#define QWEN4_BUILD_VERSION "tarnik-' + $version + '-' + $revision + '"'))
+                Write-Host "  Compiling $BinName locally for sm_$SmNum..."
+                if ($Track -eq "nvfp4") {
+                    & nvcc -include $stamp -O3 -std=c++17 -Icsrc "-gencode=arch=compute_120a,code=sm_120a" --use_fast_math csrc\engine.cu -o qwen4_fast.exe.new -lcudart -lcublasLt
+                } else {
+                    & nvcc -include $stamp -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe.new
+                }
+                Assert-Ok "Compiling $BinName"
+                Backup-AndSwapFile -SrcFile "$BinPath.new" -DestFile $BinPath
+            } finally { Remove-Item -LiteralPath $stamp -Force -ErrorAction SilentlyContinue }
             Write-StateBinaryTag -StatePath $StateFile -Tag "local-source"
         }
     }
@@ -465,7 +526,7 @@ if ($NeedDownload) {
 
 # Use the version actually installed, including when an upgrade fell back to the previous binary.
 Write-Host "[2/4] Setting up launchers & collecting client choices..."
-if (-not (Test-Path (Join-Path $InstallDir ".git"))) {
+if (-not (Test-Path (Join-Path $InstallDir ".git")) -and (Read-StateBinaryTag $StateFile) -ne 'local-source') {
     Sync-ReleaseLaunchers -Tag (Read-StateBinaryTag $StateFile)
 }
 & $Py (Join-Path $InstallDir "tools\scaffold.py") --collect-choices $ChoicesFile

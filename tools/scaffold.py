@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modifications: pin public releases and share verified upgrades with deploy.sh.
 """
 Interactive CLI harness launcher, Day-2 daemon manager (`qwen4`), phone QR helper,
 and project scaffolder for qwen4_fast.
@@ -40,6 +41,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -47,7 +49,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 MODEL_ID = "qwen4-35b-a3b"
-RELEASE_REPO = "skygunner/qwen4_fast"
+RELEASE_REPO = "tarnik-ai/Tarnik"
+RELEASE_FILES = {
+    "qwen4_fast-linux-x86_64.tar.gz": {"qwen4_fast", "qwen4_fast_iq"},
+    "qwen4_fast-macos-arm64.tar.gz": {"qwen4_fast_metal"},
+    "qwen4_fast-windows-x86_64.zip": {
+        "qwen4_fast.exe", "qwen4_fast_iq.exe", "cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll",
+    },
+}
 STATE_DIR = Path.home() / ".qwen4_fast"
 STATE_FILE = STATE_DIR / "state.json"
 SERVER_FILE = STATE_DIR / "server.json"
@@ -612,7 +621,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
     elif harness in ("cline", "api"):
         guide = project_dir / "CLIENT_SETUP.txt"
         _write_config(guide,
-            "=== qwen4_fast Local Endpoints ===\n"
+            "=== Tarnik Local Endpoints ===\n"
             f"OpenAI / Cline / Cursor Base URL : {base_url}\n"
             f"Anthropic (/v1/messages) Base URL: {root_url}\n"
             "API Key                          : local\n"
@@ -645,7 +654,7 @@ def scaffold_project_files(project_dir: Path, harness: str, base_url: str, ctx_w
     if not readme.exists():
         readme.write_text(
             f"# {project_dir.name}\n\n"
-            f"Scaffolded with [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) "
+            f"Scaffolded with [Tarnik](https://github.com/tarnik-ai/Tarnik) "
             f"(local `Qwen4-35B-A3B` at `{base_url}`).\n",
             encoding="utf-8",
         )
@@ -1263,7 +1272,7 @@ def launch_harness_session(
     ctx_window = int(health_data.get("max_seq") or 65536)
 
     if harness == "browser":
-        print(f"\n=== qwen4_fast Browser Chat ready at {root_url} ===", flush=True)
+        print(f"\n=== Tarnik Browser Chat ready at {root_url} ===", flush=True)
         if phone and api_key:
             print_phone_access_info(port, api_key)
         elif os.environ.get("SSH_CONNECTION"):
@@ -1991,17 +2000,17 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
         rows.append(("Weights Cache", f"! {w_track} not downloaded yet (run `bash deploy.sh` or `qwen4`)"))
 
     # 6. Engine Binary + GEN_S + release tag
-    rel_tag = str(st_data.get("binary_release_tag") or "untracked")
     found_bins = [b for b in expected_bins if b.is_file()]
     if found_bins:
         primary_bin = found_bins[0]
+        rel_tag = _installed_tag(repo_root, st_data.get("binary_release_repo", ""), primary_bin.name) or "untracked"
         sz_mb = primary_bin.stat().st_size / (1024 * 1024)
         gen_s = _binary_supports_sampling(primary_bin)
         samp_lbl = "GEN_S sampling ✓" if gen_s else "legacy greedy only (run `qwen4 update`)"
         rows.append(("Engine Binary", f"{primary_bin} ({sz_mb:.1f} MiB)"))
         rows.append(("Binary Caps", f"{samp_lbl} · release={rel_tag}"))
     else:
-        rows.append(("Engine Binary", f"✗ missing ({expected_bins[0].name}) · release={rel_tag}"))
+        rows.append(("Engine Binary", f"✗ missing ({expected_bins[0].name})"))
 
     # 7. CLI Shim
     shim_p = (STATE_DIR / "bin" / "qwen4.cmd") if os.name == "nt" else (Path.home() / ".local" / "bin" / "qwen4")
@@ -2055,7 +2064,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     else:
         rows.append(("Server Health", f"· not running on port {port} (start anytime with: qwen4)"))
 
-    print("=== qwen4_fast Doctor ===", flush=True)
+    print("=== Tarnik Doctor ===", flush=True)
     for k, v in rows:
         print(f"  {k:<15s}: {v}", flush=True)
 
@@ -2069,6 +2078,24 @@ def _platform_release_asset_name() -> Optional[str]:
     if sys.platform.startswith("linux") and mach in ("x86_64", "amd64"):
         return "qwen4_fast-linux-x86_64.tar.gz"
     return None
+
+
+def _installed_tag(repo_root: Path, release_repo: str, target: str = "") -> str:
+    state = _load_config(STATE_FILE)
+    if state.get("binary_release_repo") != release_repo or state.get("binary_release_root") != str(repo_root):
+        return ""
+    tag = state.get("binary_release_tag")
+    if tag == "local-source" and state.get("binary_release_target") != target:
+        return ""
+    return tag if isinstance(tag, str) else ""
+
+
+def _record_release(repo_root: Path, release_repo: str, tag: str, target: str = "") -> None:
+    state = _load_config(STATE_FILE)
+    state.update(binary_release_repo=release_repo, binary_release_root=str(repo_root),
+                 binary_release_tag=tag, binary_release_target=target,
+                 binary_updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    _save_json(STATE_FILE, state)
 
 
 def _github_headers() -> Dict[str, str]:
@@ -2143,17 +2170,20 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> List[Path]:
 
 def cmd_update(repo_root: Path, argv: List[str]) -> None:
     """Handle `qwen4 update [--check] [--force]` — check/download/verify/atomically swap release binaries."""
-    ap = argparse.ArgumentParser(prog="qwen4 update", description="Check for or install latest prebuilt qwen4_fast engine binaries.")
+    ap = argparse.ArgumentParser(prog="qwen4 update", description="Install the latest stable Tarnik binaries or an exact QWEN4_RELEASE_TAG.")
     ap.add_argument("--check", action="store_true", help="Only check current vs latest GitHub Release version and exit")
     ap.add_argument("--force", action="store_true", help="Re-download and install even if recorded release tag matches")
     args = ap.parse_args(argv)
 
     asset_name = _platform_release_asset_name()
-    st = _load_config(STATE_FILE)
-    release_repo = st.get("binary_release_repo", RELEASE_REPO)
-    if not isinstance(release_repo, str) or not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", release_repo):
-        sys.exit("Invalid binary_release_repo in state.json")
-    api_url = os.environ.get("QWEN4_RELEASE_API_URL") or f"https://api.github.com/repos/{release_repo}/releases/latest"
+    owner, name = RELEASE_REPO.split("/")
+    release_repo = f"{os.environ.get('QWEN4_REPO_OWNER') or owner}/{os.environ.get('QWEN4_REPO_NAME') or name}"
+    if not re.fullmatch(r"[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+", release_repo):
+        sys.exit("Invalid QWEN4_REPO_OWNER or QWEN4_REPO_NAME")
+    current_tag = _installed_tag(repo_root, release_repo)
+    pin = os.environ.get("QWEN4_RELEASE_TAG", "").strip()
+    endpoint = "tags/" + urllib.parse.quote(pin, safe="") if pin else "latest"
+    api_url = os.environ.get("QWEN4_RELEASE_API_URL") or f"https://api.github.com/repos/{release_repo}/releases/{endpoint}"
     manual_url = f"https://github.com/{release_repo}/releases"
 
     def refuse(reason: str) -> None:
@@ -2169,18 +2199,25 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
             rel = json.loads(resp.read().decode("utf-8"))
     except Exception as e:
         if isinstance(e, urllib.error.HTTPError) and e.code == 404:
-            refuse("No stable release found. Choose a compatible prerelease manually.")
+            if pin:
+                refuse(f"Release {pin} not found.")
+            refuse("No stable release found. Set QWEN4_RELEASE_TAG to an available prerelease.")
         refuse(f"Could not query GitHub Releases: {e}")
-    if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease") or not rel.get("tag_name"):
-        refuse("Automatic updates require a tagged stable release.")
+    if not isinstance(rel, dict) or rel.get("draft") or not isinstance(rel.get("tag_name"), str):
+        refuse("Updates require a published, tagged release.")
 
-    latest_tag = str(rel.get("tag_name") or "").strip()
+    latest_tag = rel["tag_name"].strip()
+    if pin and latest_tag != pin:
+        refuse(f"Expected release {pin}, got {latest_tag!r}.")
+    if not latest_tag or (rel.get("prerelease") and not pin):
+        refuse("Automatic updates require a stable release. Use QWEN4_RELEASE_TAG for a prerelease.")
     published_at = str(rel.get("published_at") or "")[:10]
     html_url = str(rel.get("html_url") or manual_url)
     assets = rel.get("assets") or []
 
-    current_tag = str(st.get("binary_release_tag") or "").strip()
-    up_to_date = bool(current_tag and latest_tag and current_tag == latest_tag)
+    up_to_date = current_tag == latest_tag and all(
+        (repo_root / name).is_file() for name in RELEASE_FILES.get(asset_name, ())
+    )
 
     target_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == asset_name), None)
     sums_asset = next(
@@ -2188,9 +2225,9 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
         None,
     )
 
-    print("=== qwen4_fast Update ===", flush=True)
+    print("=== Tarnik Update ===", flush=True)
     print(f"  Current version : {current_tag or 'untracked (local build or pre-v0.3.0)'}", flush=True)
-    print(f"  Latest release  : {latest_tag or 'unknown'}" + (f" ({published_at})" if published_at else ""), flush=True)
+    print(f"  Target release  : {latest_tag}" + (f" ({published_at})" if published_at else ""), flush=True)
     print(f"  Release URL     : {html_url}", flush=True)
     if asset_name:
         if target_asset:
@@ -2231,114 +2268,114 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
             print(f"ERROR: Failed to download {dl_url}: {e}", file=sys.stderr)
             sys.exit(1)
 
-        actual_sha = _sha256_file(archive_path)
         try:
             sreq = urllib.request.Request(str(sums_asset["browser_download_url"]), headers={"User-Agent": "qwen4_fast-updater"})
             with urllib.request.urlopen(sreq, timeout=30) as sresp:
                 sums_txt = sresp.read().decode("utf-8", errors="replace")
-            sums_map = _parse_sha256sums(sums_txt)
-            expected_sha = sums_map.get(asset_name)
-            if not expected_sha:
-                refuse(f"{asset_name} is missing from SHA256SUMS.txt.")
-            if actual_sha != expected_sha:
-                print(
-                    f"ERROR: SHA-256 mismatch for {asset_name}!\n"
-                    f"  Expected: {expected_sha}\n"
-                    f"  Got     : {actual_sha}\n"
-                    f"  Aborting update without modifying existing binaries.",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-            print(f"  ✓ SHA-256 verified ({actual_sha[:16]}...)", flush=True)
         except Exception as e:
-            print(f"ERROR: Failed to fetch/verify SHA256SUMS.txt: {e}", file=sys.stderr)
-            sys.exit(1)
-
-        extract_dir = tmp_dir / "extracted"
-        extract_dir.mkdir(parents=True, exist_ok=True)
+            refuse(f"Failed to fetch SHA256SUMS.txt: {e}")
         try:
-            extracted_files = _safe_extract_archive(archive_path, extract_dir)
-        except Exception as e:
-            print(f"ERROR: Failed to extract {asset_name}: {e}", file=sys.stderr)
-            sys.exit(1)
+            _install_release(repo_root, archive_path, sums_txt, release_repo, latest_tag, stop_server=True)
+        except ConfigError as e:
+            refuse(str(e))
 
-        known_bins = {"qwen4_fast", "qwen4_fast_iq", "qwen4_fast_metal", "qwen4_fast.exe", "qwen4_fast_iq.exe"}
-        if not any(f.name in known_bins for f in extracted_files):
-            print("ERROR: Archive did not contain any expected qwen4_fast engine binary.", file=sys.stderr)
-            sys.exit(1)
 
-        names = {p.name.casefold() for p in extracted_files}
-        if len(names) != len(extracted_files) or any(name.endswith(".prev") for name in names):
-            refuse("Archive contains duplicate or reserved update destinations.")
+def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release_repo: str,
+                     latest_tag: str, *, stop_server: bool = False) -> None:
+    """Verify and swap only the runtime files, leaving source and release metadata untouched."""
+    asset_name = archive_path.name
+    expected_sha = _parse_sha256sums(sums_txt).get(asset_name)
+    if not expected_sha:
+        raise ConfigError(f"{asset_name} is missing from SHA256SUMS.txt.")
+    actual_sha = _sha256_file(archive_path)
+    if actual_sha != expected_sha:
+        raise ConfigError(f"SHA-256 mismatch for {asset_name}! Expected {expected_sha}, got {actual_sha}.")
+    print(f"  ✓ SHA-256 verified ({actual_sha[:16]}...)", flush=True)
 
-        installed = [repo_root / src.name for src in extracted_files]
-        backed_up = [(dest.with_name(dest.name + ".prev"), dest) for dest in installed if dest.exists()]
-        swaps = list(zip(extracted_files, installed))
-        swaps.extend((tmp_dir / prev.name, prev) for prev, _ in backed_up)
-        # Keep recovery copies outside the download directory if rollback itself fails.
-        recovery = Path(tempfile.mkdtemp(prefix=".qwen4_rollback_", dir=repo_root))
-        snapshots: Dict[Path, Path] = {}
-        replaced: List[Path] = []
-        failures = []
-        was_running = False
-        try:
-            for src in extracted_files:
-                if os.name != "nt" and src.name in known_bins:
-                    src.chmod(0o755)
-            for _, dest in swaps:
-                if dest.is_symlink() or (dest.exists() and not dest.is_file()):
-                    raise OSError(f"Unsafe update destination {dest}")
-                if dest.exists():
-                    snapshot = recovery / dest.name
-                    try:
-                        os.link(dest, snapshot)
-                    except OSError:
-                        shutil.copy2(dest, snapshot)
-                    snapshots[dest] = snapshot
-            for prev, dest in backed_up:
-                shutil.copy2(dest, tmp_dir / prev.name)
+    tmp_dir = archive_path.parent
+    extract_dir = tmp_dir / "extracted"
+    extract_dir.mkdir()
+    try:
+        files = _safe_extract_archive(archive_path, extract_dir)
+        runtime = RELEASE_FILES[asset_name]
+        names = {p.name for p in files}
+        if (len(names) != len(files) or any(p.parent != extract_dir for p in files) or
+                not runtime <= names or names - runtime - {"VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md"}):
+            raise ValueError(f"Unexpected or missing files in {asset_name}.")
+        if "VERSION" in names and latest_tag.startswith("v"):
+            version = (extract_dir / "VERSION").read_text(encoding="utf-8").strip()
+            if f"v{version}" != latest_tag:
+                raise ValueError(f"Archive VERSION {version!r} does not match {latest_tag}.")
+        extracted_files = [p for p in files if p.name in runtime]
+    except Exception as e:
+        raise ConfigError(f"Failed to extract {asset_name}: {e}") from e
 
-            srv_info = _load_json(SERVER_FILE)
-            srv_port = int(srv_info.get("port") or 8080)
-            was_running = probe_qwen4_health("127.0.0.1", srv_port, timeout=1.0)[0] == "qwen4_fast"
-            if was_running:
-                print("  Active qwen4_fast daemon detected — stopping cleanly before binary swap...", flush=True)
-                if not stop_daemon():
-                    sys.exit("Update aborted because the server could not be stopped.")
-
-            for src, dest in swaps:
-                os.replace(src, dest)
-                replaced.append(dest)
-            st["binary_release_repo"] = release_repo
-            st["binary_release_tag"] = latest_tag
-            st["binary_updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            _save_json(STATE_FILE, st)
-        except (Exception, KeyboardInterrupt) as exc:
-            for dest in reversed(replaced):
+    installed = [repo_root / src.name for src in extracted_files]
+    backed_up = [(dest.with_name(dest.name + ".prev"), dest) for dest in installed if dest.exists()]
+    swaps = list(zip(extracted_files, installed))
+    swaps.extend((tmp_dir / prev.name, prev) for prev, _ in backed_up)
+    # Keep recovery copies outside the download directory if rollback itself fails.
+    recovery = Path(tempfile.mkdtemp(prefix=".qwen4_rollback_", dir=repo_root))
+    snapshots: Dict[Path, Path] = {}
+    replaced: List[Path] = []
+    failures = []
+    was_running = False
+    try:
+        for src in extracted_files:
+            if os.name != "nt":
+                src.chmod(0o755)
+        for _, dest in swaps:
+            if dest.is_symlink() or (dest.exists() and not dest.is_file()):
+                raise OSError(f"Unsafe update destination {dest}")
+            if dest.exists():
+                snapshot = recovery / dest.name
                 try:
-                    if dest in snapshots:
-                        os.replace(snapshots[dest], dest)
-                    else:
-                        dest.unlink(missing_ok=True)
-                except OSError as err:
-                    failures.append(f"{dest}: {err}")
-            if failures:
-                print(f"ERROR: Rollback incomplete. Recovery files in {recovery}: {failures}", file=sys.stderr)
-            elif was_running:
-                print("  Daemon was stopped. Restart with: qwen4", file=sys.stderr)
-            refuse(f"Update failed: {exc}")
-        finally:
-            if not failures:
-                shutil.rmtree(recovery)
+                    os.link(dest, snapshot)
+                except OSError:
+                    shutil.copy2(dest, snapshot)
+                snapshots[dest] = snapshot
+        for prev, dest in backed_up:
+            shutil.copy2(dest, tmp_dir / prev.name)
+
+        if stop_server:
+            srv_port = int(_load_json(SERVER_FILE).get("port") or 8080)
+            was_running = probe_qwen4_health("127.0.0.1", srv_port, timeout=1.0)[0] == "qwen4_fast"
+        if was_running:
+            print("  Active qwen4_fast daemon detected — stopping cleanly before binary swap...", flush=True)
+            if not stop_daemon():
+                sys.exit("Update aborted because the server could not be stopped.")
+
+        for src, dest in swaps:
+            os.replace(src, dest)
+            replaced.append(dest)
+        _record_release(repo_root, release_repo, latest_tag)
+    except (Exception, KeyboardInterrupt) as exc:
+        for dest in reversed(replaced):
+            try:
+                if dest in snapshots:
+                    os.replace(snapshots[dest], dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError as err:
+                failures.append(f"{dest}: {err}")
+        if failures:
+            print(f"ERROR: Rollback incomplete. Recovery files in {recovery}: {failures}", file=sys.stderr)
+        elif was_running:
+            print("  Daemon was stopped. Restart with: qwen4", file=sys.stderr)
+        raise ConfigError(f"Update failed: {exc}") from exc
+    finally:
+        if not failures:
+            shutil.rmtree(recovery)
 
     print(f"  ✓ Updated to {latest_tag}:", flush=True)
     for p in installed:
         cap = ""
-        if p.name in {"qwen4_fast", "qwen4_fast_iq", "qwen4_fast_metal", "qwen4_fast.exe", "qwen4_fast_iq.exe"}:
+        if p.suffix != ".dll":
             cap = " (GEN_S sampling ✓)" if _binary_supports_sampling(p) else " (greedy)"
         print(f"    - {p}{cap}", flush=True)
     if backed_up:
-        print("  Rollback instructions (previous binary saved to .prev):", flush=True)
+        print("  For a tracked rollback, set QWEN4_RELEASE_TAG to the previous tag and run qwen4 update --force.", flush=True)
+        print("  Emergency offline restore after qwen4 stop (use --force on the next update):", flush=True)
         for prev_bak, dest in backed_up:
             if os.name == "nt":
                 print(f'    Move-Item -Force "{prev_bak}" "{dest}"', flush=True)

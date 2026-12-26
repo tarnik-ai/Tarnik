@@ -1,8 +1,13 @@
+# Tarnik modifications: exercise the public and explicitly pinned installer paths offline.
 """Installer regression checks using only local fake commands and files."""
+import hashlib
+import io
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -21,19 +26,151 @@ class InstallerTests(unittest.TestCase):
             commands = root / "bin"
             commands.mkdir()
             git = commands / "git"
-            git.write_text('#!/usr/bin/env bash\nprintf "simulated git pull failure\\n" >&2\nexit 37\n')
+            git.write_text('#!/usr/bin/env bash\n'
+                           'if [[ "$3" == remote ]]; then echo https://github.com/tarnik-ai/Tarnik.git; exit 0; fi\n'
+                           'printf "simulated git pull failure\\n" >&2\nexit 37\n')
             git.chmod(0o755)
             result = subprocess.run(
                 ["bash", str(ROOT / "install.sh")], cwd=ROOT, capture_output=True, text=True,
-                env={**os.environ, "QWEN4_DIR": str(existing), "PATH": str(commands) + os.pathsep + os.environ["PATH"]},
+                env={"HOME": tmp, "QWEN4_DIR": str(existing), "PATH": str(commands) + os.pathsep + os.environ["PATH"]},
             )
             self.assertEqual(result.returncode, 37, result.stdout + result.stderr)
             self.assertIn("simulated git pull failure", result.stderr)
             self.assertNotIn("UNEXPECTED_DEPLOY", result.stdout)
 
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash") and shutil.which("git"), "Bash and Git required")
+    def test_installer_pins_and_rolls_back_launchers_from_local_git(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            source.mkdir()
+            env = dict(HOME=tmp, PATH=os.environ["PATH"], GIT_CONFIG_GLOBAL=os.devnull,
+                       GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file", QWEN4_REPO_URL=source.as_uri())
+
+            def git(*args):
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.test", *args],
+                               cwd=source, env=env, check=True, capture_output=True)
+
+            git("init", "-q")
+            for tag in ("v1", "v2"):
+                (source / "deploy.sh").write_text(f'echo "launched {tag} $*"\n')
+                git("add", "deploy.sh")
+                git("commit", "-qm", tag)
+                git("tag", tag)
+            for tag in ("v1", "v2", "missing", "v1"):
+                result = subprocess.run(["bash", str(ROOT / "install.sh"), "--skip-run"], cwd=source,
+                                        env={**env, "QWEN4_RELEASE_TAG": tag}, text=True, capture_output=True)
+                if tag == "missing":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("launched", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(f"launched {tag} --serve --skip-run", result.stdout)
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Bash required")
+    def test_installer_never_pulls_existing_fork(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            (root / "deploy.sh").write_text("echo UNEXPECTED_DEPLOY\n")
+            git = root / "git"
+            git.write_text('#!/usr/bin/env bash\n'
+                           'echo "$@" >> "$HOME/calls"\n'
+                           'echo https://github.com/other/fork.git\n')
+            git.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(ROOT / "install.sh")], cwd=root, capture_output=True, text=True,
+                env={"HOME": tmp, "QWEN4_DIR": tmp, "PATH": tmp + os.pathsep + os.environ["PATH"]},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("QWEN4_DIR", result.stderr)
+            self.assertNotIn("pull", (root / "calls").read_text())
+            self.assertNotIn("UNEXPECTED_DEPLOY", result.stdout)
+
+    @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Bash required")
+    def test_deploy_pinned_release_and_failure_preserve_previous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copy(ROOT / "deploy.sh", root)
+            (root / "tools").mkdir()
+            shutil.copy(ROOT / "tools/scaffold.py", root / "tools")
+            (root / "tools/download_weights.py").write_text(
+                'import sys\nif "--resolve-only" in sys.argv: print(\'{"models_dir":"models","cached":true}\')\n')
+            (root / ".venv/bin").mkdir(parents=True)
+            for name, script in {
+                ".venv/bin/python": '[[ "$1" == "-c" ]] && exit 0\nexec python3 "$@"',
+                "nvidia-smi": 'echo "0, Fake GPU, 16000, 8.6"',
+                "uname": 'if [[ "$1" == "-m" ]]; then echo x86_64; else echo Linux; fi',
+                "curl": '''
+while (( $# )); do
+    case "$1" in
+        https://*) url="$1" ;;
+        -o) shift; out="$1" ;;
+    esac
+    shift
+done
+echo "$url" >> "$HOME/calls"
+[[ -f "$HOME/${url##*/}" ]] || exit 22
+cp "$HOME/${url##*/}" "$out" && printf 200
+''',
+            }.items():
+                (root / name).write_text("#!/usr/bin/env bash\n" + script + "\n")
+                (root / name).chmod(0o755)
+            tag = "v0.5.0-rc.1"
+            asset = root / "qwen4_fast-linux-x86_64.tar.gz"
+            sums = root / "SHA256SUMS.txt"
+            target = root / "qwen4_fast_iq"
+            target.write_bytes(b"old")
+            target.chmod(0o755)
+            state = root / ".qwen4_fast/state.json"
+            env = {"HOME": tmp, "PATH": tmp + os.pathsep + os.environ["PATH"], "QWEN4_RELEASE_TAG": tag}
+
+            def deploy():
+                return subprocess.run(["bash", "deploy.sh", "--skip-run"], cwd=root, env=env,
+                                      text=True, capture_output=True, timeout=20)
+
+            # A global state file predating root tracking cannot establish a local binary's origin.
+            state.parent.mkdir()
+            original = json.dumps({"binary_release_tag": tag, "binary_release_repo": "tarnik-ai/Tarnik"})
+            state.write_text(original)
+            result = deploy()
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn(tag, result.stderr)
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(state.read_text(), original)
+            with tarfile.open(asset, "w:gz") as archive:
+                for item in ("qwen4_fast_iq", "qwen4_fast"):
+                    member = tarfile.TarInfo(item)
+                    member.size = 3
+                    archive.addfile(member, io.BytesIO(b"new"))
+            sums.write_text("0" * 64 + f"  {asset.name}\n")
+            result = deploy()
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("SHA-256", result.stderr)
+            self.assertEqual(target.read_bytes(), b"old")
+            self.assertEqual(state.read_text(), original)
+            sums.write_text(hashlib.sha256(asset.read_bytes()).hexdigest() + f"  {asset.name}\n")
+            result = deploy()
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertEqual((root / "qwen4_fast_iq.prev").read_bytes(), b"old")
+            self.assertEqual(json.loads(state.read_text())["binary_release_tag"], tag)
+            for url in (root / "calls").read_text().splitlines():
+                self.assertTrue(url.startswith(f"https://github.com/tarnik-ai/Tarnik/releases/download/{tag}/"), url)
+            env.pop("QWEN4_RELEASE_TAG")
+            asset.unlink()
+            # The installed release is safe for offline reuse in this directory only.
+            self.assertEqual(deploy().returncode, 0)
+            stored = json.loads(state.read_text())
+            stored.update(binary_release_tag="local-source", binary_release_target="qwen4_fast")
+            state.write_text(json.dumps(stored))
+            self.assertNotEqual(deploy().returncode, 0)
+            stored["binary_release_target"] = target.name
+            state.write_text(json.dumps(stored))
+            self.assertEqual(deploy().returncode, 0)
+
     @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell required")
     def test_windows_release_launcher_sync_uses_tag_and_preserves_files(self):
-        # Parse the installer and exercise only its launcher helpers. No GPU probe or download runs.
+        # Only the selected installer helpers run. The network and GPU are never used.
         shell = shutil.which("pwsh") or shutil.which("powershell")
         script = r'''
 $ErrorActionPreference = 'Stop'
@@ -41,7 +178,8 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:QWEN4_TEST_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in @('Publish-LauncherFile', 'Sync-ReleaseLaunchers')) {
+foreach ($name in @('Publish-LauncherFile', 'Sync-ReleaseLaunchers', 'Resolve-LatestRelease', 'Install-ReleaseFiles',
+                    'Backup-AndSwapFile', 'Verify-ReleaseSha256', 'Write-StateBinaryTag', 'Read-StateBinaryTag')) {
     $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (-not $fn) { throw "Missing function $name" }
     . ([scriptblock]::Create($fn.Extent.Text))
@@ -49,6 +187,64 @@ foreach ($name in @('Publish-LauncherFile', 'Sync-ReleaseLaunchers')) {
 $RepoOwner = 'owner'
 $RepoName = 'repo'
 $InstallDir = $env:QWEN4_TEST_ROOT
+$tag = 'v0.5.0-rc.1'
+$script:apiResponse = @{
+    tag_name = $tag
+    prerelease = $true
+    assets = @(
+        @{ name = 'other-windows-arm64.zip'; browser_download_url = 'wrong' }
+        @{ name = 'qwen4_fast-windows-x86_64.zip'; browser_download_url = 'archive' }
+        @{ name = 'SHA256SUMS.txt'; browser_download_url = 'sums' }
+    )
+}
+function Invoke-RestMethod($Uri, $Headers, $TimeoutSec) {
+    $script:api = $Uri
+    return $script:apiResponse
+}
+$release = Resolve-LatestRelease $RepoOwner $RepoName $tag
+if ($release.AssetUrl -ne 'archive' -or $script:api -ne "https://api.github.com/repos/owner/repo/releases/tags/$tag") { throw 'Wrong pinned asset' }
+foreach ($pin in @('', 'v0.5.0-rc.2')) {
+    $refused = $false
+    try { Resolve-LatestRelease $RepoOwner $RepoName $pin } catch { $refused = $true }
+    if (-not $refused) { throw 'Unexpected prerelease accepted' }
+}
+$bin = Join-Path $InstallDir 'qwen4_fast_iq.exe'
+$next = "$bin.new"
+[IO.File]::WriteAllText($bin, 'old')
+[IO.File]::WriteAllText($next, 'new')
+$script:digest = '0' * 64
+function Invoke-WebRequest($Uri, $Headers, $TimeoutSec, [switch]$UseBasicParsing) {
+    return @{ Content = "$script:digest  qwen4_fast-windows-x86_64.zip" }
+}
+$refused = $false
+try { Verify-ReleaseSha256 $release $release.AssetName $next } catch { $refused = $true }
+if (-not $refused -or [IO.File]::ReadAllText($bin) -ne 'old') { throw 'Failed checksum overwrote binary' }
+[IO.File]::WriteAllText($next, 'new')
+$script:digest = (Get-FileHash $next).Hash
+Verify-ReleaseSha256 $release $release.AssetName $next
+Backup-AndSwapFile $next $bin
+if ([IO.File]::ReadAllText($bin) -ne 'new' -or [IO.File]::ReadAllText("$bin.prev") -ne 'old') { throw 'Missing previous binary' }
+$stage = Join-Path $InstallDir 'stage'
+New-Item -ItemType Directory -Path $stage | Out-Null
+$StateFile = Join-Path $InstallDir 'state.json'
+[IO.File]::WriteAllText($StateFile, '{"binary_release_repo":"owner/repo","binary_release_tag":"v1"}')
+if (Read-StateBinaryTag $StateFile) { throw 'Unbound state trusted' }
+foreach ($name in @('qwen4_fast_iq.exe','qwen4_fast.exe','cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
+    [IO.File]::WriteAllText((Join-Path $stage $name), 'release')
+}
+[IO.File]::WriteAllText((Join-Path $stage 'VERSION'), '0.5.0-rc.1')
+Install-ReleaseFiles $stage $tag
+if ((Read-StateBinaryTag $StateFile) -ne $tag -or [IO.File]::ReadAllText("$bin.prev") -ne 'new') { throw 'Wrong release state' }
+$stage = Join-Path $InstallDir 'failed-upgrade'
+New-Item -ItemType Directory -Path $stage | Out-Null
+foreach ($name in @('qwen4_fast_iq.exe','qwen4_fast.exe','cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
+    [IO.File]::WriteAllText((Join-Path $stage $name), 'broken')
+}
+function Write-StateBinaryTag { throw 'simulated state failure' }
+try { Install-ReleaseFiles $stage 'v2'; throw 'Expected swap failure' }
+catch { if ($_.Exception.Message -ne 'simulated state failure') { throw } }
+if ((Read-StateBinaryTag $StateFile) -ne $tag -or [IO.File]::ReadAllText($bin) -ne 'release') { throw 'Upgrade did not roll back' }
+if ([IO.File]::ReadAllText("$bin.prev") -ne 'new') { throw 'Rollback lost previous backup' }
 New-Item -ItemType Directory -Path (Join-Path $InstallDir 'tools') | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $InstallDir 'profiles') | Out-Null
 $dest = Join-Path $InstallDir 'tools/scaffold.py'
