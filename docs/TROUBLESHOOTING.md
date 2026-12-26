@@ -48,6 +48,7 @@ export LD_LIBRARY_PATH="$(~/.qwen4_fast/venv/bin/python -c 'import glob,os,site;
 ```
 
 ### Blackwell (`RTX 50xx` / `RTX PRO 4500`) driver or `--build-from-source` errors
+- The NVFP4 release targets [exact compute capability 12.0](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html) (`sm_120a`). Check the selected device with `nvidia-smi --query-gpu=index,compute_cap --format=csv`. Auto selection prefers NVFP4 at 28,000 MiB or more on 12.0. When a different capability is detected, install matching IQ weights and a compatible IQ binary. For a custom NVFP4 build that matches your GPU, select `--track nvfp4` explicitly or set `--engine-cmd`.
 - Prebuilt `qwen4_fast` (`sm_120a`) requires an **NVIDIA R570+ driver** supporting CUDA 12.8+ (check with `nvidia-smi`).
 - Local compilation with `--build-from-source` requires **CUDA Toolkit 12.8+** (`nvcc --version`).
 

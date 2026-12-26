@@ -1,3 +1,4 @@
+# Tarnik modification: mock both parts of the NVIDIA compute capability.
 import io
 import json
 import os
@@ -25,7 +26,7 @@ class BindValidationTests(unittest.TestCase):
             patch.object(serve.ThreadingHTTPServer, "__init__", side_effect=ReachedBind) as bind,
             patch.object(serve, "load_qwen4_tokenizer") as load_tokenizer,
             patch.object(serve, "EngineWorker") as engine,
-            patch.object(serve, "detect_nvidia_gpu", return_value=(None, 0, 0)),
+            patch.object(serve, "detect_nvidia_gpu", return_value=("", 0, (0, 0))),
         ):
             if bind_host is None:
                 with patch.object(serve.sys, "stderr", new_callable=io.StringIO) as stderr:

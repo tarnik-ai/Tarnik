@@ -1,3 +1,4 @@
+# Tarnik modification: distinguish architecture-specific NVFP4 builds.
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,7 +64,7 @@ class BuildCmdIqModelTests(unittest.TestCase):
         self.trunk = root / "trunk.gguf"
         self.trunk.write_bytes(b"gguf")
 
-    def build(self, track="auto", iq_model=None, gpu=("RTX 5090", 32000, 12), **kw):
+    def build(self, track="auto", iq_model=None, gpu=("RTX 5090", 32000, (12, 0)), **kw):
         with patch.object(serve, "detect_nvidia_gpu", return_value=gpu):
             return serve.build_default_engine_cmd(
                 repo_root=self.repo, models_dir=self.models, track=track,
@@ -100,7 +101,7 @@ class BuildCmdIqModelTests(unittest.TestCase):
         prof = self.repo / "profiles" / "expert_profile_q4ep.bin"
         prof.parent.mkdir(parents=True)
         prof.write_bytes(b"prof")
-        gpu = ("RTX 3090", 24576, 8)
+        gpu = ("RTX 3090", 24576, (8, 6))
         cmd, _ = self.build(track="ud_iq4_xs", iq_model=self.trunk, gpu=gpu)
         self.assertEqual(cmd[cmd.index("--model") + 1], str(self.trunk))
         self.assertEqual(cmd[cmd.index("--kv") + 1], "int8")
@@ -144,6 +145,21 @@ class BuildCmdIqModelTests(unittest.TestCase):
         cmd, desc = self.build()
         self.assertTrue(cmd[0].endswith("qwen4_fast"))
         self.assertIn("nvfp4", desc)
+
+    def test_nvfp4_release_requires_exact_compute_capability(self):
+        iq = self.models / "ud_iq4_xs/qwen4_ud_iq4xs.q4iq"
+        for model in (self.models / "nvfp4/qwen4_gpu.q4b", iq):
+            model.parent.mkdir(parents=True)
+            model.touch()
+        with patch.object(serve.subprocess, "check_output", return_value="0, test, 32000, 12.1"):
+            gpu = serve.detect_nvidia_gpu()
+        self.assertEqual(gpu[2], (12, 1))
+        self.assertIn("ud_iq4_xs", self.build(gpu=gpu)[1])
+        iq.unlink()
+        with self.assertRaisesRegex(ValueError, "sm_120a"):
+            self.build(gpu=gpu)
+        self.assertIn("nvfp4", self.build(track="nvfp4", gpu=gpu)[1])
+        self.assertIn("nvfp4", self.build(gpu=("", 0, (0, 0)))[1])
 
 
 if __name__ == "__main__":

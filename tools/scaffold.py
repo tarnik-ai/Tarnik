@@ -1947,7 +1947,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     if gpu.get("kind") == "metal":
         w_track = "iq3_xxs"
         expected_bins = [repo_root / "qwen4_fast_metal"]
-    elif saved_track == "nvfp4" or (saved_track == "auto" and gpu.get("kind") == "cuda" and gpu.get("cc_major", 0) >= 12 and gpu.get("vram_total_mb", 0) >= 28000):
+    elif saved_track == "nvfp4" or (saved_track == "auto" and gpu.get("kind") == "cuda" and gpu.get("cc_raw") == "12.0" and gpu.get("vram_total_mb", 0) >= 28000):
         w_track = "nvfp4"
         ext = ".exe" if os.name == "nt" else ""
         expected_bins = [repo_root / f"qwen4_fast{ext}", repo_root / f"qwen4_fast_iq{ext}"]

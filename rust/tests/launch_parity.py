@@ -29,8 +29,8 @@ def main(binary):
         probe = root / "nvidia-smi"
         probe.write_text("""#!/bin/sh
 case "$1" in
-  --query-gpu=index,name,*) echo "0, Test Device, $TEST_MEM, $TEST_CC.0" ;;
-  *) echo "0, $TEST_MEM, $TEST_CC.0" ;;
+  --query-gpu=index,name,*) echo "0, Test Device, $TEST_MEM, $TEST_CC" ;;
+  *) echo "0, $TEST_MEM, $TEST_CC" ;;
 esac
 """)
         probe.chmod(0o755)
@@ -49,9 +49,11 @@ esac
         env = dict(HOME=str(root), PATH=str(root) + os.pathsep + os.defpath, QWEN4_API_KEY="private-key")
         checked = 0
         with patch.dict(os.environ, env, clear=True):
-            for mib, markers, mode in itertools.product([0, 8192, 12288, 24576, 32768],
+            devices = [(0, "8.0"), (8192, "8.6"), (12288, "8.6"), (24576, "8.9"),
+                       (32768, "12.0"), (32768, "12.1")]
+            for (mib, capability), markers, mode in itertools.product(devices,
                     [b"", b"GEN_S --prefix-cache-slots"], [[], ["--no-sampling", "--prefix-cache-slots", "0"]]):
-                os.environ.update(TEST_MEM=str(mib), TEST_CC="12" if mib == 32768 else "8")
+                os.environ.update(TEST_MEM=str(mib), TEST_CC=capability)
                 for name in ("qwen4_fast", "qwen4_fast_iq", "qwen4_fast_metal"):
                     (root / name).write_bytes(markers)
                 for target in targets:
@@ -60,7 +62,7 @@ esac
                     cmd = subprocess.run([binary, *flags], cwd=root, capture_output=True, text=True, timeout=10)
                     assert cmd.returncode == 0 and "private" not in cmd.stdout + cmd.stderr, cmd.stderr
                     actual = json.loads(cmd.stdout)
-                    assert actual == expected, (mib, markers, flags, actual, expected)
+                    assert actual == expected, (mib, capability, markers, flags, actual, expected)
                     checked += 1
         print(f"{checked} launch previews matched")
         env.update(CUDA_VISIBLE_DEVICES="")

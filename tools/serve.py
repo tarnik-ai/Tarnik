@@ -503,8 +503,8 @@ def probe_gpu_memory() -> Dict[str, Any]:
         return {}
 
 
-def detect_nvidia_gpu() -> Tuple[str, int, int]:
-    """Return (gpu_name, vram_mb, sm_major) respecting CUDA_VISIBLE_DEVICES (or highest-VRAM GPU)."""
+def detect_nvidia_gpu() -> Tuple[str, int, Tuple[int, int]]:
+    """Return name, VRAM in MiB and (major, minor) for the selected GPU."""
     try:
         lines = subprocess.check_output(
             [
@@ -520,22 +520,23 @@ def detect_nvidia_gpu() -> Tuple[str, int, int]:
         for ln in lines:
             parts = [p.strip() for p in ln.split(",")]
             if len(parts) >= 4:
-                gpus.append((parts[0], parts[1], int(float(parts[2])), int(parts[3].split(".")[0])))
+                major, minor = parts[3].split(".")
+                gpus.append((parts[0], parts[1], int(float(parts[2])), (int(major), int(minor))))
         if not gpus:
-            return "", 0, 0
+            return "", 0, (0, 0)
         cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if cvd and cvd not in ("all", "-1"):
             first_id = cvd.split(",")[0].strip()
             for idx, name, vram, cc in gpus:
                 if idx == first_id:
                     return name, vram, cc
-        # Pick highest-VRAM GPU (preferring newer SM on tie)
-        best = max(gpus, key=lambda g: (g[2], g[3]))
+        # Preserve the existing tie-break by major compute capability.
+        best = max(gpus, key=lambda g: (g[2], g[3][0]))
         if not cvd and len(gpus) > 1 and best[0] != "0":
             os.environ["CUDA_VISIBLE_DEVICES"] = best[0]
         return best[1], best[2], best[3]
     except Exception:
-        return "", 0, 0
+        return "", 0, (0, 0)
 
 
 def detect_apple_silicon() -> Tuple[str, int]:
@@ -651,7 +652,7 @@ def build_default_engine_cmd(
         desc = f"metal iq3_xxs (kv={kv}, max_seq={seq}, chip={chip} {mem_gb} GB)"
         return cmd, desc
 
-    gpu_name, vram_mb, cc_major = detect_nvidia_gpu()
+    gpu_name, vram_mb, cc = detect_nvidia_gpu()
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
     iq_bin = _exe(repo_root / "qwen4_fast_iq")
 
@@ -666,7 +667,7 @@ def build_default_engine_cmd(
         nvfp4_weights = models_dir / "nvfp4" / "qwen4_gpu.q4b"
         ud_iq4_weights = models_dir / "ud_iq4_xs" / "qwen4_ud_iq4xs.q4iq"
         iq_weights = models_dir / "iq3_xxs" / "qwen4_iq.q4iq"
-        if cc_major >= 12 and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
+        if cc == (12, 0) and vram_mb >= 28000 and nvfp4_bin.exists() and nvfp4_weights.exists():
             track = "nvfp4"
         elif vram_mb >= 22000 and iq_bin.exists() and ud_iq4_weights.exists():
             track = "ud_iq4_xs"
@@ -675,6 +676,9 @@ def build_default_engine_cmd(
         elif iq_bin.exists() and ud_iq4_weights.exists():
             track = "ud_iq4_xs"
         elif nvfp4_bin.exists() and nvfp4_weights.exists():
+            if cc not in ((0, 0), (12, 0)):
+                raise ValueError("The NVFP4 release targets sm_120a (compute capability 12.0). "
+                                 "Install IQ weights or use --track nvfp4 with a compatible custom build.")
             track = "nvfp4"
         else:
             track = "ud_iq4_xs" if vram_mb >= 22000 else "iq3_xxs"
@@ -5030,8 +5034,8 @@ def _main(cleanup: ExitStack) -> None:
         else:
             cand_tracks = ["iq3_xxs"]
             if sys.platform != "darwin":
-                _, vm, cm = detect_nvidia_gpu()
-                if cm >= 12 and vm >= 28000:
+                _, vm, cc = detect_nvidia_gpu()
+                if cc == (12, 0) and vm >= 28000:
                     cand_tracks = ["nvfp4", "ud_iq4_xs", "iq3_xxs"]
                 elif vm >= 22000:
                     cand_tracks = ["ud_iq4_xs", "iq3_xxs"]

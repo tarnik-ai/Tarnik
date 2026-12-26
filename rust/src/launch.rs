@@ -202,6 +202,7 @@ impl Args {
         let custom = self.engine_cmd.is_some();
         let metal = self.track == "metal" || cfg!(target_os = "macos") && !custom;
         let mut track = if metal { "metal" } else { &self.track[..] };
+        let prefer_nvfp4 = gpu.compute == (12, 0) && gpu.mib >= 28000;
         let models = self.models_dir.clone().unwrap_or_else(|| {
             let local = root.join("models");
             let Some(home) = std::env::home_dir() else {
@@ -213,9 +214,7 @@ impl Args {
                 home.join("qwen4_fast/models"),
             ];
             let priority: &[&str] = match track {
-                "auto" if gpu.compute >= 12 && gpu.mib >= 28000 => {
-                    &["nvfp4", "ud_iq4_xs", "iq3_xxs"]
-                }
+                "auto" if prefer_nvfp4 => &["nvfp4", "ud_iq4_xs", "iq3_xxs"],
                 "auto" if gpu.mib >= 22000 => &["ud_iq4_xs", "iq3_xxs"],
                 "auto" | "metal" => &["iq3_xxs"],
                 other => &[other],
@@ -293,7 +292,7 @@ impl Args {
             if track == "auto" {
                 let has_nv = nv.is_file() && blackwell.is_file();
                 let has_ud = iq.is_file() && ud.is_file();
-                track = if gpu.compute >= 12 && gpu.mib >= 28000 && has_nv {
+                track = if prefer_nvfp4 && has_nv {
                     "nvfp4"
                 } else if gpu.mib >= 22000 && has_ud {
                     "ud_iq4_xs"
@@ -302,6 +301,9 @@ impl Args {
                 } else if has_ud {
                     "ud_iq4_xs"
                 } else if has_nv {
+                    if !matches!(gpu.compute, (0, 0) | (12, 0)) {
+                        return Err("The NVFP4 release targets sm_120a (compute capability 12.0). Install IQ weights or use --track nvfp4 with a compatible custom build.".into());
+                    }
                     "nvfp4"
                 } else if gpu.mib >= 22000 {
                     "ud_iq4_xs"
@@ -478,6 +480,44 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn nvfp4_release_requires_exact_compute_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        let mut args = Args::try_parse_from([
+            "server",
+            "--engine-dir",
+            path,
+            "--tokenizer",
+            path,
+            "--models-dir",
+            path,
+        ])
+        .unwrap();
+        for name in ["qwen4_fast", "qwen4_fast_iq"] {
+            std::fs::write(exe(root, name), b"").unwrap();
+        }
+        let iq = root.join("ud_iq4_xs/qwen4_ud_iq4xs.q4iq");
+        for model in [root.join("nvfp4/qwen4_gpu.q4b"), iq.clone()] {
+            std::fs::create_dir(model.parent().unwrap()).unwrap();
+            std::fs::write(model, b"").unwrap();
+        }
+        let gpu = |compute| Device {
+            compute,
+            mib: 32000,
+            ..Device::default()
+        };
+        assert_eq!(args.resolve_for(gpu((12, 0))).unwrap().track, "nvfp4");
+        assert_eq!(args.resolve_for(gpu((12, 1))).unwrap().track, "ud_iq4_xs");
+        std::fs::remove_file(iq).unwrap();
+        assert!(matches!(args.resolve_for(gpu((12, 1))), Err(e) if e.contains("sm_120a")));
+        assert_eq!(args.resolve_for(Device::default()).unwrap().track, "nvfp4");
+        args.track = "nvfp4".into();
+        assert_eq!(args.resolve_for(gpu((12, 1))).unwrap().track, "nvfp4");
+    }
 
     #[test]
     fn opaque_preview_and_iq_options() {

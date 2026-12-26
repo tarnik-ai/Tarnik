@@ -325,7 +325,7 @@ if ($VramMb -lt 11000) {
     Write-Host "  8 GB GPU tier detected ($VramMb MiB): hot-VRAM/cold-UVA IQ3_XXS + 32K INT8 KV (32 GB+ system RAM recommended)." -ForegroundColor Yellow
 }
 
-if ($CcMajor -ge 12 -and $VramMb -ge 28000) {
+if ($CcRaw -eq "12.0" -and $VramMb -ge 28000) {
     $Track = "nvfp4"
     $BinName = "qwen4_fast.exe"
     $ExtraServeArgs = "--track nvfp4 --fp6"

@@ -6,7 +6,7 @@ use tokio::{process::Command, time::timeout};
 pub struct Device {
     pub(crate) index: Option<String>,
     pub mib: u32,
-    pub(crate) compute: u32,
+    pub(crate) compute: (u32, u32),
     pub name: String,
     pub used: Option<u32>,
     pub util: Option<u32>,
@@ -35,10 +35,12 @@ fn select_gpu(csv: &str, visible: &str) -> Device {
         .filter_map(|line| {
             let mut fields = line.split(',').map(str::trim);
             let id = fields.next()?;
+            let mib = fields.next()?.parse().ok()?;
+            let (major, minor) = fields.next()?.split_once('.')?;
             let gpu = Device {
                 index: None,
-                mib: fields.next()?.parse().ok()?,
-                compute: fields.next()?.split('.').next()?.parse().ok()?,
+                mib,
+                compute: (major.parse().ok()?, minor.parse().ok()?),
                 name: fields.next().unwrap_or_default().into(),
                 used: fields.next().and_then(|s| s.parse().ok()),
                 util: fields.next().and_then(|s| s.parse().ok()),
@@ -54,7 +56,7 @@ fn select_gpu(csv: &str, visible: &str) -> Device {
             .iter()
             .enumerate()
             .rev()
-            .max_by_key(|(_, (_, d))| (d.mib, d.compute))
+            .max_by_key(|(_, (_, d))| (d.mib, d.compute.0))
             .map(|(i, _)| i)
     }) else {
         return Device::default();
@@ -126,7 +128,7 @@ mod tests {
     fn visibility_and_worker_selection() {
         let csv = "0, 11000, 8.6, A, 512, 45, 50\n1, 32000, 12.0, B, 1234, N/A, N/A";
         let gpu = select_gpu(csv, "0,1");
-        assert_eq!((gpu.index, gpu.mib, gpu.compute), (None, 11000, 8));
+        assert_eq!((gpu.index, gpu.mib, gpu.compute), (None, 11000, (8, 6)));
         assert_eq!(
             (gpu.used, gpu.util, gpu.temperature),
             (Some(512), Some(45), Some(50))

@@ -270,7 +270,7 @@ PY
     echo "  8 GB GPU tier detected (${VRAM_MB} MiB): hot-VRAM/cold-UVA IQ3_XXS with 32K INT8 KV (32 GB+ system RAM recommended)."
   fi
   if [[ "$TRACK" == "auto" ]]; then
-    if (( CC_MAJOR >= 12 && VRAM_MB >= 28000 )); then
+    if [[ "$CC_RAW" == "12.0" ]] && (( VRAM_MB >= 28000 )); then
       TRACK="nvfp4"
     elif (( VRAM_MB >= 22000 )); then
       TRACK="ud_iq4_xs"

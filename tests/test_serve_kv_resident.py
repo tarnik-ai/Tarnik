@@ -27,7 +27,7 @@ class KvResidentTests(unittest.TestCase):
     def build(self, **kw):
         kw.setdefault("track", "iq3_xxs")
         kw.setdefault("kv_mode", "int8")
-        with patch.object(serve, "detect_nvidia_gpu", return_value=("RTX 3090", 24576, 8)):
+        with patch.object(serve, "detect_nvidia_gpu", return_value=("RTX 3090", 24576, (8, 6))):
             return serve.build_default_engine_cmd(repo_root=self.repo, models_dir=self.models,
                 prec_flag="--fp6", max_seq=65536, expert_profile=None, **kw)
 
@@ -77,7 +77,7 @@ class KvResidentTests(unittest.TestCase):
                 "--api-key", "secret", "--models-dir", str(self.models), "--track", "iq3_xxs",
                 "--pf-chunk", "8192", "--prefix-cache-slots", "3"]
         with patch.object(serve, "__file__", str(self.repo / "tools" / "serve.py")), \
-                patch.object(sys, "platform", "linux"), patch.object(serve, "detect_nvidia_gpu", return_value=("", 0, 0)), \
+                patch.object(sys, "platform", "linux"), patch.object(serve, "detect_nvidia_gpu", return_value=("", 0, (0, 0))), \
                 patch.dict(os.environ, QWEN4_VRAM_RESERVE_MB="128"), \
                 patch.object(sys, "stdout", io.StringIO()) as out, patch.object(sys, "stderr", io.StringIO()) as err, \
                 patch.object(serve.ThreadingHTTPServer, "__init__", return_value=None) as http, \
