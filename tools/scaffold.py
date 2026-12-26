@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Tarnik modifications: verified Community updates, portable CLI and Windows process checks.
+# Tarnik modifications: verified Community updates, portable CLI, Rust preview and Windows process checks.
 """
 Interactive CLI harness launcher, Day-2 daemon manager (`qwen4`), phone QR helper,
 and project scaffolder for qwen4_fast.
@@ -2441,6 +2441,31 @@ def install_qwen4_cli_shim(repo_root: Path, py_bin: str) -> Path:
     return shim
 
 
+def _serve_rust(repo_root: Path, argv: List[str]) -> None:
+    rust = repo_root / "rust"
+    server = rust / "target" / "release" / ("tarnik-server.exe" if os.name == "nt" else "tarnik-server")
+    # Match serve.py's checkout-relative default for the engine and profiles.
+    if not any(arg == "--engine-dir" or arg.startswith("--engine-dir=") for arg in argv):
+        argv = ["--engine-dir", str(repo_root), *argv]
+    cmd = [str(server), *argv]
+    try:
+        if os.name == "posix":
+            return os.execv(cmd[0], cmd)
+        child = subprocess.Popen(cmd)
+    except OSError as exc:
+        raise ConfigError(
+            f"Cannot start {server} ({exc.strerror or exc}).\n"
+            "From the Tarnik source root, build the executable and place it at the path above.\n"
+            "  cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server\n"
+            "Run qwen4 serve without --rust to use Python."
+        ) from exc
+    # Windows delivers Ctrl+C to both processes sharing the console. Let Rust drain the worker.
+    try:
+        sys.exit(child.wait())
+    except KeyboardInterrupt:
+        sys.exit(child.wait())
+
+
 def main() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure") and stream.encoding != "utf-8":
@@ -2455,6 +2480,8 @@ def main() -> None:
         sub = argv[0].lower()
         rest = argv[1:]
         if sub == "serve":
+            if rest[:1] == ["--rust"]:
+                return _serve_rust(repo_root, rest[1:])
             script = str(repo_root / "tools" / "serve.py")
             if os.name == "posix":
                 # Keep the PID and the exact script identity checked by "qwen4 stop".
@@ -2500,7 +2527,9 @@ def main() -> None:
             "  qwen4                         Launch interactive picker (OpenCode / Browser Chat / API)\n"
             "  qwen4 opencode                Start/reuse daemon and launch OpenCode\n"
             "  qwen4 chat                    Start/reuse daemon and open Browser Chat UI\n"
-            "  qwen4 serve [options]         Run in the foreground (qwen4 serve --help)\n"
+            "  qwen4 serve [options]         Run Python in the foreground (qwen4 serve --help)\n"
+            "  qwen4 serve --rust [options]  Run the local Rust preview (qwen4 serve --rust --help)\n"
+            "                                --engine-dir defaults to this launcher's project root\n"
             "  qwen4 --phone                 Expose over Tailscale/LAN with Bearer token + QR code\n"
             "  qwen4 connect <tool> [opts]   Preview/write/smoke-check client configs\n"
             "                                (opencode, claude, codex, pi, hermes, openclaude, cline)\n"

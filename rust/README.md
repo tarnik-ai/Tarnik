@@ -2,7 +2,7 @@
 
 This opt-in foreground server speaks the [native worker protocol](../docs/native-stdin.md).
 By default it reuses one local engine, a local Qwen tokenizer and the bundled chat UI.
-The standard installer, `qwen4 serve` and daemon still use the Python reference.
+The standard installer and daemon still use the Python reference.
 The [optional Linux Rust Host](host/README.md) can be tested separately with
 either frontend. The Rust server does not require this engine build.
 Use a separate loopback port for comparisons. The Rust executable needs no Python interpreter.
@@ -39,6 +39,18 @@ server should own the worker and its GPU memory at a time.
 
 ```sh
 "$server" --engine-dir . --models-dir ./models --track iq3_xxs --port 18080
+```
+
+If the `qwen4` launcher points to this checkout, `qwen4 serve --rust`
+starts the same release executable, with `--engine-dir` set to the launcher's
+project root unless overridden. Place `--rust` first after `serve`. A script-only
+installation needs a separately built `rust/target/release/tarnik-server`
+(`.exe` on Windows) under that root. The launcher reports the expected path
+if the executable is missing. This is a foreground command, outside daemon
+management. Omit `--rust` for the original Python command.
+
+```sh
+qwen4 serve --rust --models-dir ./models --track iq3_xxs --dry-run --json
 ```
 
 Use Ctrl+C to stop. To roll back, start the same native engine through

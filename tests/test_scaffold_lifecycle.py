@@ -1,4 +1,4 @@
-# Tarnik modifications: check foreground serving, Windows JSON, consoles and shim paths.
+# Tarnik modifications: check Python and Rust foreground serving, Windows JSON, consoles and shim paths.
 """Verify launcher state and ownership with mocked daemon I/O."""
 import contextlib
 import io
@@ -18,13 +18,53 @@ from tools import scaffold
 class ForegroundTests(unittest.TestCase):
     def test_serve_delegates_help_and_errors_to_the_server(self):
         tools = Path(scaffold.__file__).parent
-        for args, code in ((["--help"], 0), (["--port", "bad value"], 2)):
+        for args, code in ((["--help"], 0), (["--port", "bad value"], 2), (["--dry-run", "--rust"], 2)):
             with self.subTest(args=args):
                 direct = subprocess.run([sys.executable, tools / "serve.py", *args], capture_output=True, timeout=15)
                 cli = subprocess.run([sys.executable, tools / "scaffold.py", "serve", *args], capture_output=True, timeout=15)
                 self.assertEqual(cli.returncode, code, cli.stderr)
                 self.assertEqual(cli.stdout, direct.stdout)
                 self.assertEqual(cli.stderr, direct.stderr)
+
+    def test_rust_serve_execs_local_release_and_preserves_arguments(self):
+        root = Path(scaffold.__file__).resolve().parents[1]
+        server = str(root / "rust" / "target" / "release" / "tarnik-server")
+        flags = ["--engine-cmd", 'worker "my path" --engine-dir ignored', "--dry-run", "--json"]
+        for override in ([], ["--engine-dir", "my engines"], ["--engine-dir=my engines"]):
+            argv = ["qwen4", "serve", "--rust", *flags, *override]
+            with self.subTest(override=override), patch.object(sys, "argv", argv), \
+                    patch.object(scaffold, "os") as system:
+                system.name = "posix"
+                system.execv.side_effect = SystemExit(0)
+                with self.assertRaises(SystemExit):
+                    scaffold.main()
+                default = [] if override else ["--engine-dir", str(root)]
+                system.execv.assert_called_once_with(server, [server, *default, *flags, *override])
+
+    def test_rust_serve_start_error_explains_build_and_rollback(self):
+        with patch.object(sys, "argv", ["qwen4", "serve", "--rust", "--api-key", "private"]), \
+                patch.object(scaffold, "os") as system:
+            system.name = "posix"
+            system.execv.side_effect = PermissionError("not executable")
+            with self.assertRaises(scaffold.ConfigError) as err:
+                scaffold.main()
+            message = str(err.exception)
+            for detail in ("not executable", "cargo build --manifest-path rust/Cargo.toml",
+                           "tarnik-server", "without --rust"):
+                self.assertIn(detail, message)
+            self.assertNotIn("private", message)
+
+    def test_windows_rust_serve_waits_for_shared_console_shutdown(self):
+        root = Path(scaffold.__file__).resolve().parents[1]
+        server = str(root / "rust" / "target" / "release" / "tarnik-server.exe")
+        with patch.object(sys, "argv", ["qwen4", "serve", "--rust", "--port", "18080"]), \
+                patch.object(scaffold, "os") as system, patch.object(subprocess, "Popen") as spawn:
+            system.name = "nt"
+            spawn.return_value.wait.side_effect = [KeyboardInterrupt, 17]
+            with self.assertRaises(SystemExit) as exit:
+                scaffold.main()
+            spawn.assert_called_once_with([server, "--engine-dir", str(root), "--port", "18080"])
+            self.assertEqual(exit.exception.code, 17)
 
 
 class LauncherTests(unittest.TestCase):
