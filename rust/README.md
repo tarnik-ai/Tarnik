@@ -7,6 +7,10 @@ The [optional Linux Rust Host](host/README.md) can be tested separately with
 either frontend. The Rust server does not require this engine build.
 Use a separate loopback port for comparisons. The Rust executable needs no Python interpreter.
 
+Two standalone CPU libraries provide [EXLR8 v4 expert and model math](exlr8/README.md)
+and [Tekken v15 text encoding](tekken/README.md). They carry no weights or
+vocabularies. Neither changes the served model or the native worker protocol.
+
 ## Build and preview
 
 Run from the repository root with Rust 2024, Cargo and a C toolchain. The reference

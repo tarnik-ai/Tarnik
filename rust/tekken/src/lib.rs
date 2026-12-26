@@ -1,6 +1,8 @@
 //! CPU-only Tekken v15 tokenizer. Text never activates a message marker.
 #![forbid(unsafe_code)]
 
+pub mod chat;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use fancy_regex::Regex;
 use serde::Deserialize;
@@ -32,6 +34,8 @@ struct Document<'a> {
     #[serde(borrow)]
     vocab: Vec<Entry<'a>>,
     special_tokens: Vec<SpecialToken>,
+    #[serde(default)]
+    model_settings_builder: serde_json::Value,
 }
 
 #[derive(Deserialize, Debug)]
@@ -53,6 +57,7 @@ pub struct Tekken {
     pattern: Regex,
     model: BPE,
     specials: Vec<SpecialToken>,
+    nano_chat: bool,
 }
 
 fn invalid(msg: impl Into<String>) -> Error {
@@ -72,6 +77,7 @@ impl Tekken {
             config,
             vocab,
             special_tokens,
+            model_settings_builder,
         } = serde_json::from_slice(json)?;
         let offset = special_tokens.len();
         if config.version != "v15"
@@ -133,6 +139,7 @@ impl Tekken {
             pattern,
             model,
             specials: special_tokens,
+            nano_chat: chat::supports_settings(&model_settings_builder),
         })
     }
 

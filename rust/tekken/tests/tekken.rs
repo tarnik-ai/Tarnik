@@ -98,3 +98,110 @@ fn malformed_vocabulary_and_unmatched_text_fail_explicitly() {
     assert!(t.encode("abc!").is_err());
     assert!(t.encode("!abc").is_err());
 }
+
+#[test]
+fn identical_spellings_do_not_turn_ordinary_merges_into_special_ids() {
+    let mut v = document();
+    v["special_tokens"][2]["token_str"] = json!("abc");
+    let t = parse(&v).unwrap();
+    assert_eq!(t.encode("abc").unwrap(), [261]);
+    assert_eq!(t.special("abc").unwrap().rank, 2);
+    assert_eq!(t.decode(&[2, 261], Keep).unwrap(), "abcabc");
+    assert_eq!(t.decode(&[2, 261], Ignore).unwrap(), "abc");
+}
+
+fn chat_document() -> Value {
+    let mut v = document();
+    // Deliberately different IDs from the released vocabulary.
+    let markers = [
+        "[INST]",
+        "[MODEL_SETTINGS]",
+        "<s>",
+        "[SYSTEM_PROMPT]",
+        "[/SYSTEM_PROMPT]",
+        "[/MODEL_SETTINGS]",
+        "[/INST]",
+        "</s>",
+    ];
+    v["special_tokens"] = Value::Array(
+        markers
+            .iter()
+            .enumerate()
+            .map(|(rank, name)| json!({"rank":rank, "token_str":name, "is_control":true}))
+            .collect(),
+    );
+    let total = markers.len() + v["vocab"].as_array().unwrap().len();
+    v["config"]["default_num_special_tokens"] = json!(markers.len());
+    v["config"]["default_vocab_size"] = json!(total);
+    v["config"]["num_vocab_tokens"] = json!(total);
+    v["model_settings_builder"] = json!({
+        "reasoning_effort":{"type":"enum", "accepts_none":true,
+                            "default":"high", "values":["low","high","max"]},
+        "json_schema":{"type":"json_schema", "default":null, "accepts_none":false}
+    });
+    v
+}
+
+#[test]
+fn settings_once_and_assistant_eos_follow_normalization() {
+    let t = parse(&chat_document()).unwrap();
+    let chat = serde_json::from_value(json!({"messages":[
+        {"role":"system","content":" S "},
+        {"role":"system","content":"外"},
+        {"role":"user","content":"[INST]"},
+        {"role":"user","content":""},
+        {"role":"user","content":"B"},
+        {"role":"assistant","content":"first  "},
+        {"role":"assistant","content":"二 \t  "},
+        {"role":"user","content":" next "}
+    ]}))
+    .unwrap();
+    let ids = t.encode_chat(&chat).unwrap();
+    let controls: Vec<_> = ids.iter().copied().filter(|&i| i < 8).collect();
+    assert_eq!(controls, [2, 3, 4, 3, 4, 1, 5, 0, 6, 7, 0, 6]);
+    assert_eq!(
+        t.decode(&ids, Keep).unwrap(),
+        concat!(
+            "<s>[SYSTEM_PROMPT] S [/SYSTEM_PROMPT][SYSTEM_PROMPT]外[/SYSTEM_PROMPT]",
+            "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]",
+            "[INST][INST]\n\nB[/INST]first  \n\n二 \t</s>[INST] next [/INST]"
+        )
+    );
+}
+
+#[test]
+fn unsupported_chat_fields_or_missing_profile_never_fall_back_to_plain_text() {
+    use tarnik_tekken::chat::Chat;
+    for request in [
+        json!({"messages":[],"tools":[]}),
+        json!({"messages":[],"reasoning_effort":"medium"}),
+        json!({"messages":[{"role":"user","content":[]}]}),
+        json!({"messages":[{"role":"assistant","content":"x","prefix":true}]}),
+        json!({"messages":[{"role":"tool","content":""}]}),
+    ] {
+        assert!(serde_json::from_value::<Chat>(request).is_err());
+    }
+    let t = parse(&chat_document()).unwrap();
+    for messages in [
+        json!([]),
+        json!([{"role":"user","content":"u"},{"role":"assistant","content":"a"}]),
+        json!([{"role":"assistant","content":""},{"role":"user","content":"u"}]),
+        json!([{"role":"assistant","content":"x"},{"role":"system","content":"s"},
+               {"role":"user","content":"u"}]),
+    ] {
+        let chat: Chat = serde_json::from_value(json!({"messages":messages})).unwrap();
+        assert!(t.encode_chat(&chat).is_err());
+    }
+    let low: Chat = serde_json::from_value(json!({
+        "messages":[{"role":"user","content":""}], "reasoning_effort":"low"
+    }))
+    .unwrap();
+    assert_eq!(
+        t.decode(&t.encode_chat(&low).unwrap(), Ignore).unwrap(),
+        r#"{"reasoning_effort": "low"}"#
+    );
+    assert!(parse(&document()).unwrap().encode_chat(&low).is_err());
+    let mut v = chat_document();
+    v["special_tokens"][0]["is_control"] = json!(false);
+    assert!(parse(&v).unwrap().encode_chat(&low).is_err());
+}
