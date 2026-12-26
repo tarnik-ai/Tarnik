@@ -47,6 +47,12 @@ else
     name=qwen4_fast_iq
 fi
 
+# CUDA 13 also emits a generic PTX target for -arch=sm_120a. Block-scaled
+# MMA needs the architecture-specific target used by the release build.
+codegen="-arch=$arch"
+if [[ $arch == sm_120a ]]; then
+    codegen="-gencode=arch=compute_120a,code=sm_120a"
+fi
 version=$(bash tools/build_version.sh)
 host_libs=()
 if (( rust_host )); then
@@ -65,6 +71,6 @@ fi
 echo "[build] $src -> $out (arch=$arch)"
 echo "[build] version=$version"
 "$NVCC" -ccbin "$CCBIN" -O3 -std=c++17 --use_fast_math -Icsrc \
-    -arch="$arch" -DQWEN4_BUILD_VERSION="\"$version\"" \
+    "$codegen" -DQWEN4_BUILD_VERSION="\"$version\"" \
     "${extra[@]}" "$src" -o "$out" "$lib" "${host_libs[@]}"
 echo "[build] done: $out"

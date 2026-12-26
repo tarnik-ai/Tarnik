@@ -18,12 +18,14 @@ class BuildVersionTest(unittest.TestCase):
             shutil.copy(root / "VERSION", tree)
             env = dict(os.environ, NVCC="echo", QWEN4_FORK_OWNER="example")
             env.pop("GITHUB_SHA", None)
+            env.pop("ARCH", None)
             version = (tree / "VERSION").read_text().strip()
             for args in ([], ["--blackwell"]):
                 out = subprocess.check_output(
                     ["bash", "tools/build_iq.sh", *args], cwd=tree, env=env, text=True)
                 self.assertIn(f'-DQWEN4_BUILD_VERSION="example-{version}-source"', out)
                 self.assertNotIn("TARNIK_RUST_HOST", out)
+                self.assertIn("-gencode=arch=compute_120a,code=sm_120a" if args else "-arch=sm_86", out)
             cargo = tree / "cargo"
             cargo.write_text('#!/bin/sh\necho "cargo $*"\n')
             cargo.chmod(0o700)

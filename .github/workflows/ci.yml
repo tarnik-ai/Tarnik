@@ -1,4 +1,4 @@
-# Tarnik modifications: verify version scripts and native cancellation on CPU.
+# Tarnik modifications: test version scripts and cancellation, target Blackwell MMA explicitly.
 name: CI
 
 on:
@@ -219,7 +219,7 @@ jobs:
         shell: bash
         run: |
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_86 csrc/engine_iq.cu -lcublas -o iq
-          nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_120a -Xcompiler -fopenmp csrc/engine.cu -lcublasLt -o blackwell
+          nvcc -O3 -std=c++17 --use_fast_math -Icsrc -gencode=arch=compute_120a,code=sm_120a -Xcompiler -fopenmp csrc/engine.cu -lcublasLt -o blackwell
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch=sm_86 tests/test_moe_t1.cu -o check_moe
           for binary in iq blackwell; do
             cuobjdump --dump-resource-usage "$binary" > "$binary.resources"
