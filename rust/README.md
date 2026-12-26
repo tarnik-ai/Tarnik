@@ -103,7 +103,12 @@ on the next launch to return to Python.
   still receive just the changed suffix through the native delta protocol.
 * `--engine-cmd` supplies the worker argv directly. It bypasses built-in model
   selection and stays hidden in previews. Use `--tokenizer DIR` for its local
-  tokenizer. The Rust server logs to stderr and leaves file logging to the caller.
+  tokenizer. Foreground diagnostics go to stderr by default. Use
+  `--log-file PATH` to append a copy, including raw worker stderr.
+  The worker may print local paths or other sensitive information.
+  Keep logs private. `--no-log-file`, an empty path or a dry run disables
+  the mirror. If the file cannot be opened or written, the service continues
+  with stderr.
 * An explicit POST to `/v1/search` or `/search` sends the query to DuckDuckGo's
   HTTPS HTML endpoint. It uses one provider, no redirects and no proxy.
   The offline suite verifies request validation and synthetic HTML responses.

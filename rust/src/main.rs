@@ -20,6 +20,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tarnik_server::{
     device::Device,
+    diagnostics,
     engine::{EngineError, Worker},
     generate::{Input, Runtime, Sender, Tokens, nano::Nano},
     launch::{Args, Launch},
@@ -604,7 +605,9 @@ fn open_chat(mut address: SocketAddr) {
             }
         }
     }
-    eprintln!("[serve] cannot open chat automatically, visit {url}");
+    diagnostics::line(format_args!(
+        "[serve] cannot open chat automatically, visit {url}"
+    ));
 }
 
 async fn serve(args: Args) -> Result<(), String> {
@@ -710,10 +713,10 @@ async fn serve(args: Args) -> Result<(), String> {
         // A desktop opener may block until the browser closes.
         std::thread::spawn(move || open_chat(address));
     }
-    eprintln!(
+    diagnostics::line(format_args!(
         "[serve] Tarnik listening on http://{address} ({})",
         app.version
-    );
+    ));
     let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -739,8 +742,18 @@ async fn serve(args: Args) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() {
-    if let Err(e) = serve(Args::parse()).await {
-        eprintln!("Tarnik: {e}");
+    let args = Args::parse();
+    if !args.dry_run
+        && !args.no_log_file
+        && !args.log_file.is_empty()
+        && let Err(e) = diagnostics::open(args.log_file.as_ref())
+    {
+        diagnostics::line(format_args!(
+            "[serve] cannot open log file, using stderr only ({e})"
+        ));
+    }
+    if let Err(e) = serve(args).await {
+        diagnostics::line(format_args!("Tarnik: {e}"));
         std::process::exit(1);
     }
 }

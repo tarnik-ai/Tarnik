@@ -511,10 +511,10 @@ impl Runtime<'_> {
             || (!decoder.eos && report.stop.is_none() && report.completion >= room);
         let [bad, literal, unknown] = decoder.warnings;
         if bad + literal + unknown != 0 {
-            eprintln!(
+            crate::diagnostics::line(format_args!(
                 "[gen] id={} tool_parse_failed={bad} tc_text_no_tools={literal} tc_undeclared_fn={unknown}",
                 decoder.reply.id
-            );
+            ));
         }
         if opts.api == Api::Responses {
             report.stop_reason = if decoder.eos {

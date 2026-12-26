@@ -112,6 +112,7 @@ fn csv(line: &mut String, ids: &[u32]) {
 struct Process {
     child: Child,
     stdout: BufReader<ChildStdout>,
+    stderr: Option<tokio::task::JoinHandle<()>>,
     #[cfg(target_os = "linux")]
     cancel: io::PipeWriter,
 }
@@ -171,6 +172,18 @@ impl Process {
 
     async fn kill(&mut self) {
         let _ = self.child.kill().await;
+        self.drain().await;
+    }
+
+    async fn drain(&mut self) {
+        // A helper process can hold the inherited pipe open after the worker exits.
+        if let Some(mut task) = self.stderr.take()
+            && timeout(Duration::from_millis(500), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+        }
     }
 }
 
@@ -242,12 +255,23 @@ impl Worker {
             .stdout(Stdio::piped())
             .env_remove("QWEN4_API_KEY")
             .env_remove("QWEN4_CANCEL_FD");
+        if crate::diagnostics::enabled() {
+            cmd.stderr(Stdio::piped());
+        }
         #[cfg(target_os = "linux")]
         let cancel = cancel_pipe(&mut cmd)?;
         let mut child = cmd.spawn()?;
         drop(cmd);
         let mut process = Process {
             stdout: BufReader::new(child.stdout.take().expect("piped stdout")),
+            stderr: child.stderr.take().map(|mut stream| {
+                tokio::spawn(async move {
+                    let mut bytes = [0; 8192];
+                    while let Ok(n @ 1..) = stream.read(&mut bytes).await {
+                        crate::diagnostics::write(&bytes[..n]);
+                    }
+                })
+            }),
             child,
             #[cfg(target_os = "linux")]
             cancel,
@@ -289,6 +313,8 @@ impl Worker {
             };
             if !matches!(timeout(Duration::from_secs(5), quit).await, Ok(Ok(_))) {
                 p.kill().await;
+            } else {
+                p.drain().await;
             }
         }
     }
@@ -449,6 +475,7 @@ impl Worker {
             if let Some(p) = &mut self.process
                 && p.child.try_wait()?.is_some()
             {
+                p.drain().await;
                 self.process = None;
             }
             if self.process.is_none() {

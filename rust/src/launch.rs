@@ -17,6 +17,12 @@ pub struct Args {
     /// Open the Qwen chat UI in a desktop browser after the worker is ready
     #[arg(long, conflicts_with = "mistral_nano")]
     pub open: bool,
+    /// Append server diagnostics and worker stderr to this file (default: stderr only)
+    #[arg(long, default_value = "")]
+    pub log_file: String,
+    /// Disable the file mirror even if --log-file is set
+    #[arg(long)]
+    pub no_log_file: bool,
     #[arg(
         long,
         env = "QWEN4_API_KEY",

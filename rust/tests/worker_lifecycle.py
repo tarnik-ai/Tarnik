@@ -22,6 +22,8 @@ def fixture(path):
     cancel = int(os.environ["QWEN4_CANCEL_FD"])
     with open(path, "a", buffering=1) as trace:
         print(os.getpid(), file=trace)
+        if "--verbose" in sys.argv:
+            sys.stderr.buffer.write(b"\xff" * 131072 + b"engine ready\n")
         if "--loading" in sys.argv:
             time.sleep(2)  # Model initialization has not reached the stdin loop.
             return
@@ -30,6 +32,8 @@ def fixture(path):
         for line in sys.stdin:
             if line == "QUIT\n":
                 print("quit", file=trace)
+                if "--verbose" in sys.argv:
+                    print("engine stopped", file=sys.stderr, end="")
                 break
             _, rid, _, _, limit, _, ids = line.split()
             prompt = decode(map(int, ids.split(",")))
@@ -61,7 +65,7 @@ def fixture(path):
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux cancellation descriptors")
 class Lifecycle(unittest.TestCase):
-    def launch(self, *, loading=False, flags=()):
+    def launch(self, *, loading=False, flags=(), verbose=False):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -78,13 +82,17 @@ class Lifecycle(unittest.TestCase):
                "--max-seq", "1048576"]
         if loading:
             cmd.append("--loading")
+        if verbose:
+            cmd.append("--verbose")
         self.proc = subprocess.Popen(
             [os.environ["TARNIK_TEST_SERVER"], "--port", str(self.port), "--tokenizer", str(root),
-             "--engine-cmd", shlex.join(cmd), *flags],
+             "--engine-cmd", shlex.join(cmd), *flags], stderr=subprocess.PIPE if verbose else None,
             env={**{k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")},
                  "PATH": str(root), "DISPLAY": ":99", "OPENED": str(root / "opened"),
                  "QWEN4_API_KEY": "offline-fixture", "QWEN4_ENGINE_READ_TIMEOUT": "8"})
         self.addCleanup(self.stop)
+        if verbose:
+            self.proc.stderr.close()  # The parent log reader has gone away.
         self.wait_for(lambda: self.lines())
         self.worker = Path("/proc") / self.lines()[0]
         if not loading:
@@ -141,6 +149,23 @@ class Lifecycle(unittest.TestCase):
         self.wait_for(lambda: opened.exists() and opened.read_text())
         self.recovered()
         self.assertEqual(opened.read_text().splitlines(), [f"http://127.0.0.1:{self.port}"])
+
+    def test_log_mirror_survives_a_closed_reader_and_drains_through_quit(self):
+        with tempfile.TemporaryDirectory() as temp:
+            logfile = Path(temp) / "serve log"
+            logfile.write_bytes(b"prior\n")
+            self.launch(flags=("--log-file", str(logfile)), verbose=True)
+            self.recovered()
+            self.stop()
+            self.assertEqual(self.proc.returncode, 0)
+            content = logfile.read_bytes()
+            self.assertTrue(content.startswith(b"prior\n"))
+            self.assertEqual(content.count(b"\xff"), 131072)
+            self.assertIn(b"[serve] Tarnik listening", content)
+            self.assertIn(b"engine ready", content)
+            self.assertTrue(content.endswith(b"engine stopped"))
+            self.assertNotIn(b"offline-fixture", content)
+            self.assertNotIn(b"--fixture", content)
 
     def test_client_never_reads_stream(self):
         self.launch()

@@ -1,4 +1,5 @@
 pub mod device;
+pub mod diagnostics;
 pub mod engine;
 pub mod generate;
 pub mod launch;
