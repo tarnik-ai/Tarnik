@@ -1,9 +1,12 @@
 //! CPU reference for one Qwen4-35B-A3B MoE block before residual injection.
-//! The caller provides the dense router and shared branch results.
+//! Accept precomputed branch inputs or read the router and shared FFN for one layer.
 
 use crate::{invalid, Encoding, Expert, Manifest, Matrix, Projection, Shard};
 use std::collections::BTreeMap;
 use std::io::{Read, Result, Seek};
+
+mod dense;
+pub use dense::DenseLayer;
 
 fn sigmoid(x: f32) -> f32 {
     let z = (-x.abs()).exp();
@@ -12,6 +15,16 @@ fn sigmoid(x: f32) -> f32 {
     } else {
         1.0 / (1.0 + z)
     }
+}
+
+fn activate(gate: &mut [f32], up: Vec<f32>) -> Result<()> {
+    for (g, u) in gate.iter_mut().zip(up) {
+        *g = *g * sigmoid(*g) * u;
+        if !g.is_finite() {
+            return Err(invalid("nonfinite SwiGLU activation"));
+        }
+    }
+    Ok(())
 }
 
 impl Manifest {
@@ -44,12 +57,7 @@ impl Manifest {
         let mut u = vec![0.; i];
         run(gate, input, &mut g)?;
         run(up, input, &mut u)?;
-        for (a, b) in g.iter_mut().zip(u) {
-            *a = *a * sigmoid(*a) * b;
-            if !a.is_finite() {
-                return Err(invalid("nonfinite SwiGLU activation"));
-            }
-        }
+        activate(&mut g, u)?;
         run(down, &g, output)
     }
 }
@@ -98,6 +106,20 @@ pub struct Inputs<'a> {
     pub shared_gate: f32,
 }
 
+fn check_layer(manifest: &Manifest, layer: u32) -> Result<()> {
+    if layer >= 40
+        || manifest.num_experts() != 256
+        || manifest.has_shared()
+        || manifest
+            .matrix(layer, Expert::Routed(0), Projection::Gate)?
+            .shape()
+            != (2048, 512)
+    {
+        return Err(invalid("expected Qwen4-35B-A3B routed layer"));
+    }
+    Ok(())
+}
+
 /// Compute eight weighted routed experts plus the sigmoid-gated shared result.
 /// This checks the selected layer's geometry. The caller identifies the model.
 pub fn mix<I: Read + Seek, C: Read + Seek>(
@@ -107,16 +129,8 @@ pub fn mix<I: Read + Seek, C: Read + Seek>(
     codes: &mut BTreeMap<Encoding, Shard<C>>,
     input: Inputs<'_>,
 ) -> Result<Vec<f32>> {
-    if layer >= 40
-        || manifest.num_experts() != 256
-        || manifest.has_shared()
-        || manifest
-            .matrix(layer, Expert::Routed(0), Projection::Gate)?
-            .shape()
-            != (2048, 512)
-        || input.hidden.len() != 2048
-        || input.shared.len() != 2048
-    {
+    check_layer(manifest, layer)?;
+    if input.hidden.len() != 2048 || input.shared.len() != 2048 {
         return Err(invalid(
             "expected Qwen4-35B-A3B routed layer and dense shared output",
         ));

@@ -74,8 +74,11 @@ fn layer(plan: &[[f64; 3]]) -> Result<Layer> {
                 .collect::<Vec<_>>())
         }
     };
+    let size = if plan.len() > 1 { "24g" } else { "32g" };
     let manifest = Manifest::parse(&serde_json::to_vec(&json!({
         "format":"exlr8-v4-manifest", "set_id": SET, "hidden_size": H,
+        "model":"Qwen4MoeForConditionalGeneration", "name":format!("v3-{size}"),
+        "dense":{"overrides":[format!("v3-healed-{size}")]},
         "moe_intermediate_size": I, "nh": U, "num_experts": N,
         "requires": {"trellis": widths, "mixing":mixing, "stores":[]},
         "layers": {"5":{"gate":column(0), "up":column(1), "down":column(2)}}
@@ -246,6 +249,9 @@ fn qwen4_per_projection_experts_match_dense_f64() -> Result<()> {
     check_layer(layer(&[[5., 5., 6.]])?)?;
     check_layer(layer(&[[5., 5., 5.]])?)
 }
+
+#[path = "ffn/dense.rs"]
+mod dense;
 
 fn check_layer(mut layer: Layer) -> Result<()> {
     let hidden: Vec<_> = (0..H).map(activation).collect();

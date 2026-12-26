@@ -1,5 +1,5 @@
-//! Plain EXLR8 v4 dense and vocabulary files, selected by the caller.
-use super::{invalid, Header, Read, Result, Seek, SeekFrom, ALIGN};
+//! Named BF16 and F32 tensors in selected EXLR8 dense and vocabulary files.
+use super::{invalid, Header, Layout, Read, Result, Seek, SeekFrom, ALIGN};
 use std::ops::Range;
 
 /// A single seekable file of named BF16 and F32 tensors in storage order.
@@ -20,7 +20,32 @@ impl<R: Read + Seek> DenseShard<R> {
         {
             return Err(invalid("expected plain EXLR8 v4 dense or vocab tensors"));
         }
-        header.validate_spans(len - header.data_start, true)?;
+        header.validate_spans(len - header.data_start, Layout::Plain)?;
+        Ok(Self { source, header })
+    }
+
+    // Qwen4 v3 stores plain BF16 MoE weights alongside unrelated packed tensors.
+    pub(crate) fn open_qwen4(mut source: R, profile: &str) -> Result<Self> {
+        let (mut header, len) = Header::read(&mut source, 8 << 20)?;
+        let matches_profile = match profile {
+            "v3-healed-24g" => {
+                header.field("model_type")? == "qwen4_moe"
+                    && header.field("scheme")? == "exlr8-e4m3-v2"
+                    && header.field("tensor_prefix")? == "model.language_model.layers."
+            }
+            "v3-healed-32g" => header.field("source")? == "Qwen/Qwen4-35B-A3B",
+            _ => false,
+        };
+        if !matches_profile
+            || header.field("format")? != "exlr8-v2"
+            || header.field("contents")? != "dense"
+        {
+            return Err(invalid("wrong Qwen4 dense override"));
+        }
+        header.validate_spans(len - header.data_start, Layout::QwenDense)?;
+        header
+            .tensors
+            .retain(|_, t| t.dtype == "BF16" && t.shape.len() == 2);
         Ok(Self { source, header })
     }
 

@@ -64,6 +64,12 @@ impl Matrix<'_> {
 struct Document {
     format: String,
     set_id: String,
+    #[serde(default)]
+    model: Value,
+    #[serde(default)]
+    name: Value,
+    #[serde(default)]
+    dense: Value,
     hidden_size: usize,
     shared_hidden_size: Option<usize>,
     moe_intermediate_size: usize,
@@ -96,10 +102,11 @@ struct Layer {
 // Empty gate = two projections. Scalars are kept as a single entry.
 type Widths = [Vec<Encoding>; 3];
 
-/// The expert portion of a v4 JSON manifest. Dense and PLE options are outside this API.
+/// The expert portion of a v4 JSON manifest and recognized Qwen4 dense overrides.
 #[derive(Debug)]
 pub struct Manifest {
     set_id: String,
+    pub(crate) qwen_dense: Option<&'static str>,
     hidden: usize,
     shared_hidden: Option<usize>,
     intermediate: usize,
@@ -214,8 +221,18 @@ impl Manifest {
         if used.len() != available.len() {
             return Err(invalid("unused trellis declaration"));
         }
+        // Only fixed profile/override pairs select a local dense file.
+        let qwen_dense = [("v3-24g", "v3-healed-24g"), ("v3-32g", "v3-healed-32g")]
+            .into_iter()
+            .find(|&(name, dir)| {
+                doc.model == "Qwen4MoeForConditionalGeneration"
+                    && doc.name == name
+                    && doc.dense == serde_json::json!({"overrides":[dir]})
+            })
+            .map(|(_, dir)| dir);
         Ok(Self {
             set_id: doc.set_id,
+            qwen_dense,
             hidden: doc.hidden_size,
             shared_hidden: doc.shared_hidden_size,
             intermediate: doc.moe_intermediate_size,

@@ -62,8 +62,21 @@ the dense shared expert output and its raw gate dot product.
 by selecting eight softmax probabilities, preferring lower IDs for ties
 and renormalizing the eight weights. The [block result](https://github.com/chenwainuo/qwen4_fast/blob/d0e0fcf5b2a9223b30fd09f659c98610007fe9f5/csrc/kernels_iq_w4.cuh#L1474-L1501)
 sums the weighted down outputs and adds the shared vector times the
-sigmoid of its gate. This f32 reference excludes the dense projections,
-IQ activation requantization and residual injection.
+sigmoid of its gate.
+
+For the two profiles above, `qwen4::DenseLayer` reads the five BF16 matrices
+for one layer from the [selected override](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/dense)
+under `dense/v3-healed-{24g,32g}/exlr8-dense.safetensors`. A missing override
+is an error. Reuse the layer for successive 2048-value mixed hidden states.
+It computes the [router, shared SwiGLU and gate](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L643-L738)
+and passes them to `qwen4::mix`. Packed projections elsewhere in that file,
+IQ activation requantization and residual injection are outside this CPU path.
+
+```rust
+let mut files = manifest.open_experts(&root.join("experts"), layer)?;
+let dense = qwen4::DenseLayer::open(root, &manifest, layer)?;
+let output = dense.mix(&mut files.index, &mut files.codes, hidden)?;
+```
 
 ```sh
 cargo test --locked --offline --release --test projection ffn:: -- --nocapture
@@ -183,7 +196,7 @@ and shapes and returns the requested BF16 or F32 values as finite f32.
 All shapes describe storage order. The reader never applies [runtime FP8
 quantization](https://docs.nvidia.com/nemo/automodel/nemo-automodel/nemo_automodel/components/models/nemochonk/config)
 or combines a BF16 projection with its separate `qscale_weight` tensor.
-It excludes packed matrices, including Qwen4 dense overrides.
+Use the separate Qwen4 entry point above for its BF16 MoE matrices.
 Release checksums remain the caller's responsibility.
 Run `cargo test --locked --offline --test dense` for synthetic data checks.
 
@@ -293,7 +306,7 @@ The [Qwen4 JSON profiles](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-
 The [Nano release](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/experts) labels its v4 expert files `exlr8-e4m3-v2`. Only its specific manifest set and file weights ID are recognized under this label. The width files name the codebook without constants. The reader requires `pmul1x-f16` routed tensors at K1.5, K2 or K3 and `mul1-f16` shared tensors at K6. The [reference loader](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/exlr8/src/experts.rs#L435-L440) identifies the codebook from the tensor suffix. Other releases carrying this label are rejected. Payload tests use synthetic data. Actual checkpoints, model quality and GPU performance remain unverified.
 
 This library omits binary manifests, per-unit width changes, mixed codebooks,
-native stores, dense overrides, PLE, tensor parallelism, Nano vision and MTP.
+native stores, other dense overrides, PLE, tensor parallelism, Nano vision and MTP.
 Dense and PLE manifest options are outside expert validation. Unsupported
 expert formats require another reader.
 

@@ -10,6 +10,13 @@ mod dense;
 pub use dense::DenseShard;
 
 const ALIGN: usize = 65536;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Expert,
+    Plain,
+    QwenDense,
+}
 // Only this Nano release uses the historical scheme label with
 // metadata constants omitted and explicit -f16 tensor keys. It is not a general alias.
 const NANO_SCHEME: &str = "exlr8-e4m3-v2";
@@ -81,17 +88,20 @@ impl Header {
             }
             _ => return Err(invalid("unsupported EXLR8 scheme or weights ID")),
         }
-        self.validate_spans(file_len - self.data_start, false)
+        self.validate_spans(file_len - self.data_start, Layout::Expert)
     }
 
-    fn validate_spans(&self, payload: u64, dense: bool) -> Result<()> {
+    fn validate_spans(&self, payload: u64, layout: Layout) -> Result<()> {
+        let dense = layout == Layout::Plain;
+        let aligned = dense || (layout == Layout::Expert && self.data_start == ALIGN as u64);
         let mut spans = Vec::new();
         for (name, t) in &self.tensors {
             let pad = name.starts_with("__pad.");
             let size: u64 = match (dense, t.dtype.as_str()) {
                 (_, "U8") if pad => 1,
                 (false, "I8" | "U8") => 1,
-                (false, "F16") | (true, "BF16") => 2,
+                (false, "F16") => 2,
+                (_, "BF16") if layout != Layout::Expert => 2,
                 (_, "F32") | (false, "I32") => 4,
                 (false, "U64" | "I64") => 8,
                 _ => return Err(invalid(format!("unsupported dtype for {name}"))),
@@ -105,7 +115,7 @@ impl Header {
                 || bytes != Some(b - a)
                 || (dense && !(1..=2).contains(&t.shape.len()))
                 || (pad && t.dtype != "U8")
-                || (!pad && (dense || self.data_start == ALIGN as u64) && a % ALIGN as u64 != 0)
+                || (!pad && aligned && a % ALIGN as u64 != 0)
             {
                 return Err(invalid(format!("invalid tensor span for {name}")));
             }
