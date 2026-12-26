@@ -1,6 +1,8 @@
 # Tarnik EXLR8 CPU reference
 
-This Rust 2021 library decodes one expert projection at a time on CPU. Its inputs are an already selected JSON manifest, a seekable index and a seekable width file. No models, weights or upstream implementations are included.
+This Rust 2021 library reads selected EXLR8 v4 projections on CPU. It also
+provides an offline Mistral 5 Nano text reference. No models, weights or
+upstream implementations are included.
 
 ## Scope
 
@@ -236,12 +238,63 @@ Run `cargo test --locked --offline --release --test mistral5 residual:: -- --noc
 for the synthetic order, error and numeric checks. The dense test uses two
 sparse matrices in full-size f32 buffers totaling 288 MiB.
 
+## Offline Nano text reference
+
+`mistral5::Nano::open(root, layout, manifest)` opens the two plain tensor
+files and all required expert shards. `prefill(&ids)` advances the prefix and
+returns all 262144 next-token logits for its final position. `step(id)`
+advances by one token. Use `reset()` between independent conversations.
+On any read or computation error the model clears its prefix. Fix the cause
+and replay the full input.
+
+The reference reads weights for each token and projects the vocabulary in
+groups of 256 rows. It favors bounded memory and reproducible comparisons.
+It uses stored BF16 matrices, f32 mixer state and f64 accumulation for dense
+products. FP8 execution and device rounding are outside this reference.
+
+Use an authorized local copy of the [pinned release](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690).
+Verify the selected files against that release's SHA256SUMS before testing.
+Keep the directory unchanged for the entire run. The example checks the
+params and manifest digests and, in chat mode, the Tekken digest. It reads
+local files only. The selected model and tokenizer licenses apply separately.
+
+From this crate, set `MODEL` to the directory containing `params.json`,
+`manifests/`, `dense/`, `experts/` and, for chat, `tekken.json`.
+
+```sh
+profile="$MODEL/manifests/exlr8-manifest-k1p5.json"
+printf '%s' '[17,29]' | cargo run --release --locked --offline --example nano_text -- \
+  "$MODEL" "$profile" --ids --max-new-tokens 2
+printf '%s' '{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"low"}' | \
+  cargo run --release --locked --offline --example nano_text -- \
+  "$MODEL" "$profile" --max-new-tokens 1
+```
+
+Both modes select the largest logit, breaking ties by lower ID. The JSON
+reports generated IDs, selected logits and a SHA-256 of the last complete
+logit vector. `--logits-out FILE` writes those f32 values in little-endian
+order to a new file. Raw ID mode runs a fixed count without assuming any
+special IDs. Chat mode uses [Tekken v15 text prompts](../tekken/README.md)
+and stops on EOS. Only the example links the tokenizer. No worker, server
+registration, automatic model download or device initialization is involved.
+
+For a full prefill, cached step and reset comparison, set the two variables
+explicitly. This ignored test performs five CPU token evaluations.
+
+```sh
+TARNIK_NANO_DIR="$MODEL" TARNIK_NANO_PROFILE="$profile" \
+  cargo test --locked --offline --release --example nano_text -- --ignored
+```
+
 ## Limits and sources
 
 The [Qwen4 JSON profiles](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/manifests) and [Mistral 5 JSON profiles](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/manifests) informed the supported manifest subset.
 
 The [Nano release](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/experts) labels its v4 expert files `exlr8-e4m3-v2`. Only its specific manifest set and file weights ID are recognized under this label. The width files name the codebook without constants. The reader requires `pmul1x-f16` routed tensors at K1.5, K2 or K3 and `mul1-f16` shared tensors at K6. The [reference loader](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/exlr8/src/experts.rs#L435-L440) identifies the codebook from the tensor suffix. Other releases carrying this label are rejected. Payload tests use synthetic data. Actual checkpoints, model quality and GPU performance remain unverified.
 
-This library omits binary manifests, per-unit width changes, mixed codebooks, native stores, dense overrides, PLE, tensor parallelism, end-to-end model execution and token generation. Dense and PLE manifest options are outside expert validation. Unsupported expert formats require another reader.
+This library omits binary manifests, per-unit width changes, mixed codebooks,
+native stores, dense overrides, PLE, tensor parallelism, Nano vision and MTP.
+Dense and PLE manifest options are outside expert validation. Unsupported
+expert formats require another reader.
 
 The implementation is original Apache-2.0 code based on the [EXLR8 specification](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md) ([MIT or Apache-2.0](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/README.md#license)). [Tessera's expert reader](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/exlr8/src/experts.rs#L863-L944) ([MIT](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/LICENSE)) documents two-projection indexing. Model licenses apply separately, including the [Mistral 5 terms](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/blob/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/LICENSE.md).

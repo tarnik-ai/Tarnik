@@ -94,11 +94,11 @@ pub fn gdp_head_step(
     Ok(output)
 }
 
-const HEADS: usize = 24;
-const Q: usize = HEADS * DK;
-const K: usize = Q * 3;
-const O: usize = HEADS * DV;
-const V: usize = O * 3;
+pub(super) const HEADS: usize = 24;
+pub(super) const Q: usize = HEADS * DK;
+pub(super) const K: usize = Q * 3;
+pub(super) const O: usize = HEADS * DV;
+pub(super) const V: usize = O * 3;
 
 /// Dequantized [GDP weights](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L260-L289).
 /// Matrices use row-major [input, output] order. Outputs are head-major,

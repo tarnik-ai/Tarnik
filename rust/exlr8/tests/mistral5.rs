@@ -66,6 +66,8 @@ fn params() -> Value {
         .join(",");
     json!({
         "dim":3072, "hidden_dim":12288, "vocab_size":262144, "n_layers":72,
+        "max_position_embeddings":1048576, "unemb_logits_in_fp32":true,
+        "tied_embeddings":false, "lerope":false,
         "n_heads":16, "n_kv_heads":1, "head_dim":256, "nope":"nope", "ssmax_scaling":false,
         "hybrid_layer_pattern":pattern, "residual":{"wide_residual":{
             "num_residuals":3,"wide_embedding":false,"retention":{"max_forget":0.1}}},
@@ -92,6 +94,10 @@ fn architecture_and_expert_layout_are_checked_independently() {
     );
     for (field, bad) in [
         ("/moe/router_bias_space", json!("logit")),
+        ("/max_position_embeddings", json!(0)),
+        ("/tied_embeddings", json!(true)),
+        ("/unemb_logits_in_fp32", json!(false)),
+        ("/lerope", json!(true)),
         ("/norm_eps", json!(1e-6)),
         ("/residual/wide_residual/wide_embedding", json!(true)),
         ("/residual/wide_residual/retention/max_forget", json!(0.2)),

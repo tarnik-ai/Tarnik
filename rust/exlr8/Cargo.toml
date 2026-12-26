@@ -12,5 +12,7 @@ serde_json = "1"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 
 [dev-dependencies]
+clap = { version = "4", features=["derive"] }
+tarnik-tekken = { path="../tekken" }
 sha2 = "0.10"
 tempfile = "3"

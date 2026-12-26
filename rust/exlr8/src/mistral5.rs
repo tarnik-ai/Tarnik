@@ -4,6 +4,9 @@ use crate::{invalid, Codebook, Expert, Manifest, Projection};
 use serde_json::Value;
 use std::io::Result;
 
+mod text;
+pub use text::{Nano, MAX_CONTEXT, VOCAB};
+
 mod residual;
 pub use residual::{dense_ffn, Connection, Readout, Sublayer};
 
@@ -37,7 +40,8 @@ impl Layout {
             ("/n_kv_heads", 1),
             ("/head_dim", attention::DIM as u64),
             ("/hidden_dim", residual::DENSE as u64),
-            ("/vocab_size", 262144),
+            ("/vocab_size", VOCAB as u64),
+            ("/max_position_embeddings", MAX_CONTEXT as u64),
             ("/residual/wide_residual/num_residuals", 3),
             ("/gdp/n_qk_heads", 24),
             ("/gdp/n_v_heads", 24),
@@ -62,6 +66,7 @@ impl Layout {
             }
         }
         for key in [
+            "/unemb_logits_in_fp32",
             "/dsa/match_nope",
             "/moe/shortcut_moe_pos1",
             "/moe/expert_latent_rms_norm",
@@ -71,7 +76,12 @@ impl Layout {
                 return Err(invalid(format!("expected {key} = true")));
             }
         }
-        for key in ["/ssmax_scaling", "/dsa/ssmax_scaling"] {
+        for key in [
+            "/ssmax_scaling",
+            "/dsa/ssmax_scaling",
+            "/tied_embeddings",
+            "/lerope",
+        ] {
             if p.pointer(key).and_then(Value::as_bool) != Some(false) {
                 return Err(invalid(format!("expected {key} = false")));
             }

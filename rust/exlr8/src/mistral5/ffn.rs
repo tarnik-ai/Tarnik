@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Result, Seek};
 
 pub(super) const HIDDEN: usize = 3072;
-const LATENT: usize = 768;
+pub(super) const LATENT: usize = 768;
 const INNER: usize = 4096;
 pub(super) const CLAMP: f32 = 16.;
 pub(super) const EPS: f32 = 1e-5;

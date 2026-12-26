@@ -1482,9 +1482,11 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 name = "tarnik-exlr8"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "serde",
  "serde_json",
  "sha2",
+ "tarnik-tekken",
  "tempfile",
  "xxhash-rust",
 ]
