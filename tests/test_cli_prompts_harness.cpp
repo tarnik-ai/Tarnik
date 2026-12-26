@@ -1,15 +1,18 @@
 // CPU harness for native CLI validation, generation commands and penalty history.
+// Tarnik modification: verify the native FP16 Q4LG output contract.
 // Build in a private temp dir, e.g.:
 //   g++ -std=c++17 -Icsrc tests/test_cli_prompts_harness.cpp -o "$TMPDIR/harness"
 // Run with a caller-supplied fixture path inside a private temp folder:
 //   "$TMPDIR/harness" "$TMPDIR/cli_prompts_harness_ids.txt"
 // Exits non-zero on any failure. No GPU / weights needed.
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <vector>
 #include "cli_prompts.hpp"
 #include "generation_request.hpp"
+#include "q4lg.hpp"
 static int fails = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { std::printf("FAIL %s\n", msg); ++fails; } else std::printf("ok %s\n", msg); } while (0)
 static bool parse_ok(const std::string& s, std::vector<int64_t> want) {
@@ -120,6 +123,28 @@ static void check_generation() {
     CHECK(parse("GEN nospec 4 - 248320") == "invalid_token_id" && parse("GEN nospec 4 -1 7") == "invalid_token_id", "stdin bounds");
 }
 
+static void check_q4lg(const char* path) {
+    uint32_t rows = UINT32_MAX - 1;
+    CHECK(q4lg::add_rows(rows, 1) && rows == UINT32_MAX && !q4lg::add_rows(rows, 1), "Q4LG row limit");
+    const uint16_t data[] = {0x3c00, 0xc000, 0x4000, 0};
+    q4lg::Writer out(path, {{1}, {2}}, 2);
+    CHECK(out && out.rows() == 2 && out.write(data, 2) && out.write(data + 2, 2) && out.finish(),
+          "Q4LG multiple prompts");
+    CHECK(!q4lg::Writer(path, {{}}, 2), "Q4LG empty prompt rejected before truncation");
+    const unsigned char expected[] = {
+        'Q','4','L','G', 2,0,0,0, 2,0,0,0, 16,0,0,0, 0,0x3c,0,0xc0,0,0x40,0,0
+    };
+    char bytes[sizeof expected];
+    std::ifstream in(path, std::ios::binary);
+    CHECK(in.read(bytes, sizeof bytes) && !std::memcmp(bytes, expected, sizeof bytes) && in.peek() == EOF,
+          "Q4LG exact little-endian header and payload");
+    in.close();
+    q4lg::Writer partial(path, {{1, 2}}, 2);
+    CHECK(partial.write(data, 2) && !partial.finish(), "Q4LG missing row rejected");
+    q4lg::Writer excess(path, {{1}}, 2);
+    CHECK(!excess.write(data, 4) && !excess.finish(), "Q4LG extra row rejected");
+}
+
 int main(int argc, char** argv) {
     check_generation();
     CHECK(parse_ok("1,2,3", {1,2,3}), "plain csv");
@@ -156,6 +181,7 @@ int main(int argc, char** argv) {
         CHECK(!validate_cli_prompts(prompts, 1, src), "prompt>max_seq rejected");
         prompts = {{-1}}; CHECK(!validate_cli_prompts(prompts, 10, src), "negative id rejected");
         prompts = {{q4iq::VOCAB_SIZE}}; CHECK(!validate_cli_prompts(prompts, 10, src), "VOCAB id rejected");
+        check_q4lg(f);
     }
     std::vector<std::vector<int64_t>> prompts; std::string src;
     // ids-list with comma-space members

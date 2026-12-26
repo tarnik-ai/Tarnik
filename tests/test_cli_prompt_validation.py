@@ -1,5 +1,7 @@
 """Weight-free regression tests for direct-CLI prompt validation.
 
+Tarnik modification. Check that CUDA logits dumps validate prompt lists.
+
 Direct CLI prompts (--ids / --ids-list / --ids-file / --prompts-file and the
 IQ --dump-logits path) must be rejected with a clear ERROR before engine
 init/prefill when they are empty, too long for --max-seq, or contain a
@@ -141,6 +143,8 @@ def check(binary):
                        "ERROR: --max-seq must be positive")
         check_rejected(binary, ["--dump-logits", os.path.join(td, "out.bin"),
                                 "--ids", "1,x"], "malformed token id 'x'")
+        check_rejected(binary, ["--dump-logits", os.path.join(td, "out.bin"),
+                                "--ids-list", "1;3,4x"], "malformed token id '4x'")
 
         # Valid shapes must pass validation (then fail in init without
         # weights, or run to completion with weights -- either way no

@@ -2,6 +2,7 @@
 // for Qwen4-35B-A3B-NVFP4 + DFlash2 Parallel Block Speculative Decoding.
 // Tarnik modification: optional Rust QSA cache planning, Q4B uploads and FP8 PLE reads.
 // Tarnik modification: check 64-bit PLE shard offsets on Windows and POSIX.
+// Tarnik modification: check FP16 Q4LG row counts, writes and final close before reporting success.
 //
 // Highlights:
 // - 100% zero-Python native C++/CUDA binary, instant mmap .q4b GPU weight loader
@@ -53,6 +54,7 @@
 #endif
 #include "model_format.hpp"
 #include "cli_prompts.hpp"
+#include "q4lg.hpp"
 #include "generation_cancel.hpp"
 static_assert(q4::VOCAB_SIZE == q4iq::VOCAB_SIZE);
 #include "kernels_gemm.cuh"
@@ -5615,7 +5617,7 @@ struct Qwen4Engine {
         fflush(stdout);
     }
 
-    void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
+    bool dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
     void dump_dflash_train(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_prefix);
 };
 
@@ -5651,14 +5653,10 @@ __global__ void __launch_bounds__(128) k_dump_lm_logits_bf16_to_fp16(
     if (lane == 0) out[(size_t)b * VOCAB_SIZE + row] = __float2half_rn(acc);
 }
 
-void Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
+bool Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
     constexpr int CHUNK = 64;
-    uint32_t total_toks = 0;
-    for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
-    FILE* fout = fopen(out_path.c_str(), "wb");
-    if (!fout) { fprintf(stderr, "Cannot open %s for writing\n", out_path.c_str()); std::exit(1); }
-    uint32_t hdr[4] = {0x474C3451u, total_toks, (uint32_t)VOCAB_SIZE, 16u}; // "Q4LG", N, V, FP16
-    fwrite(hdr, sizeof(uint32_t), 4, fout);
+    q4lg::Writer fout(out_path, prompts, VOCAB_SIZE);
+    if (!fout) return false;
 
     __half* d_logits_f16 = nullptr;
     CUDA_CHECK(cudaMalloc(&d_logits_f16, (size_t)CHUNK * VOCAB_SIZE * sizeof(__half)));
@@ -5666,9 +5664,10 @@ void Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, 
 
     auto t0 = std::chrono::high_resolution_clock::now();
     for (const auto& pr : prompts) {
+        if (!fout) break;
         reset_state();
         int N = (int)pr.size();
-        for (int pos = 0; pos < N; pos += CHUNK) {
+        for (int pos = 0; pos < N;) {
             int C = std::min(CHUNK, N - pos);
             int64_t ple_a = (pos >= 2) ? pr[pos - 2] : PLE_EOS_TOKEN_ID;
             int64_t ple_b = (pos >= 1) ? pr[pos - 1] : PLE_EOS_TOKEN_ID;
@@ -5685,14 +5684,16 @@ void Qwen4Engine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, 
             size_t tot = (size_t)C * VOCAB_SIZE;
             CUDA_CHECK(cudaMemcpyAsync(h_f16.data(), d_logits_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            fwrite(h_f16.data(), sizeof(uint16_t), tot, fout);
+            if (!fout.write(h_f16.data(), tot)) break;
+            pos += C;
         }
     }
-    fclose(fout);
     CUDA_CHECK(cudaFree(d_logits_f16));
+    if (!fout.finish()) return false;
     double sec = std::chrono::duration<double>(std::chrono::high_resolution_clock::now() - t0).count();
-    printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", total_toks, VOCAB_SIZE, out_path.c_str(), sec);
+    printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", fout.rows(), VOCAB_SIZE, out_path.c_str(), sec);
     fflush(stdout);
+    return true;
 }
 
 void Qwen4Engine::dump_dflash_train(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_prefix) {
@@ -5900,7 +5901,10 @@ int main(int argc, char** argv) {
         else if (a == "--l2pin") l2pin = true;
         else if (a == "--profile") do_profile = true;
         else if (a == "--serve-stdin") serve_stdin = true;
-        else if (a == "--dump-logits" && i + 1 < argc) dump_logits = argv[++i];
+        else if (a == "--dump-logits") {
+            dump_logits = flag_value();
+            if (dump_logits.empty()) { fprintf(stderr, "ERROR: --dump-logits expects a path\n"); return 1; }
+        }
         else if (a == "--dump-dflash-train" && i + 1 < argc) dump_df_train = argv[++i];
         else if (a == "--allow-sampling") allow_sampling = true;
         else if (a == "--temp" && i + 1 < argc) { sample_cfg.temp = (float)atof(argv[++i]); if (sample_cfg.temp > 0.0f) allow_sampling = true; }
@@ -5920,6 +5924,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (serve_stdin && !dump_logits.empty()) {
+        fprintf(stderr, "ERROR: --dump-logits cannot be combined with --serve-stdin\n");
+        return 1;
+    }
     std::vector<std::vector<int64_t>> prompts;
     std::string source;
     std::vector<int64_t> extra_stops;
@@ -5982,7 +5990,10 @@ int main(int argc, char** argv) {
     }
 
     if (!dump_logits.empty()) {
-        eng.dump_logits(prompts, dump_logits);
+        if (!eng.dump_logits(prompts, dump_logits)) {
+            fprintf(stderr, "ERROR: --dump-logits could not write a complete Q4LG file: %s\n", dump_logits.c_str());
+            return 1;
+        }
         return 0;
     }
     if (!dump_df_train.empty()) {

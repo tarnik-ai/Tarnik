@@ -2,6 +2,7 @@
 // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
 // Tarnik modification: optionally plan KV, initial and adaptive expert residency, and load RAM PLE in Rust.
 // Tarnik modification: align decode and prefill positions after a final image or video grid.
+// Tarnik modification: check FP16 Q4LG row counts, writes and final close before reporting success.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -139,6 +140,7 @@ struct WinMmapUVA {
 #include "sampling.cuh"
 #include "kernels_vision.cuh"
 #include "cli_prompts.hpp"  // shared direct-CLI prompt parsing (IQ + Metal)
+#include "q4lg.hpp"
 
 // ---------------------------------------------------------------------------------------
 using namespace q4iq;
@@ -3331,7 +3333,7 @@ struct Qwen4IQEngine {
 
     // Defined right below in global scope (tiny 20-line kernel)
     void launch_output_hc_and_lmhead(const __nv_bfloat16* norm_src, int lm_B);
-    void dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
+    bool dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path);
     void launch_acc_exp_hist(int layer, int B);
     void enable_expert_profiler() {
         if (!d_exp_hist) {
@@ -4663,19 +4665,15 @@ __global__ void __launch_bounds__(256) k_f32_to_f16_vec_iq(
     if (i < n) dst[i] = __float2half_rn(src[i]);
 }
 
-void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
+bool Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts, const std::string& out_path) {
     constexpr int CHUNK = 8;
     // Hybrid offload: the exact-path MoE kernel publishes a doorbell and spins in
     // k_hybrid_wait_cpu_iq until the host MoE pool answers. generate_*/prefill
     // activate it with PoolGuard; this direct forward_target_body loop must too,
     // otherwise a dump on a <=12 GB hybrid profile hangs forever after init.
     PoolGuard _pg(cpu_pool, hybrid_offload);
-    uint32_t total_toks = 0;
-    for (const auto& pr : prompts) total_toks += (uint32_t)pr.size();
-    FILE* fout = fopen(out_path.c_str(), "wb");
-    if (!fout) { fprintf(stderr, "Cannot open %s for writing\n", out_path.c_str()); std::exit(1); }
-    uint32_t hdr[4] = {0x474C3451u, total_toks, (uint32_t)VOCAB_SIZE, 16u}; // "Q4LG", N, V, FP16
-    fwrite(hdr, sizeof(uint32_t), 4, fout);
+    q4lg::Writer fout(out_path, prompts, VOCAB_SIZE);
+    if (!fout) return false;
 
     float* d_logits_f32 = nullptr;
     __half* d_logits_f16 = nullptr;
@@ -4686,11 +4684,12 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
     double t0 = now_sec();
     size_t pi = 0;
     for (const auto& pr : prompts) {
+        if (!fout) break;
         fprintf(stderr, "[KLD] prompt %zu/%zu (%zu tokens)\n", ++pi, prompts.size(), pr.size());
         fflush(stderr);
         reset_state();
         int N = (int)pr.size();
-        for (int p = 0; p < N; p += CHUNK) {
+        for (int p = 0; p < N;) {
             int C = std::min(CHUNK, N - p);
             CUDA_CHECK(cudaMemcpyAsync(d_tok_ids, pr.data() + p, (size_t)C * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(d_pos, &p, sizeof(int), cudaMemcpyHostToDevice, stream));
@@ -4709,14 +4708,16 @@ void Qwen4IQEngine::dump_logits(const std::vector<std::vector<int64_t>>& prompts
             k_f32_to_f16_vec_iq<<<(tot + 255) / 256, 256, 0, stream>>>(d_logits_f32, d_logits_f16, tot);
             CUDA_CHECK(cudaMemcpyAsync(h_f16.data(), d_logits_f16, tot * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
-            fwrite(h_f16.data(), sizeof(uint16_t), tot, fout);
+            if (!fout.write(h_f16.data(), tot)) break;
+            p += C;
         }
     }
-    fclose(fout);
     CUDA_CHECK(cudaFree(d_logits_f32));
     CUDA_CHECK(cudaFree(d_logits_f16));
-    printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", total_toks, VOCAB_SIZE, out_path.c_str(), now_sec() - t0);
+    if (!fout.finish()) return false;
+    printf("[KLD] Dumped %u x %d FP16 logits to %s in %.2fs\n", fout.rows(), VOCAB_SIZE, out_path.c_str(), now_sec() - t0);
     fflush(stdout);
+    return true;
 }
 
 // ============================================================================
@@ -4816,7 +4817,10 @@ int main(int argc, char** argv) {
         else if (a == "--cvec-scale")      cvec_scale   = std::stof(next());
         else if (a == "--expert-profile")  exp_prof     = next();
         else if (a == "--dump-expert-profile") dump_prof = next();
-        else if (a == "--dump-logits")         dump_logits = next();
+        else if (a == "--dump-logits") {
+            dump_logits = next();
+            if (dump_logits.empty()) { fprintf(stderr, "ERROR: --dump-logits expects a path\n"); return 1; }
+        }
         else if (a == "--profile-step")    profile_step = true;
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--embed-uva")       embed_uva    = true;
@@ -4925,10 +4929,14 @@ int main(int argc, char** argv) {
 
     // Validate direct-CLI prompts before engine init/prefill (mirrors the
     // empty_prompt / prompt_too_long guards on the --serve-stdin path).
+    if (serve_stdin && !dump_logits.empty()) {
+        fprintf(stderr, "ERROR: --dump-logits cannot be combined with --serve-stdin\n");
+        return 1;
+    }
     std::vector<std::vector<int64_t>> cli_prompts;
     std::string cli_source;
     if (!serve_stdin && load_cli_prompts(ids_file, ids_list_str, ids_str,
-                                         dump_logits.empty(), ids_list_given, ids_given,
+                                         true, ids_list_given, ids_given,
                                          cli_prompts, cli_source)) {
         if (!validate_cli_prompts(cli_prompts, max_seq, cli_source)) return 1;
     } else if (!serve_stdin) {
@@ -4980,7 +4988,10 @@ int main(int argc, char** argv) {
 
 
     if (!dump_logits.empty()) {
-        eng.dump_logits(cli_prompts, dump_logits);
+        if (!eng.dump_logits(cli_prompts, dump_logits)) {
+            fprintf(stderr, "ERROR: --dump-logits could not write a complete Q4LG file: %s\n", dump_logits.c_str());
+            return 1;
+        }
         return 0;
     }
 
