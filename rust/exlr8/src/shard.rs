@@ -5,6 +5,11 @@ use std::io::{Read, Result, Seek, SeekFrom};
 use xxhash_rust::xxh64::Xxh64;
 
 const ALIGN: usize = 65536;
+// Only this Nano release uses the historical scheme label with
+// metadata constants omitted and explicit -f16 tensor keys. It is not a general alias.
+const NANO_SCHEME: &str = "exlr8-e4m3-v2";
+const NANO_WEIGHTS: &str = "c72be3f5c5f7b41c0ed8fff15e244dd24895ea5dc9e9e2259085eb599b2de7c5";
+const NANO_SET: &str = "967cb28e8232d1a98b910fce99e8600f0ef1f1ca0fd117570abf43c45738868d";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,6 +21,8 @@ struct Tensor {
 
 #[derive(Deserialize)]
 struct Header {
+    #[serde(skip)]
+    data_start: u64,
     #[serde(rename = "__metadata__", deserialize_with = "unique_map")]
     meta: BTreeMap<String, String>,
     #[serde(flatten, deserialize_with = "unique_map")]
@@ -31,9 +38,32 @@ impl Header {
     }
 
     fn validate(&self, file_len: u64) -> Result<()> {
-        if self.field("format")? != "exlr8-v4" || self.field("scheme")? != "exlr8-trellis-v4" {
-            return Err(invalid("unsupported EXLR8 format or scheme"));
+        if self.field("format")? != "exlr8-v4" {
+            return Err(invalid("unsupported EXLR8 format"));
         }
+        match self.field("scheme")? {
+            "exlr8-trellis-v4" => {
+                if self.data_start != ALIGN as u64 && self.field("contents")? != "index" {
+                    return Err(invalid("only index files can use compact headers"));
+                }
+            }
+            NANO_SCHEME
+                if self.data_start == ALIGN as u64
+                    && self.field("weights_id")? == NANO_WEIGHTS
+                    && self.field("pad_halves")? == "false" =>
+            {
+                match (self.field("contents")?, self.field("codebook")?) {
+                    ("index", "routed=pmul1x-f16,shared=mul1-f16")
+                    | ("trellis", "pmul1x-f16" | "mul1-f16") => (),
+                    _ => return Err(invalid("unexpected Nano codebook")),
+                }
+            }
+            _ => return Err(invalid("unsupported EXLR8 scheme or weights ID")),
+        }
+        self.validate_spans(file_len - self.data_start)
+    }
+
+    fn validate_spans(&self, payload: u64) -> Result<()> {
         let mut spans = Vec::new();
         for (name, t) in &self.tensors {
             let size: u64 = match t.dtype.as_str() {
@@ -52,7 +82,7 @@ impl Header {
             if b <= a
                 || bytes != Some(b - a)
                 || (pad && t.dtype != "U8")
-                || (!pad && a % ALIGN as u64 != 0)
+                || (!pad && self.data_start == ALIGN as u64 && a % ALIGN as u64 != 0)
             {
                 return Err(invalid(format!("invalid tensor span for {name}")));
             }
@@ -66,7 +96,7 @@ impl Header {
             }
             end = b;
         }
-        if end == 0 || end.checked_add(ALIGN as u64) != Some(file_len) {
+        if end == 0 || end != payload {
             return Err(invalid("tensor spans disagree with file length"));
         }
         Ok(())
@@ -80,11 +110,13 @@ impl Header {
         if t.dtype != dtype || t.shape != shape {
             return Err(invalid(format!("wrong type or shape for {name}")));
         }
-        Ok(ALIGN as u64 + t.data_offsets[0])
+        Ok(self.data_start + t.data_offsets[0])
     }
 
-    fn check_layer(&self, matrix: &Matrix<'_>) -> Result<()> {
+    fn check_layer(&self, matrix: &Matrix<'_>, role: &str) -> Result<()> {
         if self.field("layer")?.parse::<u32>().ok() != Some(matrix.layer)
+            || self.meta.get("contents").is_some_and(|s| s != role)
+            || (self.field("scheme")? == NANO_SCHEME && matrix.set_id != NANO_SET)
             || self.meta.get("set_id").is_some_and(|s| s != matrix.set_id)
         {
             return Err(invalid("shard does not match the manifest layer or set"));
@@ -98,11 +130,29 @@ impl Header {
         let fields: Vec<_> = text
             .split(|c: char| c.is_whitespace() || c == ',')
             .collect();
+        let nano = self.field("scheme")? == NANO_SCHEME;
+        if nano {
+            let valid = match m.expert {
+                Expert::Shared => {
+                    m.hidden == 3072 && m.encoding.twice_k() == 12 && book.name() == "mul1-f16"
+                }
+                Expert::Routed(_) => {
+                    m.hidden == 768
+                        && m.experts == 512
+                        && matches!(m.encoding.twice_k(), 3 | 4 | 6)
+                        && book.name() == "pmul1x-f16"
+                }
+            };
+            if m.gated || m.intermediate != 4096 || !valid {
+                return Err(invalid("unexpected Nano expert layout"));
+            }
+        }
         if fields[0] != book.name()
-            || book
-                .multipliers()
-                .iter()
-                .any(|n| !fields.contains(&format!("0x{n:08x}").as_str()))
+            || (!nano
+                && book
+                    .multipliers()
+                    .iter()
+                    .any(|n| !fields.contains(&format!("0x{n:08x}").as_str())))
             || self.field("k")?.parse::<f64>().ok() != Some(f64::from(m.encoding.twice_k()) / 2.)
             || self.field("gate_up_order")? != "grouped"
             || self.field("down_order")? != "item128"
@@ -134,7 +184,7 @@ impl Header {
     }
 }
 
-/// Seekable index or width file. Opening reads only the 64 KiB header.
+/// Seekable index or width file. Opening reads only the header (at most 64 KiB).
 pub struct Shard<R> {
     source: R,
     header: Header,
@@ -146,12 +196,14 @@ impl<R: Read + Seek> Shard<R> {
         source.rewind()?;
         let mut len = [0; 8];
         source.read_exact(&mut len)?;
-        if u64::from_le_bytes(len) != (ALIGN - 8) as u64 {
-            return Err(invalid("expected a 64 KiB EXLR8 header"));
-        }
-        let mut json = vec![0; ALIGN - 8];
+        let start = u64::from_le_bytes(len)
+            .checked_add(8)
+            .filter(|&n| n <= file_len && n <= ALIGN as u64 && n % 8 == 0)
+            .ok_or_else(|| invalid("invalid EXLR8 header length"))?;
+        let mut json = vec![0; start as usize - 8];
         source.read_exact(&mut json)?;
-        let header: Header = serde_json::from_slice(&json)?;
+        let mut header: Header = serde_json::from_slice(&json)?;
+        header.data_start = start;
         header.validate(file_len)?;
         Ok(Self { source, header })
     }
@@ -266,8 +318,18 @@ impl Matrix<'_> {
         index: &mut Shard<I>,
         codes: &Shard<C>,
     ) -> Result<Prepared> {
-        index.header.check_layer(self)?;
-        codes.header.check_layer(self)?;
+        index.header.check_layer(self, "index")?;
+        codes.header.check_layer(self, "trellis")?;
+        if index.header.field("scheme")? != codes.header.field("scheme")?
+            || index.header.meta.get("weights_id") != codes.header.meta.get("weights_id")
+            || index
+                .header
+                .meta
+                .get("pad_halves")
+                .is_some_and(|v| Some(v) != codes.header.meta.get("pad_halves"))
+        {
+            return Err(invalid("mismatched index and width shard"));
+        }
         let (prefix, expert) = match self.expert {
             Expert::Routed(e) => ("", e),
             Expert::Shared => ("shared.", 0),

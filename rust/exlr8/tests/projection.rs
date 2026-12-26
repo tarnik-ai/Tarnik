@@ -483,6 +483,82 @@ fn corrupt_headers_ranges_and_data_leave_output_untouched() {
 }
 
 #[test]
+fn compact_index_reads_relative_to_its_own_header() -> Result<()> {
+    let f = fixture(Projection::Gate, false, false, 384, 256);
+    let matrix = f.manifest.matrix(5, f.expert, f.projection)?;
+    let mut codes = Shard::open(Cursor::new(f.codes.bytes()))?;
+    let mut header = f.index.header;
+    header["__metadata__"]["contents"] = json!("index");
+    let mut data = Vec::new();
+    let fields = header.as_object_mut().unwrap();
+    fields.retain(|name, _| !name.starts_with("__pad."));
+    for (name, tensor) in fields {
+        if name == "__metadata__" {
+            continue;
+        }
+        let [a, b]: [usize; 2] = serde_json::from_value(tensor["data_offsets"].clone())?;
+        let start = data.len();
+        data.extend_from_slice(&f.index.data[a..b]);
+        tensor["data_offsets"] = json!([start, data.len()]);
+    }
+    let size = 5896_u64;
+    let mut bytes = size.to_le_bytes().to_vec();
+    serde_json::to_writer(&mut bytes, &header)?;
+    bytes.resize(8 + size as usize, b' ');
+    bytes.extend_from_slice(&data);
+    let mut index = Shard::open(Cursor::new(&bytes))?;
+    let packed = matrix.pack(&mut index, &mut codes)?;
+    assert!(packed
+        .codes
+        .iter()
+        .enumerate()
+        .all(|(j, &b)| b == pattern(j)));
+    bytes.pop();
+    assert!(Shard::open(Cursor::new(bytes)).is_err());
+    Ok(())
+}
+
+#[test]
+fn nano_scheme_requires_matching_release_and_f16_codebook() -> Result<()> {
+    let set = "967cb28e8232d1a98b910fce99e8600f0ef1f1ca0fd117570abf43c45738868d";
+    let weights = "c72be3f5c5f7b41c0ed8fff15e244dd24895ea5dc9e9e2259085eb599b2de7c5";
+    let mut f = fixture(Projection::Down, true, false, 3072, 4096);
+    let manifest = Manifest::parse(&serde_json::to_vec(&json!({
+        "format":"exlr8-v4-manifest","set_id":set, "hidden_size":768,
+        "shared_expert":true,"shared_hidden_size":3072,"moe_intermediate_size":4096,
+        "nh":32,"num_experts":512,
+        "requires":{"trellis":["k2 pmul1x-f16","k6 mul1-f16"],"mixing":"uniform","stores":[]},
+        "layers":{"5":{"up":2,"down":2,"shared":{"up":6,"down":6}}}
+    }))?)?;
+    for (file, role, book) in [
+        (&mut f.index, "index", "routed=pmul1x-f16,shared=mul1-f16"),
+        (&mut f.codes, "trellis", "mul1-f16"),
+    ] {
+        let meta = &mut file.header["__metadata__"];
+        meta.as_object_mut().unwrap().remove("set_id");
+        meta["scheme"] = json!("exlr8-e4m3-v2");
+        meta["weights_id"] = json!(weights);
+        meta["contents"] = json!(role);
+        meta["codebook"] = json!(book);
+        meta["pad_halves"] = json!("false");
+    }
+    let mut index = Shard::open(Cursor::new(f.index.bytes()))?;
+    let mut bytes = f.codes.bytes();
+    let mut codes = Shard::open(Cursor::new(&bytes))?;
+    let m = manifest.matrix(5, f.expert, f.projection)?;
+    assert_eq!(m.pack(&mut index, &mut codes)?.codes.len(), 9437184);
+    let wrong = f.manifest.matrix(5, f.expert, f.projection)?;
+    assert!(wrong.pack(&mut index, &mut codes).is_err());
+    let at = bytes
+        .windows(weights.len())
+        .position(|s| s == weights.as_bytes())
+        .unwrap();
+    bytes[at] = b'0';
+    assert!(Shard::open(Cursor::new(bytes)).is_err());
+    Ok(())
+}
+
+#[test]
 fn pack_checks_all_units_and_excludes_unverified_padding() -> Result<()> {
     let mut f = fixture(Projection::Up, false, true, 384, 256);
     let m = f.manifest.matrix(5, f.expert, f.projection)?;
