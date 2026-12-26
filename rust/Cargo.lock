@@ -1540,6 +1540,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tarnik-tekken"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "fancy-regex",
+ "serde",
+ "serde_json",
+ "tokenizers",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
