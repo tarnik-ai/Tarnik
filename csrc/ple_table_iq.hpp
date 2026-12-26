@@ -2,6 +2,7 @@
 // resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and Linux O_DIRECT
 // reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
 // Tarnik modification: optional Rust FIFO index, ordering and direct I/O on Linux.
+// Tarnik modification: define 64-bit wraparound for the PLE hash.
 //
 // The PLE table is the first GGUF tensor: per_layer_token_embd.weight [128, rows]
 // (ne0 = 128 fast axis => one row per n-gram head entry, row_bytes = 4 blocks):
@@ -242,9 +243,13 @@ static void ple_resolve_rows(const int64_t* tok, int B, const int64_t* prev2, co
             t2 = (b >= 2) ? tok[b - 2] : ((b == 1) ? prev2[1] : prev2[0]);
         }
         if (t1 == PLE_EOS_ID) t2 = PLE_EOS_ID;
+        // Keep the low 64 bits of each product, then take a signed remainder.
+        const uint64_t two = (uint64_t(t0) * uint64_t(mult[0])) ^ (uint64_t(t1) * uint64_t(mult[1]));
+        const uint64_t three = two ^ (uint64_t(t2) * uint64_t(mult[2]));
         for (int h = 0; h < PLE_NUM_HEADS; ++h) {
-            int64_t mixed = (t0 * mult[0]) ^ (t1 * mult[1]);
-            if (h >= 8) mixed ^= (t2 * mult[2]);
+            const uint64_t bits = h < 8 ? two : three;
+            int64_t mixed;
+            std::memcpy(&mixed, &bits, sizeof mixed);
             int64_t vs = vsz[h];
             int64_t rem = mixed % vs;
             if (rem < 0) rem += vs;

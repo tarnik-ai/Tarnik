@@ -1,6 +1,7 @@
 // ple_row_check.cpp — CPU-only PLE table validation (runs with NO GPU and while the
 // production service is up). Validates csrc/ple_table_iq.hpp against the independent
 // Python golden reference (tools/ple_row_golden.py):
+// Tarnik modification: cover wrapping PLE products and a negative mixed value.
 //   1. GGUF parse + malformed-input rejection (magic/name/dims/type/rows/truncation)
 //   2. Golden row resolution: linear + tree (TreeSpec ple_prev) sequences
 //   3. Golden decode parity: f32-bit-exact IQ4_NL / Q8_0 / BF16 row dequant
@@ -96,6 +97,16 @@ static bool load_golden(const std::string& path, Golden& g) {
 
 int main(int argc, char** argv) {
     std::string dir = (argc > 1) ? argv[1] : "tests/ple_fixtures";
+
+    // tools/ple_row_golden.py gives mixed values 9223372036854527489 and -248282.
+    {
+        const int64_t tok[] = {248319}, prev[] = {3, 2}, mult[] = {INT64_MAX, INT64_MIN, INT64_MIN + 13};
+        int64_t offs[16]{}, sizes[16], rows[16];
+        std::fill_n(sizes, 16, 97);
+        ple_resolve_rows(tok, 1, prev, nullptr, mult, offs, sizes, rows);
+        for (int h = 0; h < 16; ++h)
+            check(rows[h] == (h < 8 ? 80 : 38), "signed PLE hash with wrapping products");
+    }
 
     // ---- 1. malformed-input rejection -------------------------------------
     {
