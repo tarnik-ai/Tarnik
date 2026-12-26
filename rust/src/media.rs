@@ -31,16 +31,18 @@ struct Grid {
     video: bool,
 }
 
-fn media_type(part: &Value) -> bool {
+pub(crate) fn is_vision(kind: &str) -> bool {
     matches!(
-        part.get("type").and_then(Value::as_str),
-        Some(
-            "image_url"
-                | "input_image"
-                | "image"
-                | "video"
-                | "video_url"
-                | "input_video"
+        kind,
+        "image_url" | "image" | "input_image" | "video" | "video_url"
+    )
+}
+
+pub(crate) fn is_media(kind: &str) -> bool {
+    is_vision(kind)
+        || matches!(
+            kind,
+            "input_video"
                 | "audio"
                 | "audio_url"
                 | "input_audio"
@@ -48,18 +50,18 @@ fn media_type(part: &Value) -> bool {
                 | "input_file"
                 | "document"
         )
-    )
 }
 
-/// Inspect content blocks only. Tool schemas and tool arguments are opaque.
+// Look only at content blocks. A tool argument or schema can contain a
+// "type": "image" field without being an actual media input.
 pub fn has_media(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(has_media),
         Value::Object(_) => {
-            media_type(value)
-                || value.get("content").is_some_and(has_media)
-                || (value["type"] == "function_call_output"
-                    && value.get("output").is_some_and(has_media))
+            let kind = value["type"].as_str().unwrap_or("");
+            is_media(kind)
+                || has_media(&value["content"])
+                || (kind == "function_call_output" && has_media(&value["output"]))
         }
         _ => false,
     }
@@ -100,7 +102,7 @@ pub fn prepare(messages: &mut [Value], vision_enabled: bool) -> Result<Media, St
             if part.get("content").is_some_and(has_media) {
                 return Err(UNSUPPORTED.into());
             }
-            if !media_type(part) {
+            if !is_media(part["type"].as_str().unwrap_or("")) {
                 continue;
             }
             let is_video = match part["type"].as_str() {

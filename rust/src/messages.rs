@@ -1,45 +1,13 @@
 //! Normalize request histories for the same chat template across all APIs.
-use crate::{tokenizer::python_json, toolcalls::parse_json};
+use crate::{
+    media::{has_media, is_media, is_vision},
+    tokenizer::python_json,
+    toolcalls::parse_json,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 const MEDIA_ERROR: &str = "media input is supported only on /v1/chat/completions";
-
-fn is_vision(kind: &str) -> bool {
-    matches!(
-        kind,
-        "image_url" | "image" | "input_image" | "video" | "video_url"
-    )
-}
-
-fn is_media(kind: &str) -> bool {
-    is_vision(kind)
-        || matches!(
-            kind,
-            "input_video"
-                | "audio"
-                | "audio_url"
-                | "input_audio"
-                | "file"
-                | "input_file"
-                | "document"
-        )
-}
-
-// Look only at content blocks. A tool argument or schema can contain a
-// "type": "image" field without being an actual media input.
-fn has_media(value: &Value) -> bool {
-    match value {
-        Value::Array(items) => items.iter().any(has_media),
-        Value::Object(_) => {
-            let kind = value["type"].as_str().unwrap_or("");
-            is_media(kind)
-                || has_media(&value["content"])
-                || (kind == "function_call_output" && has_media(&value["output"]))
-        }
-        _ => false,
-    }
-}
 
 fn check_blocks(blocks: &[Value], nested: bool) -> Result<(), String> {
     for part in blocks {
