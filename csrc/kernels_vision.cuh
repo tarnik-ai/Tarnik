@@ -1,4 +1,5 @@
 // kernels_vision.cuh - Qwen4-35B-A3B vision tower (mmproj / clip arch) for engine_iq.
+// Tarnik modification: enforce F16/F32 storage only for tensors consumed by the vision tower.
 //
 // Spec decoded from unsloth/Qwen4-35B-A3B-GGUF mmproj-F16.gguf:
 //   v.patch_embd.weight  [16,16,3,1152] F16   patch conv (im2col GEMM)
@@ -489,6 +490,10 @@ struct VisionTower {
             auto it = mf.tensors.find(name);
             if (it == mf.tensors.end()) { fprintf(stderr, "[vision] missing tensor %s\n", name.c_str()); return false; }
             const GgufTensor& gt = it->second;
+            if (gt.type != 0 && gt.type != 1) {
+                fprintf(stderr, "[vision] %s has GGML type %u, expected F32 or F16\n", name.c_str(), gt.type);
+                return false;
+            }
             size_t n = tbytes(gt);
             std::vector<uint8_t> raw(n * (gt.type == 0 ? 4 : 2));
             #ifdef _WIN32
