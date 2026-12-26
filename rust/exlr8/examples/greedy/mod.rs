@@ -1,4 +1,6 @@
-//! Shared greedy decoding and final-logit export for the CPU examples.
+//! Shared greedy decoding and logit export for the CPU examples.
+mod dump;
+pub use dump::dump;
 #[cfg(feature = "native-projection")]
 mod native;
 mod worker;
@@ -24,6 +26,9 @@ pub struct Decode {
     /// Save the final logits in a new file as little-endian f32 values
     #[arg(long)]
     logits_out: Option<PathBuf>,
+    /// Read corpus metadata on stdin and save all teacher-forced rows as f32 Q4LG
+    #[arg(long, value_name="FILE", conflicts_with_all = ["serve_stdin", "logits_out", "max_new_tokens"])]
+    pub dump_logits: Option<PathBuf>,
     /// Use the linked C++ or CUDA expert projection
     #[cfg(feature = "native-projection")]
     #[arg(long)]
@@ -98,6 +103,7 @@ mod tests {
             max_seq: 256,
             max_new_tokens: 3,
             logits_out: None,
+            dump_logits: None,
             #[cfg(feature = "native-projection")]
             native_projection: false,
         };

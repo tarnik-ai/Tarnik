@@ -240,6 +240,47 @@ curl -fsS http://127.0.0.1:18080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Hi"}],"reasoning_effort":"off","temperature":0,"max_tokens":1}'
 ```
 
+## Full-vocabulary comparisons
+
+Both text examples accept `--dump-logits FILE` with a local corpus metadata
+JSON document on stdin. Use the same tokenizer, input IDs, sequence order
+and evaluation mask for every run of a given model. For Qwen4, use the
+`.meta.json` from [eval_kld.py](../../tools/eval_kld.py) or a small fixture
+such as `{"vocab_size":248320,"sequences":[{"ids":[17,29,41]}]}`.
+Nano needs its own Tekken corpus with vocabulary size 262144.
+
+The example forces each input token, including stop IDs, and writes one
+full row of next-token logits per position, including the last row of each
+sequence. Every sequence starts with an empty prefix. The file appears only
+after all rows succeed. Use a new filename. Each row needs about 1 MiB on
+disk. Generation flags, `--ids` and stdin worker mode are unavailable here.
+
+Run from the repository root with the verified local files and an independent
+reference dump for the same inputs. The comparison requires Python and NumPy.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --release --locked --offline \
+  -p tarnik-exlr8 --example qwen4_text --example nano_text
+out=$(mktemp -d)
+rust/target/release/examples/qwen4_text "$QWEN_MODEL" --profile v3-32g \
+  --dump-logits "$out/qwen.q4lg" < "$QWEN_META"
+python3 tools/eval_kld.py compare --meta "$QWEN_META" --ref "$QWEN_REFERENCE" \
+  --cand rust="$out/qwen.q4lg" --out "$out/qwen.json"
+rust/target/release/examples/nano_text "$NANO_MODEL" "$NANO_PROFILE" \
+  --dump-logits "$out/nano.q4lg" < "$NANO_META"
+python3 tools/eval_kld.py compare --meta "$NANO_META" --ref "$NANO_REFERENCE" \
+  --cand rust="$out/nano.q4lg" --out "$out/nano.json"
+```
+
+The Q4LG header is `Q4LG` followed by three little-endian u32 values giving
+the row count, vocabulary size and bits per logit. Payloads are row-major
+little-endian floats. The Rust examples write 32-bit values. The comparison
+also accepts existing 16-bit dumps, checks all rows for finite values and
+scores position `i` against token `i+1` within its sequence. Optional
+`eval_positions` lists select the scored rows. KL is computed in float64
+from reference to candidate. `--ref-model` is a report label. Record the
+model revision and corpus hash separately because Q4LG stores neither.
+
 ## Mistral 5 Nano metadata and CPU routing
 
 `mistral5::Layout::from_params` checks selected text architecture fields in

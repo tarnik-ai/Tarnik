@@ -79,6 +79,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             args.decode.configure(profile(&args.root, &args.profile)?),
         )
     };
+    if let Some(path) = &args.decode.dump_logits {
+        return Ok(greedy::dump(
+            path,
+            io::stdin().lock(),
+            open,
+            Qwen4::step,
+            Qwen4::reset,
+        )?);
+    }
     if args.decode.serve_stdin {
         return Ok(args.decode.serve(
             &format!("Qwen4 {}", args.profile),

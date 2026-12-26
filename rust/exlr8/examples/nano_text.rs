@@ -24,7 +24,7 @@ struct Args {
     /// Path to one of the six JSON expert profiles
     manifest: PathBuf,
     /// Read an array of token IDs from stdin instead of a text Chat object
-    #[arg(long, conflicts_with = "serve_stdin")]
+    #[arg(long, conflicts_with_all = ["serve_stdin", "dump_logits"])]
     ids: bool,
     #[command(flatten)]
     decode: greedy::Decode,
@@ -35,6 +35,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (layout, manifest, profile) =
         common::metadata(&args.root.join("params.json"), &args.manifest)?;
     let open = || Nano::open(&args.root, layout, args.decode.configure(manifest));
+    if let Some(path) = &args.decode.dump_logits {
+        return Ok(greedy::dump(
+            path,
+            io::stdin().lock(),
+            open,
+            Nano::step,
+            Nano::reset,
+        )?);
+    }
     if args.decode.serve_stdin {
         return Ok(args.decode.serve(
             &format!("Mistral 5 Nano {profile}"),
@@ -107,6 +116,20 @@ mod tests {
         let base = ["nano_text", "root", "profile", "--serve-stdin"];
         assert!(Args::try_parse_from(base).is_ok());
         assert!(Args::try_parse_from(base.into_iter().chain(["--ids"])).is_err());
+    }
+
+    #[test]
+    fn corpus_export_excludes_generation_options() {
+        let base = ["nano_text", "root", "profile", "--dump-logits", "out"];
+        assert!(Args::try_parse_from(base).is_ok());
+        for flag in [
+            "--ids",
+            "--serve-stdin",
+            "--logits-out=x",
+            "--max-new-tokens=2",
+        ] {
+            assert!(Args::try_parse_from(base.into_iter().chain([flag])).is_err());
+        }
     }
 
     #[test]
