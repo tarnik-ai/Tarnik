@@ -87,6 +87,27 @@ The tests use sparse synthetic files at the stated dimensions and compare
 with dense f64 products over the same decoded tiles. The optional timer measures
 a warm single CPU thread and excludes shard opening and dense input preparation.
 
+### Qwen4 v3-32g vocabulary
+
+`qwen4::Vocab::open(root, &manifest)` opens the [selected vocabulary file](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/dense/v3-healed-32g)
+at `dense/v3-healed-32g/exlr8-vocab.safetensors`. This release labels the
+container `exlr8-v2` and includes v4 `matrices` descriptions. The generic
+[Python loader](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/loader/exlr8.py#L635-L642)
+rejects this combination. This entry point checks the two exact layouts
+and matches nonzero [legacy record fields](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/exlr8/src/format.rs#L40-L100)
+to the descriptions.
+
+* `vocab.embedding(token_id)` returns 2048 f32 values from one E4M3FN row
+  multiplied by its f32 scale. The caller handles stream expansion.
+* `vocab.logits(&mixed)` takes 2048 final mixed values and returns 248320
+  logits in token ID order. It streams the [INT8 g32 head](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L492-L508)
+  with one fp16 scale per 32 inputs and f64 accumulation.
+
+Both methods check [XXH64 over each accessed 128-row block](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L470-L474)
+before decoding. Run `cargo test --locked --offline --release --test qwen_vocab`
+for full-dimensional synthetic coverage. The layout was checked against the
+published JSON header. Validation with actual model payloads remains pending.
+
 ## Mistral 5 Nano metadata and CPU routing
 
 `mistral5::Layout::from_params` checks selected text architecture fields in

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Result, Seek};
 
 mod dense;
+pub use crate::shard::Vocab;
 pub use dense::DenseLayer;
 
 fn sigmoid(x: f32) -> f32 {
