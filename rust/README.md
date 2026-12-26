@@ -20,6 +20,9 @@ server=rust/target/release/tarnik-server
 
 The preview needs a tokenizer directory. It resolves the command without
 starting a worker. It cannot establish model or device compatibility.
+Add `--validate-models` to inspect [model headers and tensor ranges](hostio/README.md)
+before a preview or launch. This optional check applies only to built-in
+commands. Use `--dry-run --json --validate-models` for a read-only check.
 Use the same local native build and files for both servers. The normal model
 layout is described in the [installation guide](../install.md).
 

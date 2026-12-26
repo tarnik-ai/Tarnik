@@ -517,8 +517,15 @@ async fn serve(args: Args) -> Result<(), String> {
         return Err("non-loopback binding requires --api-key or QWEN4_API_KEY".into());
     }
     let mut launch = args.resolve().await?;
+    if args.validate_models {
+        tarnik_hostio::preflight(&launch.argv)
+            .map_err(|e| format!("model validation failed: {e}"))?;
+    }
     if args.dry_run {
-        let plan = launch.preview(args.engine_cmd.is_some());
+        let mut plan = launch.preview(args.engine_cmd.is_some());
+        if args.validate_models {
+            plan["validated_model_headers"] = json!(true);
+        }
         println!(
             "{}",
             if args.json {

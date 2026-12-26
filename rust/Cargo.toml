@@ -1,3 +1,7 @@
+[workspace]
+members = ["hostio"]
+resolver = "3"
+
 [package]
 name = "tarnik-server"
 version = "0.5.1-rc.1"
@@ -22,6 +26,7 @@ regex = "1"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 subtle = "2"
+tarnik-hostio = { path = "hostio" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }

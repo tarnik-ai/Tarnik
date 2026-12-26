@@ -93,6 +93,12 @@ pub struct Args {
     pub default_min_p: f64,
     #[arg(long)]
     pub dry_run: bool,
+    #[arg(
+        long,
+        conflicts_with = "engine_cmd",
+        help = "Check built-in model headers before startup or dry-run output"
+    )]
+    pub validate_models: bool,
     #[arg(long, requires = "dry_run")]
     pub json: bool,
 }

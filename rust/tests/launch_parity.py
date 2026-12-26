@@ -63,6 +63,12 @@ esac
                     assert actual == expected, (mib, markers, flags, actual, expected)
                     checked += 1
         print(f"{checked} launch previews matched")
+        env.update(CUDA_VISIBLE_DEVICES="")
+        for track in ("iq3_xxs", "nvfp4"):
+            result = subprocess.run([binary, *args, "--validate-models", "--track", track],
+                                    env=env, cwd=root, capture_output=True, text=True, timeout=10)
+            assert result.returncode and not result.stdout
+            assert "model validation failed: --model" in result.stderr, result.stderr
 
 
 if __name__ == "__main__":
