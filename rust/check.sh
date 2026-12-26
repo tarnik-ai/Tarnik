@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux CPU-only verification of the native protocol and both HTTP frontends.
+# Linux CPU verification of the optional Host, native protocol and both HTTP frontends.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONPATH="$PWD" PYTHONDONTWRITEBYTECODE=1 CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1
@@ -28,6 +28,7 @@ export TARNIK_SAMPLE_WORKER="$fixture/sampler"
     cargo test --locked -p tarnik-server --lib -- --ignored --nocapture "${filters[@]}"
     cargo build --release --locked -p tarnik-server
 )
+python3 rust/host/tests/verify.py
 python3 -m unittest tests.test_server_parity
 export TARNIK_TEST_SERVER="$CARGO_TARGET_DIR/release/tarnik-server"
 "$TARNIK_TEST_SERVER" --version

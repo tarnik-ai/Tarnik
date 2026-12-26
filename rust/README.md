@@ -3,6 +3,8 @@
 This opt-in foreground server speaks the [native worker protocol](../docs/native-stdin.md).
 It reuses one local engine, a local Qwen tokenizer and the bundled chat UI.
 The standard installer, `qwen4 serve` and daemon still use the Python reference.
+The [optional Linux Rust Host](host/README.md) can be tested separately with
+either frontend. The Rust server does not require this engine build.
 Use a separate loopback port for comparisons. The Rust executable needs no Python interpreter.
 
 ## Build and preview
@@ -74,7 +76,8 @@ The two servers use the same local file layout. No model conversion is required.
 Use Bash, a C++17 compiler, Python 3, Rustfmt and Clippy. The first command
 uses a tiny generated tokenizer. It runs Rust unit tests, a native C++
 sampling fixture, Python contract comparisons, mock device selection, HTTP
-replays and Linux process lifecycle checks. The optional second command adds
+replays, Linux process lifecycle checks and the Host CPU comparison suite.
+Use a filesystem that supports large sparse files. The optional second command adds
 the real tokenizer, template and synthetic images and video. Install Jinja2,
 Pillow, tokenizers and FFmpeg before that run. Neither command fetches weights.
 
