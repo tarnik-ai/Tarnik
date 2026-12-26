@@ -1,3 +1,9 @@
+#[path = "mistral5/residual.rs"]
+mod residual;
+
+#[path = "mistral5/ffn.rs"]
+mod ffn;
+
 use serde_json::{json, Value};
 use tarnik_exlr8::{
     mistral5::{route, Layout},
@@ -58,8 +64,9 @@ fn params() -> Value {
     json!({
         "dim":3072, "hidden_dim":12288, "vocab_size":262144, "n_layers":72,
         "n_heads":16, "n_kv_heads":1, "head_dim":256, "nope":"nope",
-        "hybrid_layer_pattern":pattern, "residual":{"wide_residual":{"num_residuals":3}},
-        "ffn_type":"squared_relu", "squared_relu_tanh_clamp_scale":16,
+        "hybrid_layer_pattern":pattern, "residual":{"wide_residual":{
+            "num_residuals":3,"wide_embedding":false,"retention":{"max_forget":0.1}}},
+        "ffn_type":"squared_relu", "squared_relu_tanh_clamp_scale":16, "norm_eps":1e-5,
         "gdp":{"n_qk_heads":24, "n_v_heads":24, "qk_head_dim":128, "v_head_dim":64,
                "conv_kernel_size":4, "num_householder":3},
         "dsa":{"n_heads":4, "head_dim":128, "topk":2048, "rope_head_dim":0, "sharing":sharing},
@@ -81,6 +88,9 @@ fn architecture_and_expert_layout_are_checked_independently() {
     );
     for (field, bad) in [
         ("/moe/router_bias_space", json!("logit")),
+        ("/norm_eps", json!(1e-6)),
+        ("/residual/wide_residual/wide_embedding", json!(true)),
+        ("/residual/wide_residual/retention/max_forget", json!(0.2)),
         ("/moe/routed_scale", json!(1.0)),
         ("/dsa/sharing", json!("off")),
         ("/hybrid_layer_pattern", json!("E")),

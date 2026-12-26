@@ -112,11 +112,68 @@ stable softmax in f64 and returns fp32 heads before the output projection.
 Run `cargo test --locked --offline --test mistral5_attention` from this crate
 to compare synthetic prefill and decode rows with a dense masked reference.
 
-Index normalization, input and output projections, FP8 storage and tree masking
-are outside this reference. Other missing model stages include GDP,
-wide residual streams, the shortcut and shared FFNs, [Tekken
-tokenization](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/tokenize/src/tekken.rs#L47-L86),
-chat formatting, vision and multi-token prediction.
+The head and index functions take precomputed projections. FP8 storage and
+tree masking are outside this reference.
+
+### Gated DeltaProduct
+
+`mistral5::gdp_head_step` updates one 128 × 64 state for one token and one of
+24 heads. The input carries convolved, SiLU-activated queries, keys and
+values and unactivated gates. The [reference recurrence](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/ir/interp/src/cpu_tree.rs#L168-L300)
+decays the state once and applies three rank-one corrections in order.
+Run `cargo test --locked --offline --test mistral5 gdp::` for a comparison
+against explicit f64 matrix products.
+
+### Mistral 5 Nano latent expert FFN
+
+`mistral5::ffn` returns one 3072-value update before the residual write.
+Pass `FfnInputs` with the normalized [pre-mixer shortcut and post-mixer FFN input](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/mod.rs#L354-L421),
+the dequantized router, score bias, latent down and up projections and RMSNorm
+gain. Dense matrices use row-major [input, output] order.
+The callback fills an unweighted up or down projection for each expert.
+
+Following the [Nano expert block](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L95-L257),
+the shortcut supplies both the router and the 768-value latent vector.
+Ten routed experts and one independent 3072-wide shared expert each use
+4096 intermediate values with `max(0, 16 tanh(x / 16))²`. The routed sum
+passes through [weighted RMSNorm](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/rules/rows/src/norm/rms_norm.rs#L10-L36)
+with epsilon 1e-5 and the up projection before adding the shared output.
+
+`layout.exlr8_ffn(&manifest, layer, &mut index, &mut codes, inputs)` binds
+the same math to `Matrix::matvec` with one layer index and a
+`BTreeMap<Encoding, Shard<_>>` of width files, including shared K6.
+The reference uses f64 accumulation for the supplied dense matrices and
+latent mix. Dense weight loading, stream readouts and device rounding
+remain outside this API. Run `cargo test --locked --offline --test mistral5 ffn::`
+to check the synthetic model math and errors. No model files are required.
+
+### Three residual streams and dense FFNs
+
+`layout.sublayers()` lists 72 updates in execution order. Each `Sublayer`
+carries the [source ID for its weights](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/bundle/moe/src/family/mistral5.rs#L414-L488).
+A dense FFN uses its own sublayer ID. A routed FFN uses the preceding mixer's ID.
+
+`layout.wide_row(embedding, connections, final_read, update)` accepts one
+3072-value embedding, an ordered `Connection` per sublayer and a final
+`Readout`. It validates all connections before calling the first mixer.
+The [three streams](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L27-L91)
+start as copies of the embedding. Independent sigmoid weights mix them before
+RMSNorm. Writes keep `1 - 0.1 sigmoid(-retention_logit)` of each stream and
+add `2 sigmoid(write_logit)` times the update.
+
+The callback receives a `Sublayer`, its normalized input and an optional
+shortcut. A routed FFN gets its [shortcut before the mixer writes](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/mod.rs#L354-L426)
+and its ordinary input afterwards. Return 3072 values after the output
+projection. For dense steps, `dense_ffn(x, w1, w2)` applies the
+[clamped squared ReLU block](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L93-L116)
+with dequantized row-major matrices [3072, 12288] and [12288, 3072].
+The result of `wide_row` is the [normalized readout before the vocabulary head](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/mod.rs#L428-L455).
+Mixer state, projected inputs, output weights and vocabulary projection remain
+the caller's responsibility.
+
+Run `cargo test --locked --offline --release --test mistral5 residual:: -- --nocapture`
+for the synthetic order, error and numeric checks. The dense test uses two
+sparse matrices in full-size f32 buffers totaling 288 MiB.
 
 ## Limits and sources
 

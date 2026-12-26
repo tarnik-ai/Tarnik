@@ -1,8 +1,14 @@
-//! Mistral 5 Nano 95B preview. Architecture checks and routing start from
-//! model parameters and router logits. Only the manifest check uses EXLR8.
+//! Mistral 5 Nano 95B preview. Model math accepts dequantized inputs.
+//! Layout checks and its EXLR8 adapter bind expert projections to shards.
 use crate::{invalid, Codebook, Expert, Manifest, Projection};
 use serde_json::Value;
 use std::io::Result;
+
+mod residual;
+pub use residual::{dense_ffn, Connection, Readout, Sublayer};
+
+mod ffn;
+pub use ffn::{ffn, FfnInputs};
 
 mod attention;
 pub use attention::{sparse_index_row, sparse_mqa_row};
@@ -16,6 +22,7 @@ const SCALE: f32 = 3.16;
 #[derive(Debug)]
 pub struct Layout {
     routed: Vec<u32>,
+    sublayers: Vec<Sublayer>,
 }
 
 impl Layout {
@@ -24,12 +31,12 @@ impl Layout {
     pub fn from_params(bytes: &[u8]) -> Result<Self> {
         let p: Value = serde_json::from_slice(bytes)?;
         for (key, expected) in [
-            ("/dim", 3072),
+            ("/dim", ffn::HIDDEN as u64),
             ("/n_layers", 72),
             ("/n_heads", attention::HEADS as u64),
             ("/n_kv_heads", 1),
             ("/head_dim", attention::DIM as u64),
-            ("/hidden_dim", 12288),
+            ("/hidden_dim", residual::DENSE as u64),
             ("/vocab_size", 262144),
             ("/residual/wide_residual/num_residuals", 3),
             ("/gdp/n_qk_heads", 24),
@@ -63,6 +70,14 @@ impl Layout {
                 return Err(invalid(format!("expected {key} = true")));
             }
         }
+        if p.pointer("/residual/wide_residual/wide_embedding")
+            .and_then(Value::as_bool)
+            != Some(false)
+        {
+            return Err(invalid(
+                "expected one embedding repeated across three streams",
+            ));
+        }
         let text = |key: &str| {
             p.pointer(key)
                 .and_then(Value::as_str)
@@ -80,7 +95,12 @@ impl Layout {
         }
         for (key, expected) in [
             ("/moe/routed_scale", SCALE),
-            ("/squared_relu_tanh_clamp_scale", 16.0),
+            ("/squared_relu_tanh_clamp_scale", ffn::CLAMP),
+            ("/norm_eps", ffn::EPS),
+            (
+                "/residual/wide_residual/retention/max_forget",
+                residual::MAX_FORGET,
+            ),
         ] {
             if p.pointer(key).and_then(Value::as_f64).map(|x| x as f32) != Some(expected) {
                 return Err(invalid(format!("expected {key} = {expected}")));
@@ -94,6 +114,7 @@ impl Layout {
             return Err(invalid("expected a 72-sublayer hybrid pattern"));
         }
         let mut routed = Vec::new();
+        let mut sublayers = Vec::with_capacity(pattern.len());
         let mut indexers = sharing.split(',');
         let (mut gdp, mut mqa, mut dense) = (0, 0, 0);
         let mut mixer = false;
@@ -101,14 +122,27 @@ impl Layout {
             if indexers.next() != Some(if ch == b'*' { "full" } else { "off" }) {
                 return Err(invalid(format!("wrong DSA sharing at sublayer {i}")));
             }
-            // The on-disk layer ID is the preceding mixer's sublayer number.
-            match ch {
-                b'M' => gdp += 1,
-                b'*' => mqa += 1,
-                b'-' if mixer => dense += 1,
-                b'E' if mixer => routed.push((i - 1) as u32),
+            let id = i as u32;
+            sublayers.push(match ch {
+                b'M' => {
+                    gdp += 1;
+                    Sublayer::Gdp(id)
+                }
+                b'*' => {
+                    mqa += 1;
+                    Sublayer::SparseMqa(id)
+                }
+                b'-' if mixer => {
+                    dense += 1;
+                    Sublayer::Dense(id)
+                }
+                // Shortcut MoE weights belong to the preceding mixer.
+                b'E' if mixer => {
+                    routed.push(id - 1);
+                    Sublayer::Routed(id - 1)
+                }
                 _ => return Err(invalid(format!("invalid hybrid sublayer {i}"))),
-            }
+            });
             mixer = matches!(ch, b'M' | b'*');
         }
         if indexers.next().is_some() || (gdp, mqa, dense) != (32, 8, 4) || routed.len() != 28 {
@@ -116,7 +150,7 @@ impl Layout {
                 "expected 32 GDP, 8 sparse MQA, 4 dense and 28 routed sublayers",
             ));
         }
-        Ok(Self { routed })
+        Ok(Self { routed, sublayers })
     }
 
     /// The manifest's nonconsecutive IDs in execution order.
