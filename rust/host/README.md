@@ -24,6 +24,12 @@ generation cancellation. Tests omit checkpoint DMA and substitute CPU storage
 for Q4B device memory. The optional server-side
 [model preflight](../hostio/README.md) is a separate check.
 
+The normal FP8 PLE check stops at a simulated allocation failure after the
+header checks. On a Linux machine with more than 24 GiB of available RAM,
+`TARNIK_TEST_FP8_TABLE=1 python3 rust/host/tests/verify.py` also copies a full
+20,480,458,752-byte synthetic table in each implementation, one at a time.
+It checks the last byte of each shard in CPU memory. The file is sparse.
+
 ## Build and select
 
 Use a compatible Linux CUDA toolkit and host compiler. Set `NVCC`, `CCBIN`
@@ -63,6 +69,10 @@ All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
   the payload synchronously and records device offsets. Rust releases the
   mapping before returning. Do not modify mapped files in place. An I/O error
   invalidates the transfer and the engine stops loading.
+* The NVFP4 PLE reader validates all 128 logical shards before requesting a
+  pinned allocation from C++. Rust reads into disjoint slots through the
+  same open file handles, with up to 16 scoped threads. C++ owns the buffer
+  and releases it on a read error or when the table is destroyed.
 
 CUDA kernels, Metal and the Windows mapped-file paths remain native. Device
 placement, memory pressure, numerical quality and inference timings require a

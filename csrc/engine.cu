@@ -1,6 +1,6 @@
 // qwen4_fast — Zero-Python C++17 / Blackwell sm_120a CUDA Inference Engine
 // for Qwen4-35B-A3B-NVFP4 + DFlash2 Parallel Block Speculative Decoding.
-// Tarnik modification: optional Rust QSA cache planning and validated Q4B uploads.
+// Tarnik modification: optional Rust QSA cache planning, Q4B uploads and FP8 PLE reads.
 // Tarnik modification: check 64-bit PLE shard offsets on Windows and POSIX.
 //
 // Highlights:
@@ -274,7 +274,7 @@ struct Q4BGpuBundle {
 
 // ============================================================================
 // Direct Zero-Copy UVA Pinned Host Loader for 128 FP8 PLE Shards (20.48 GB)
-// Scans the 7 safetensors headers and preads all 128 shards in parallel straight
+// Scans the safetensors headers and preads all 128 shards in parallel straight
 // into cudaHostAllocMapped memory!
 // ============================================================================
 struct PleHostTable {
@@ -288,6 +288,20 @@ struct PleHostTable {
     void load_from_safetensors_dir(const std::string& dir) {
         auto t0 = std::chrono::high_resolution_clock::now();
         total_bytes = NUM_SHARDS * SHARD_ROWS * PLE_HEAD_DIM; // 20,480,458,752 bytes
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
+        auto allocate = [](void* ctx, size_t bytes) noexcept -> uint8_t* {
+            auto& ple = *static_cast<PleHostTable*>(ctx);
+            if (bytes != ple.total_bytes) return nullptr;
+            CUDA_CHECK(cudaHostAlloc(&ple.h_ptr, bytes, cudaHostAllocMapped));
+            return ple.h_ptr;
+        };
+        if (const char* error = tarnik_load_fp8_ple(dir.c_str(), this, allocate)) {
+            if (h_ptr) cudaFreeHost(h_ptr);
+            fprintf(stderr, "%s: %s\n", dir.c_str(), error);
+            std::exit(1);
+        }
+        CUDA_CHECK(cudaHostGetDevicePointer(&d_ptr, h_ptr, 0));
+#else
         CUDA_CHECK(cudaHostAlloc(&h_ptr, total_bytes, cudaHostAllocMapped));
         CUDA_CHECK(cudaHostGetDevicePointer(&d_ptr, h_ptr, 0));
 
@@ -436,6 +450,7 @@ struct PleHostTable {
             close(fd);
         }
 #endif
+#endif  // TARNIK_RUST_HOST
         auto t1 = std::chrono::high_resolution_clock::now();
         double s = std::chrono::duration<double>(t1 - t0).count();
         printf("Loaded 128 FP8 PLE shards (%.2f GB) into zero-copy UVA pinned RAM in %.2fs (%.1f GB/s)\n",

@@ -1,10 +1,11 @@
 //! Synchronous RAM-mode PLE load. No caller pointers survive the call.
 use crate::rows::tarnik_read_model_rows;
-use std::ffi::{CStr, OsStr, c_char};
+use std::ffi::{CStr, OsStr, c_char, c_void};
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::panic::catch_unwind;
-use tarnik_hostio::{ModelFile, PLE_TENSOR};
+use tarnik_hostio::{FP8_SHARD_BYTES, Fp8Shard, ModelFile, PLE_TENSOR, fp8_ple};
 
 /// Return null on success, otherwise a static diagnostic. Discard the
 /// destination on error since a failed read can leave a partial table.
@@ -51,5 +52,91 @@ pub unsafe extern "C" fn tarnik_load_ple_ram(
         Ok(Ok(error)) => error,
         Ok(Err(msg)) => msg.as_ptr(),
         Err(_) => c"PLE RAM reader panicked".as_ptr(),
+    }
+}
+
+// Match the native parallel reader. Each scoped task owns disjoint slots and
+// uses positional reads, even when several slots share a physical file.
+fn fill_fp8(shards: &[Fp8Shard], dst: &mut [MaybeUninit<u8>]) -> bool {
+    let width = FP8_SHARD_BYTES as usize;
+    let per_thread = shards.len().div_ceil(16);
+    std::thread::scope(|scope| {
+        let mut tasks = Vec::new();
+        for (group, out) in shards
+            .chunks(per_thread)
+            .zip(dst.chunks_mut(per_thread * width))
+        {
+            tasks.push(scope.spawn(move || {
+                group
+                    .iter()
+                    .zip(out.chunks_exact_mut(width))
+                    .all(|(shard, buf)| {
+                        // SAFETY: The validated descriptor stays open through the
+                        // join. This worker exclusively owns the complete shard.
+                        unsafe {
+                            tarnik_read_model_rows(
+                                shard.file.as_raw_fd(),
+                                shard.offset,
+                                buf.as_mut_ptr().cast(),
+                                width,
+                                width,
+                                width,
+                                1,
+                            )
+                            .is_null()
+                        }
+                    })
+            }));
+        }
+        tasks.into_iter().all(|task| task.join().unwrap_or(false))
+    })
+}
+
+type Allocate = unsafe extern "C" fn(*mut c_void, usize) -> *mut u8;
+
+/// Validate the 128 logical shards, then fill the caller's host allocation.
+/// Returns null on success and a static diagnostic on failure.
+///
+/// # Safety
+/// Supply a NUL-terminated directory path and live context. The callback
+/// must not throw. It returns null or exclusive memory of the requested
+/// size, valid through this call. Discard its contents on any error.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tarnik_load_fp8_ple(
+    dir: *const c_char,
+    ctx: *mut c_void,
+    allocate: Option<Allocate>,
+) -> *const c_char {
+    let result = catch_unwind(|| -> Result<(), &'static CStr> {
+        if dir.is_null() || ctx.is_null() {
+            return Err(c"Invalid FP8 PLE directory or context");
+        }
+        let allocate = allocate.ok_or(c"Missing FP8 PLE allocator")?;
+        // SAFETY: The caller keeps the path and context live.
+        let path = unsafe { CStr::from_ptr(dir) };
+        let shards = fp8_ple(OsStr::from_bytes(path.to_bytes()))
+            .map_err(|_| c"Invalid FP8 PLE shards, check --validate-models")?;
+        let bytes = (shards.len() as u64 * FP8_SHARD_BYTES)
+            .try_into()
+            .ok()
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(c"FP8 PLE table exceeds addressable memory")?;
+        // SAFETY: The allocator lends exactly this much exclusive storage.
+        let ptr = unsafe { allocate(ctx, bytes) };
+        if ptr.is_null() {
+            return Err(c"FP8 PLE allocation failed");
+        }
+        // SAFETY: This does not read the uninitialized bytes. All tasks
+        // join before the storage goes back to the caller.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), bytes) };
+        if !fill_fp8(&shards, dst) {
+            return Err(c"Short FP8 PLE read or I/O error");
+        }
+        Ok(())
+    });
+    match result {
+        Ok(Ok(())) => std::ptr::null(),
+        Ok(Err(msg)) => msg.as_ptr(),
+        Err(_) => c"FP8 PLE reader panicked".as_ptr(),
     }
 }

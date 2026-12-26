@@ -44,6 +44,12 @@ const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
                                uint64_t rows, uint32_t ggml_type,
                                uint8_t* dst, size_t dst_len);
 
+// Validate all FP8 shards before requesting one exclusive host allocation.
+// Return NULL from allocate on failure. The caller owns the buffer even on
+// a subsequent read error. No borrowed memory survives the synchronous call.
+typedef uint8_t* (*TarnikPleAllocate)(void* ctx, size_t bytes);
+const char* tarnik_load_fp8_ple(const char* dir, void* ctx, TarnikPleAllocate allocate);
+
 // Scatter rows of width bytes into a writable buffer. Both fd and dst are
 // borrowed synchronously. On error discard the partially written buffer.
 const char* tarnik_read_model_rows(int fd, uint64_t offset, void* dst, size_t dst_len,
