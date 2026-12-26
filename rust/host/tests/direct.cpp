@@ -110,6 +110,20 @@ int main(int argc, char** argv) {
     std::fill(ids.begin(), ids.end(), 0);  // two block requests per row, only two distinct blocks
     batch(0);
     assert(calls == 2);
+    // Eviction cannot replace a hit before this batch has been assembled.
+    assert(reader.set_row_cache(2, err));
+    ids = {0, 1}; batch(0);
+    ids = {2, 0, 2, 1}; batch(2);
+    ids = {1, 2, 2}; batch(3);
+    ids = {3, 4, 3, 5, 3}; batch(0); // 3 is reinserted after eviction.
+    ids = {3, 5}; batch(2);
+    assert(!reader.set_row_cache(q4iq::PLE_DIRECT_CACHE_MAX + 1, err));
+    assert(!ftruncate(fd, info.file_size - 1));
+    assert(!read(4000) && err == "pread hit EOF (truncated PLE table)");
+    assert(pwrite(fd, &data.back(), 1, info.file_size - 1) == 1);
+    batch(2); // a failed read cannot retire a cached row
+    assert(reader.set_row_cache(0, err));
+    batch(0);
     assert(lseek(reader.fd, 0, SEEK_CUR) == 0 && lseek(reader.fd_buf, 0, SEEK_CUR) == 0);
     close(fd);
     puts("Direct PLE: >4 GiB offsets, crossing, tail, EINTR, short read, EIO and truncation recovery passed");

@@ -5,6 +5,8 @@ mod kv;
 mod placement;
 #[cfg(target_os = "linux")]
 mod ple;
+#[cfg(target_os = "linux")]
+mod ple_cache;
 mod prefix;
 #[cfg(target_os = "linux")]
 mod q4b;

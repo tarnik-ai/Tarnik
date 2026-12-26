@@ -74,6 +74,16 @@ const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
 typedef uint8_t* (*TarnikPleAllocate)(void* ctx, size_t bytes);
 const char* tarnik_load_fp8_ple(const char* dir, void* ctx, TarnikPleAllocate allocate);
 
+// One exclusive FIFO index per reader. C++ retains all row data.
+typedef struct TarnikPleCache TarnikPleCache;
+TarnikPleCache* tarnik_ple_cache_new(size_t capacity);
+void tarnik_ple_cache_free(TarnikPleCache*);
+// Disjoint arrays of n IDs and slots. Probe returns hit slots or UINT32_MAX.
+// After validating and assembling the same batch, commit returns write slots
+// in row order or UINT32_MAX to skip. Never commit a failed read.
+bool tarnik_ple_cache_slots(TarnikPleCache*, const int64_t* rows, uint32_t* slots,
+                            size_t n, bool commit);
+
 // Two disjoint arrays of len uint32_t. Replace request IDs by their slots in
 // the sorted unique blocks. Return the block count, zero on empty or invalid input.
 size_t tarnik_ple_block_slots(uint32_t* requests, uint32_t* blocks, size_t len);

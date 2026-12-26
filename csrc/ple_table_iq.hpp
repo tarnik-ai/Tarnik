@@ -1,7 +1,7 @@
 // ple_table_iq.hpp — external PLE n-gram GGUF table: metadata parse/validation, CPU row
 // resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and Linux O_DIRECT
 // reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
-// Tarnik modification: optionally order and read direct-I/O blocks through Rust on Linux.
+// Tarnik modification: optional Rust FIFO index, ordering and direct I/O on Linux.
 //
 // The PLE table is the first GGUF tensor: per_layer_token_embd.weight [128, rows]
 // (ne0 = 128 fast axis => one row per n-gram head entry, row_bytes = 4 blocks):
@@ -27,6 +27,7 @@
 #if defined(__linux__)
 #ifdef TARNIK_RUST_HOST
 #include "tarnik_host.h"
+#include <memory>
 #endif
 #include <fcntl.h>
 #include <unistd.h>
@@ -348,9 +349,13 @@ struct PleDirect {
     size_t   arena_blocks = 0;
 
     // A FIFO of complete rows. The reader is used by one caller at a time.
+#ifdef TARNIK_RUST_HOST
+    std::unique_ptr<TarnikPleCache, decltype(&tarnik_ple_cache_free)> cache{nullptr, tarnik_ple_cache_free};
+#else
     size_t cache_next = 0;
     std::unordered_map<uint32_t, uint32_t> cache_map;
     std::vector<uint32_t> cache_keys;
+#endif
     std::vector<uint8_t> cache_data;
     PleReadStats* stats = nullptr;
 
@@ -490,16 +495,29 @@ struct PleDirect {
             err = "unsupported PLE row cache capacity or table";
             return false;
         }
+#ifdef TARNIK_RUST_HOST
+        cache.reset();
+#else
         cache_map.clear();
         cache_next = 0;
+#endif
         try {
-            cache_keys.assign(cap_rows, UINT32_MAX);
             cache_data.resize(cap_rows * row_bytes);
+#ifdef TARNIK_RUST_HOST
+            if (cap_rows) {
+                cache.reset(tarnik_ple_cache_new(cap_rows));
+                if (!cache) throw std::bad_alloc();
+            }
+#else
+            cache_keys.assign(cap_rows, UINT32_MAX);
             cache_map.reserve(cap_rows);
+#endif
         } catch (const std::bad_alloc&) {
+#ifndef TARNIK_RUST_HOST
             cache_keys.clear();
-            cache_data.clear();
             cache_map.clear();
+#endif
+            cache_data.clear();
             err = "failed to allocate a " + std::to_string(cap_rows) + "-row PLE cache";
             return false;
         }
@@ -519,18 +537,25 @@ struct PleDirect {
         io_failed = false;
         io_err.clear();
         // Freeze hits before collecting both blocks of each crossing miss.
-        const bool cached = use_cache && !cache_keys.empty();
+        const bool cached = use_cache && !cache_data.empty();
         std::vector<uint32_t> row_slots;
         if (cached) row_slots.resize(n, UINT32_MAX);
+#ifdef TARNIK_RUST_HOST
+        if (cached && !tarnik_ple_cache_slots(cache.get(), rows, row_slots.data(), n, false)) {
+            err = "invalid PLE cache probe"; return false;
+        }
+#endif
         std::vector<uint32_t> blocks_v;
         blocks_v.reserve(n * 2);
         for (size_t i = 0; i < n; ++i) {
             int64_t r = rows[i];
             if (r < 0 || (uint64_t)r >= rows_total) { err = "row index out of range"; return false; }
             if (cached) {
+#ifndef TARNIK_RUST_HOST
                 auto it = cache_map.find((uint32_t)r);
-                if (it != cache_map.end()) {
-                    row_slots[i] = it->second;
+                if (it != cache_map.end()) row_slots[i] = it->second;
+#endif
+                if (row_slots[i] != UINT32_MAX) {
                     if constexpr (measure) ++stats->hits;
                     continue;
                 }
@@ -626,6 +651,15 @@ struct PleDirect {
         // 4. insert this batch's misses only after every row was assembled, so cache
         //    eviction can never overwrite a hit slot still pending in step 3.
         if (cached) {
+#ifdef TARNIK_RUST_HOST
+            if (!tarnik_ple_cache_slots(cache.get(), rows, row_slots.data(), n, true)) {
+                err = "invalid PLE cache commit"; return false;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (row_slots[i] != UINT32_MAX)
+                    memcpy(cache_data.data() + (size_t)row_slots[i] * row_bytes, dst + i * row_bytes, row_bytes);
+            }
+#else
             for (size_t i = 0; i < n; ++i) {
                 if (row_slots[i] != UINT32_MAX) continue;
                 uint32_t row = (uint32_t)rows[i];
@@ -637,6 +671,7 @@ struct PleDirect {
                 cache_map.emplace(row, (uint32_t)cache_next);
                 cache_next = (cache_next + 1) % cache_keys.size();
             }
+#endif
         }
         return true;
     }
