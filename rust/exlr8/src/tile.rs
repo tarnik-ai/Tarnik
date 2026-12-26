@@ -92,9 +92,9 @@ impl Encoding {
             map
         };
         const C: f32 = 887.0 / 131_072.0; // IEEE binary16 0x1EEE
-        let (step, mask) = match self.book {
-            Codebook::Mul1F16 => (self.twice_k / 2, 0xffff),
-            Codebook::Pmul1xF16 => (self.twice_k, 0xfffff),
+        let (step, mask, stride) = match self.book {
+            Codebook::Mul1F16 => (self.twice_k / 2, 0xffff, 1),
+            Codebook::Pmul1xF16 => (self.twice_k, 0xfffff, 2),
         };
         // A little-endian u32 read MSB first is a pair of swapped LE u16 words.
         // Seed with the last word for the windows that straddle the ring boundary.
@@ -103,25 +103,35 @@ impl Encoding {
         let mut window = word(words[words.len() - 1]);
         let mut end = step;
         let mut j = 0usize;
-        let mut tile = [0.0; 256];
+        // Scatter the bit windows first so codebook arithmetic runs on
+        // contiguous states, independently of the variable bit width.
+        let mut states = [0u32; 256];
         for &bytes in words {
             window = (window << 32) | word(bytes);
             while end <= 32 {
                 let state = (window >> (32 - end)) as u32 & mask;
-                let [a, b] = self.book.integers(state);
                 let idx = usize::from(POSITION[j]);
-                tile[idx] = f32::from(a) * C;
-                j += 1;
-                if self.book == Codebook::Pmul1xF16 {
-                    // The paired code starts at even j. Only row bit 0 changes.
-                    tile[idx + 16] = f32::from(b) * C;
-                    j += 1;
-                }
+                states[idx] = state;
+                j += stride;
                 end += step;
             }
             end -= 32;
         }
         debug_assert_eq!(j, 256);
+        if self.book == Codebook::Mul1F16 {
+            return Ok(states.map(|v| f32::from(self.book.integers(v)[0]) * C));
+        }
+        // Each paired state starts on an even row and produces the same
+        // column in both rows. The odd row of states is unused.
+        let mut tile = [0.; 256];
+        for pair in 0..8 {
+            for col in 0..16 {
+                let i = 32 * pair + col;
+                let [a, b] = self.book.integers(states[i]);
+                tile[i] = f32::from(a) * C;
+                tile[i + 16] = f32::from(b) * C;
+            }
+        }
         Ok(tile)
     }
 }
