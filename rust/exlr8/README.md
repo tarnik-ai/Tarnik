@@ -22,6 +22,36 @@ cargo run --locked --offline --example inspect -- /path/to/exlr8-manifest-*.json
 
 Tests compare both complete integer tables and three tile hash prefixes with the [published vectors](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L341-L359). Additional full hashes come from a separate bitstring implementation with the same synthetic byte sequence. A direct f64 matrix product over decoded tiles and explicit Sylvester entries checks five projection cases. The optional timer reports nine warm single-threaded in-memory multiplies after one warmup. It includes integrity checks and scale transforms and excludes shard opening, disk I/O and model inference.
 
+## Qwen4-35B-A3B CPU expert block
+
+`Manifest::swiglu` computes one unweighted `down(SiLU(gate(x)) * up(x))`.
+It reuses `Matrix::matvec` for each projection with a shared index and
+a `BTreeMap<Encoding, Shard<_>>` of open width files for that layer.
+The [v3-24g and v3-32g profiles](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/manifests)
+select widths per projection. Gate and up can differ in v3-24g.
+Their EXLR8 expert maps cover only routed projections.
+
+`qwen4::mix(&manifest, layer, &mut index, &mut codes, inputs)` uses the
+[Qwen4 text geometry](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json)
+of 2048 hidden and 512 intermediate values. For one token, pass a
+`qwen4::Inputs` containing the mixed hidden state, 256 raw router logits,
+the dense shared expert output and its raw gate dot product.
+[`qwen4::route` follows the IQ router](https://github.com/chenwainuo/qwen4_fast/blob/d0e0fcf5b2a9223b30fd09f659c98610007fe9f5/csrc/kernels_iq_sm86.cuh#L923-L1070)
+by selecting eight softmax probabilities, preferring lower IDs for ties
+and renormalizing the eight weights. The [block result](https://github.com/chenwainuo/qwen4_fast/blob/d0e0fcf5b2a9223b30fd09f659c98610007fe9f5/csrc/kernels_iq_w4.cuh#L1474-L1501)
+sums the weighted down outputs and adds the shared vector times the
+sigmoid of its gate. This f32 reference excludes the dense projections,
+IQ activation requantization and residual injection.
+
+```sh
+cargo test --locked --offline --release --test projection ffn:: -- --nocapture
+cargo test --locked --offline --release --test projection ffn::measure_ffn -- --exact --ignored --nocapture
+```
+
+The tests use sparse synthetic files at the stated dimensions and compare
+with dense f64 products over the same decoded tiles. The optional timer measures
+a warm single CPU thread and excludes shard opening and dense input preparation.
+
 ## Mistral 5 Nano metadata and CPU routing
 
 `mistral5::Layout::from_params` checks selected text architecture fields in

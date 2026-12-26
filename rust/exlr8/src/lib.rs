@@ -3,6 +3,7 @@
 
 mod manifest;
 pub mod mistral5;
+pub mod qwen4;
 mod shard;
 mod tile;
 

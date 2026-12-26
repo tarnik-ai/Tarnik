@@ -231,23 +231,31 @@ fn diagonals(matrix: Matrix<'_>, down: bool, shared: bool) -> (Vec<f64>, Vec<f64
 }
 
 fn dense(matrix: Matrix<'_>, down: bool, shared: bool) -> Vec<f64> {
+    let input: Vec<_> = (0..matrix.shape().0)
+        .map(|j| f64::from(activation(j)))
+        .collect();
+    dense_with(matrix, down, &input, diagonals(matrix, down, shared), 0)
+}
+
+fn dense_with(
+    matrix: Matrix<'_>,
+    down: bool,
+    input: &[f64],
+    (suh, svh): (Vec<f64>, Vec<f64>),
+    offset: usize,
+) -> Vec<f64> {
     let (rows, cols) = matrix.shape();
-    let (suh, svh) = diagonals(matrix, down, shared);
     let e: Encoding = matrix.encoding();
     let tile_bytes = e.tile_bytes();
     let tiles: Vec<_> = (0..rows * cols / 256)
         .map(|tile| {
             let data: Vec<_> = (0..tile_bytes)
-                .map(|j| pattern(tile * tile_bytes + j))
+                .map(|j| pattern(offset + tile * tile_bytes + j))
                 .collect();
             e.decode_tile(&data).unwrap()
         })
         .collect();
-    let x = sylvester(
-        &(0..rows)
-            .map(|j| f64::from(activation(j)) * suh[j])
-            .collect::<Vec<_>>(),
-    );
+    let x = sylvester(&(0..rows).map(|j| input[j] * suh[j]).collect::<Vec<_>>());
     let y: Vec<_> = (0..cols)
         .map(|col| {
             x.iter()
@@ -550,3 +558,6 @@ fn measure_projection() {
             m.encoding().tag(), times[0]*1e3, median*1e3,times[8]*1e3,(h*i) as f64/median/1e6);
     }
 }
+
+#[path = "projection/ffn.rs"]
+mod ffn;
