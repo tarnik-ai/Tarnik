@@ -1,0 +1,256 @@
+//! Discovery and accounting from the selected worker and completed requests.
+use crate::Server;
+use axum::{
+    Json,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde_json::{Value, json};
+use std::fmt::Write;
+use tarnik_server::{engine::EngineError, reply::Report};
+
+const LEGACY: &str = "Qwen4-35B-A3B";
+
+#[derive(Default)]
+pub struct Stats {
+    requests: u64,
+    active: usize,
+    prompt: usize,
+    output: usize,
+    decode: usize,
+    prompt_seconds: f64,
+    decode_seconds: f64,
+    last: Report,
+}
+
+impl Stats {
+    pub fn begin(&mut self) {
+        self.requests += 1;
+        self.active += 1;
+    }
+    pub fn end(&mut self, prompt: usize, result: &Result<(Value, Report), EngineError>) {
+        self.active -= 1;
+        self.prompt += prompt;
+        match result {
+            Ok((_, r)) => {
+                self.output += r.completion;
+                self.decode += r.completion.saturating_sub(1);
+                self.prompt_seconds += r.details["prompt_ms"].as_f64().unwrap_or(0.) / 1000.;
+                self.decode_seconds += r.details["predicted_ms"].as_f64().unwrap_or(0.) / 1000.;
+                self.last = r.clone();
+            }
+            Err(err) => {
+                let cancelled = matches!(err, EngineError::Cancelled);
+                self.last = Report {
+                    prompt,
+                    finish_reason: if cancelled { "cancelled" } else { "error" },
+                    stop_reason: if cancelled {
+                        "client_disconnect"
+                    } else {
+                        "error"
+                    },
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    fn prometheus(&self) -> String {
+        let mut text = String::new();
+        let mut metric = |name: &str, kind: &str, value: f64| {
+            writeln!(
+                text,
+                "# TYPE llamacpp:{name} {kind}\nllamacpp:{name} {value}"
+            )
+            .unwrap();
+        };
+        metric("prompt_tokens_total", "counter", self.prompt as f64);
+        metric("tokens_predicted_total", "counter", self.output as f64);
+        metric("prompt_seconds_total", "counter", self.prompt_seconds);
+        metric(
+            "tokens_predicted_seconds_total",
+            "counter",
+            self.decode_seconds,
+        );
+        metric("n_decode_total", "counter", self.decode as f64);
+        metric("requests_total", "counter", self.requests as f64);
+        metric("requests_processing", "gauge", self.active as f64);
+        metric(
+            "requests_deferred",
+            "gauge",
+            self.active.saturating_sub(1) as f64,
+        );
+        metric(
+            "n_busy_slots_per_decode",
+            "gauge",
+            self.active.min(1) as f64,
+        );
+        if let Some(rate) = self.last.prefill {
+            metric("prompt_tokens_seconds", "gauge", rate);
+        }
+        if let Some(rate) = self.last.decode {
+            metric("predicted_tokens_seconds", "gauge", rate);
+        }
+        text
+    }
+}
+
+impl Server {
+    fn models(&self) -> Vec<&str> {
+        let mut ids = vec![self.args.model_id.as_str()];
+        if ids[0] != LEGACY {
+            ids.push(LEGACY);
+        }
+        ids
+    }
+
+    pub fn health(&self, full: bool, valid_key: bool) -> Value {
+        if !full {
+            return json!({"status":"ok","service":"qwen4_fast"});
+        }
+        let arg = &self.args;
+        let plan = &self.launch;
+        let custom = arg.engine_cmd.is_some();
+        let vision = arg.mmproj.is_some();
+        let precision =
+            (!custom && plan.track == "nvfp4").then_some(if arg.fp4 { "fp4" } else { "fp6" });
+        json!({"status":"ok","service":"qwen4_fast","model":arg.model_id,"max_seq":plan.max_seq,
+            "track":plan.track,"backend":plan.track,"models_dir":(!custom).then_some(&plan.models),
+            "precision":precision,"host":self.address.ip().to_string(),"api_key_valid":valid_key,
+            "mode":arg.mode,"sampling_enabled":plan.sampling,"vision":vision,
+            "features":if vision{vec!["vision"]}else{vec![]},"pid":std::process::id()})
+    }
+
+    fn telemetry(&self) -> Value {
+        let stats = self.stats.lock().unwrap();
+        let last = &stats.last;
+        let mut v = json!({"status":"ok","service":"qwen4_fast","model":self.args.model_id,
+            "backend":self.launch.track,"track":self.launch.track,"max_seq":self.launch.max_seq,
+            "mode":self.args.mode,"sampling_enabled":self.launch.sampling,
+            "sampling_candidate_limit":self.launch.sampling.then_some(64),
+            "default_temp":self.args.default_temp.unwrap_or(if self.launch.sampling{1.}else{0.}),
+            "default_top_p":self.args.default_top_p,"default_top_k":self.args.default_top_k,
+            "default_reasoning_effort":self.args.reasoning_effort,"pid":std::process::id(),
+            "uptime_sec":self.started.elapsed().as_secs_f64(),
+            "requests_total":stats.requests,"active_requests":stats.active,
+            "last_prompt_tokens":last.prompt,"last_completion_tokens":last.completion,
+            "last_timing_complete":last.details["timing_complete"],"last_finish_reason":last.finish_reason,
+            "last_stop_reason":last.stop_reason,"last_response_id":last.response_id,
+            "vram_used_mb":null,"vram_total_mb":null,"gpu_vram_used_mb":null,"gpu_vram_total_mb":null,
+            "gpu_name":"","gpu_util_pct":null,"gpu_temp_c":null,"memory_type":""});
+        for (k, n) in [
+            ("last_prefill_tps", last.prefill),
+            ("last_decode_tps", last.decode),
+            ("last_avg_accept", last.accept),
+        ] {
+            if let Some(n) = n {
+                v[k] = json!(n);
+            }
+        }
+        v
+    }
+
+    fn details(&self) -> Value {
+        let quant = match self.launch.track.as_str() {
+            "iq3_xxs" => "IQ3_XXS",
+            "ud_iq4_xs" => "IQ4_XS",
+            other => other,
+        };
+        json!({"parent_model":"","format":"q4iq","family":"qwen4","families":["qwen4"],"parameter_size":"35B","quantization_level":quant})
+    }
+
+    pub fn show(&self, bytes: &[u8]) -> Response {
+        let body: Value = serde_json::from_slice(bytes).unwrap_or_default();
+        let name = body
+            .get("model")
+            .unwrap_or(&body["name"])
+            .as_str()
+            .unwrap_or("")
+            .trim();
+        if name.is_empty() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"Invalid request: expected a model name"})),
+            )
+                .into_response();
+        }
+        if !self
+            .models()
+            .iter()
+            .any(|&id| id == name || Some(id) == name.strip_suffix(":latest"))
+        {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error":format!("model '{name}' not found")})),
+            )
+                .into_response();
+        }
+        let mut caps = vec!["completion", "tools", "thinking"];
+        if self.args.mmproj.is_some() {
+            caps.push("vision");
+        }
+        Json(json!({"parameters":format!("num_ctx {}",self.launch.max_seq),"details":self.details(),
+            "model_info":{"general.architecture":"qwen4","qwen4.context_length":self.launch.max_seq},
+            "capabilities":caps})).into_response()
+    }
+
+    pub fn get(&self, path: &str) -> Response {
+        let model = &self.args.model_id;
+        let max = self.launch.max_seq;
+        let vision = self.args.mmproj.is_some();
+        let ids = self.models();
+        let value = match path {
+            "/version" | "/api/version" => json!({"version":self.version}),
+            "/metrics" => {
+                return (
+                    [(
+                        header::CONTENT_TYPE,
+                        "text/plain; version=0.0.4; charset=utf-8",
+                    )],
+                    self.stats.lock().unwrap().prometheus(),
+                )
+                    .into_response();
+            }
+            "/v1/telemetry"
+            | "/telemetry"
+            | "/metrics.json"
+            | "/v1/status"
+            | "/api/inference/status"
+            | "/api/usage/token"
+            | "/server_info"
+            | "/get_server_info" => self.telemetry(),
+            "/props" | "/v1/props" => {
+                json!({"default_generation_settings":{"n_ctx":max},"model_alias":model,
+                "modalities":{"vision":vision},"build_info":self.version})
+            }
+            "/api/ps" => json!({"models":[{"name":model,"model":model,"details":self.details()}]}),
+            "/api/tags" => json!({"models":ids.iter().map(|id|json!({"name":id,"model":id,
+                "modified_at":self.modified,"details":self.details()})).collect::<Vec<_>>()}),
+            "/api/v1/models" => {
+                let default = &self.args.reasoning_effort;
+                let mut caps = json!({"vision":vision,"trained_for_tool_use":true});
+                if default != "xhigh" {
+                    caps["reasoning"] =
+                        json!({"allowed_options":["off","low","high"],"default":default});
+                }
+                json!({"models":ids.iter().map(|id|json!({"key":id,"display_name":id,"type":"llm",
+                    "loaded_instances":[{"id":model,"config":{"context_length":max}}],"capabilities":caps,
+                    "qwen4_fast":{"reasoning":{"allowed_options":["off","low","high","xhigh"],"default":default}}
+                })).collect::<Vec<_>>()})
+            }
+            "/v1/models" | "/models" | "/api/v0/models" => {
+                json!({"object":"list","data":ids.iter().map(|id|json!({
+                "id":id,"object":"model","created":time::OffsetDateTime::now_utc().unix_timestamp(),
+                "owned_by":"qwen4_fast","context_length":max,"max_model_len":max})).collect::<Vec<_>>()})
+            }
+            _ => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":{"message":"Not found","type":"invalid_request_error"}})),
+                )
+                    .into_response();
+            }
+        };
+        Json(value).into_response()
+    }
+}

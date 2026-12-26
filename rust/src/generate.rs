@@ -502,7 +502,16 @@ impl Runtime<'_> {
                 decoder.reply.id
             );
         }
-        let result = decoder.reply.finish(&report);
+        if opts.api == Api::Responses {
+            report.stop_reason = if decoder.eos {
+                "eos"
+            } else if report.truncated {
+                "max_tokens"
+            } else {
+                "unknown"
+            };
+        }
+        let result = decoder.reply.finish(&mut report);
         if !send(tx, decoder.reply.take()).await {
             return Err(EngineError::Cancelled);
         }

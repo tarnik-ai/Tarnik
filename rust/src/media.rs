@@ -338,6 +338,7 @@ fn run(cmd: &mut Command, input: &mut File, cap: usize, deadline: Instant) -> Op
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(cmd, 0x08000000); // CREATE_NO_WINDOW
     let mut child = cmd
+        .env_remove("QWEN4_API_KEY")
         .stdin(input.try_clone().ok()?)
         .stdout(output.try_clone().ok()?)
         .stderr(Stdio::null())

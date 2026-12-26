@@ -1,0 +1,580 @@
+//! Local, opt-in Rust HTTP frontend for the existing Tarnik native worker.
+mod info;
+use axum::{
+    Json, Router,
+    body::{Body, Bytes, to_bytes},
+    extract::{ConnectInfo, Request, State},
+    http::{HeaderMap, Method, StatusCode, Uri, header, uri::Authority},
+    response::{Html, IntoResponse, Response},
+};
+use clap::Parser;
+use futures_util::stream;
+use serde_json::{Value, json};
+use std::{
+    convert::Infallible,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use subtle::ConstantTimeEq;
+use tarnik_server::{
+    engine::{EngineError, Worker},
+    generate::{Input, Runtime, Sender, Tokens},
+    launch::{Args, Launch},
+    media, messages,
+    options::{Api, Options},
+    tokenizer::Tokenizer,
+};
+use tokio::{
+    net::{TcpListener, lookup_host},
+    sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc},
+    time::timeout,
+};
+use tokio_util::sync::CancellationToken;
+
+struct Server {
+    args: Args,
+    launch: Launch,
+    address: SocketAddr,
+    tokenizer: Tokenizer,
+    tokens: Tokens,
+    worker: AsyncMutex<Worker>,
+    version: String,
+    stats: Mutex<info::Stats>,
+    started: Instant,
+    modified: String,
+    shutdown: CancellationToken,
+    admission: Arc<Semaphore>,
+}
+
+fn error(api: Api, code: StatusCode, kind: &str, reason: &str) -> Response {
+    let mut body = json!({"error":{"type":kind,"message":reason}});
+    if api.anthropic() {
+        body["type"] = json!("error");
+    }
+    (code, Json(body)).into_response()
+}
+
+fn invalid(api: Api, reason: &str) -> Response {
+    error(
+        api,
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        reason,
+    )
+}
+
+fn local_host(headers: &HeaderMap, peer: SocketAddr, port: u16) -> bool {
+    if !peer.ip().to_canonical().is_loopback() || headers.get_all("host").iter().count() != 1 {
+        return false;
+    }
+    let Some(host) = headers.get("host").and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = host.parse::<Authority>() else {
+        return false;
+    };
+    if host.contains('@') || authority.port_u16().unwrap_or(80) != port {
+        return false;
+    }
+    let name = authority.host();
+    let ip = name.trim_matches(['[', ']']).parse::<IpAddr>();
+    (name.eq_ignore_ascii_case("localhost") || ip.is_ok_and(|ip| ip.is_loopback()))
+        && (host.eq_ignore_ascii_case(&format!("{name}:{port}"))
+            || port == 80 && host.eq_ignore_ascii_case(name))
+}
+
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    if headers.get_all("origin").iter().count() != 1 {
+        return false;
+    }
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Ok(uri) = origin.parse::<Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || authority.as_str().contains('@')
+        || uri.path() != "/"
+        || uri.query().is_some()
+    {
+        return false;
+    }
+    let host = headers
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    authority.as_str().eq_ignore_ascii_case(host)
+        || matches!(
+            &*authority.host().to_ascii_lowercase(),
+            "127.0.0.1" | "[::1]" | "localhost"
+        )
+        || std::env::var("QWEN4_CORS_ORIGINS").is_ok_and(|list| {
+            list.split(',')
+                .any(|s| s.trim().trim_end_matches('/') == origin.trim_end_matches('/'))
+        })
+}
+
+fn has_key(headers: &HeaderMap, key: &str) -> bool {
+    if key.trim().is_empty() {
+        return false;
+    }
+    let equals = |name: &str, prefix: &[u8]| {
+        headers
+            .get(name)
+            .and_then(|v| v.as_bytes().strip_prefix(prefix))
+            .is_some_and(|v| bool::from(v.ct_eq(key.as_bytes())))
+    };
+    equals("authorization", b"Bearer ") || equals("x-api-key", b"")
+}
+
+async fn handle(
+    State(app): State<Arc<Server>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    req: Request,
+) -> Response {
+    let allowed = origin_allowed(req.headers());
+    let origin = req.headers().get("origin").cloned();
+    let mut res = dispatch(app, peer, req, allowed).await;
+    if allowed {
+        let h = res.headers_mut();
+        if let Some(origin) = origin {
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+            h.insert(header::VARY, "Origin".parse().unwrap());
+        }
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            "GET, POST, OPTIONS".parse().unwrap(),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Authorization, Content-Type, X-Requested-With, x-api-key, anthropic-version"
+                .parse()
+                .unwrap(),
+        );
+    }
+    res
+}
+
+async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: bool) -> Response {
+    let path = req.uri().path();
+    let headers = req.headers();
+    let method = req.method();
+    let key = has_key(headers, &app.args.api_key);
+    let authorized = local_host(headers, peer, app.address.port()) || key;
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    if headers.contains_key(header::TRANSFER_ENCODING)
+        || headers.get_all(header::CONTENT_LENGTH).iter().count() > 1
+        || method != Method::POST && length != 0
+    {
+        return invalid(Api::Chat, "Invalid or unsupported request framing");
+    }
+    if method == Method::GET {
+        match path {
+            "/" | "/index.html" => {
+                return Html(include_str!("../../tools/chat_ui.html")).into_response();
+            }
+            "/favicon.ico" => return StatusCode::NO_CONTENT.into_response(),
+            "/manifest.webmanifest" => {
+                return Json(
+                    json!({"name":"Tarnik Local Chat","short_name":"Tarnik","start_url":"/",
+                "display":"standalone","background_color":"#0a0a0b","theme_color":"#0a0a0b"}),
+                )
+                .into_response();
+            }
+            "/health" | "/api/health" | "/v1/health" => {
+                return Json(app.health(authorized && allowed, key)).into_response();
+            }
+            _ => {}
+        }
+    }
+    if !allowed {
+        return error(
+            Api::Chat,
+            StatusCode::FORBIDDEN,
+            "forbidden_error",
+            "Origin not allowed",
+        );
+    }
+    if method == Method::OPTIONS {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    if !authorized {
+        return error(
+            Api::Chat,
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "Unauthorized — include Authorization: Bearer <token>",
+        );
+    }
+    if method == Method::GET {
+        return app.get(path);
+    }
+    if method != Method::POST {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let show = path == "/api/show";
+    let api = match path {
+        "/chat/completions" | "/v1/chat/completions" | "/api/show" => Api::Chat,
+        "/responses" | "/v1/responses" => Api::Responses,
+        "/messages" | "/v1/messages" => Api::Anthropic,
+        "/messages/count_tokens" | "/v1/messages/count_tokens" => Api::Count,
+        _ => {
+            return error(
+                Api::Chat,
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "Not found",
+            );
+        }
+    };
+    let cap = if show { 65536 } else { 64 * 1024 * 1024 };
+    if length > cap {
+        return if show {
+            invalid(api, "body too large")
+        } else {
+            error(
+                api,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "invalid_request_error",
+                "Request body too large",
+            )
+        };
+    }
+    let Ok(permit) = app.admission.clone().try_acquire_owned() else {
+        return error(
+            api,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "Worker queue full",
+        );
+    };
+    let Ok(Ok(bytes)) = timeout(Duration::from_secs(30), to_bytes(req.into_body(), cap)).await
+    else {
+        return invalid(api, "Invalid or incomplete request body");
+    };
+    if length != bytes.len() {
+        return invalid(api, "Incomplete request body");
+    }
+    if show {
+        return app.show(&bytes);
+    }
+    let app2 = app.clone();
+    let prepared = tokio::task::spawn_blocking(move || app2.prepare(api, bytes)).await;
+    let mut input = match prepared {
+        Ok(Ok(input)) => input,
+        Ok(Err(message)) => return invalid(api, &message),
+        Err(_) => {
+            return error(
+                api,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Tokenization failed",
+            );
+        }
+    };
+    let prompt = input.ids.len();
+    if api == Api::Count {
+        return Json(json!({"input_tokens":prompt})).into_response();
+    }
+    let available = app.launch.max_seq.saturating_sub(prompt + 16);
+    if available == 0 {
+        let param = if api == Api::Responses {
+            "input"
+        } else {
+            "messages"
+        };
+        let reason = format!(
+            "This model's maximum context length is {} tokens. However, your {param} resulted in {prompt} tokens.",
+            app.launch.max_seq
+        );
+        if api.anthropic() {
+            return invalid(api, &reason);
+        }
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({"error":{"message":reason,"type":"invalid_request_error",
+            "param":param,"code":"context_length_exceeded"}}),
+            ),
+        )
+            .into_response();
+    }
+    let limited = input.options.max_tokens > available;
+    input.options.max_tokens = input.options.max_tokens.min(available);
+    app.run(input, permit, limited).await
+}
+
+impl Server {
+    fn prepare(&self, api: Api, bytes: Bytes) -> Result<Input, String> {
+        let mut body: Value =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid JSON body: {e}"))?;
+        drop(bytes);
+        let (mut msgs, tools) = messages::convert(api.name(), &mut body)?;
+        let options = Options::parse(
+            api,
+            &body,
+            &self.args,
+            self.launch.sampling,
+            self.launch.track == "metal",
+        )?;
+        drop(body);
+        if api == Api::Count && msgs.is_empty() {
+            return Ok(Input {
+                options,
+                ids: vec![],
+                images: vec![],
+                tools,
+            });
+        }
+        let media = media::prepare(&mut msgs, self.args.mmproj.is_some())?;
+        let msgs = messages::normalize(msgs)?;
+        let prompt = self.tokenizer.render(
+            &msgs,
+            &tools,
+            options.enable_thinking,
+            options.effort.as_deref(),
+            options.preserve_thinking,
+        )?;
+        let mut ids = self.tokenizer.encode(&prompt)?;
+        let pad = self.tokenizer.token_id("<|image_pad|>").unwrap_or(248056);
+        let images = media.expand(&mut ids, pad, |text| self.tokenizer.encode(text))?;
+        if ids.is_empty() && api != Api::Count {
+            return Err("empty tokenized prompt".into());
+        }
+        Ok(Input {
+            options,
+            ids,
+            images,
+            tools,
+        })
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        input: Input,
+        permit: OwnedSemaphorePermit,
+        limited: bool,
+    ) -> Response {
+        let api = input.options.api;
+        let prompt = input.ids.len();
+        let stream = input.options.stream;
+        let cancel = self.shutdown.child_token();
+        let guard = cancel.clone().drop_guard();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
+        self.stats.lock().unwrap().begin();
+        // The task owns the pipe until cancellation has drained its terminal record.
+        let task = tokio::spawn(async move {
+            let _permit = permit;
+            let mut result = self.generate(input, stream.then_some(&tx), &cancel).await;
+            if let Ok((_, report)) = &mut result
+                && limited
+                && report.stop_reason == "max_tokens"
+            {
+                report.stop_reason = "context_limit";
+            }
+            self.stats.lock().unwrap().end(prompt, &result);
+            if stream
+                && let Err(e) = &result
+                && !cancel.is_cancelled()
+            {
+                let kind = if api.anthropic() {
+                    "api_error"
+                } else {
+                    "server_error"
+                };
+                let mut payload = json!({"error":{"message":e.to_string(),"type":kind}});
+                let event = if api == Api::Chat {
+                    format!("data: {payload}\n\n")
+                } else {
+                    payload["type"] = json!("error");
+                    format!("event: error\ndata: {payload}\n\n")
+                };
+                let _ = timeout(Duration::from_secs(5), tx.send(event.into_bytes())).await;
+            }
+            result.map(|(json, _)| json)
+        });
+        if stream {
+            let body = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+                rx.recv()
+                    .await
+                    .map(|bytes| (Ok::<_, Infallible>(Bytes::from(bytes)), (rx, guard)))
+            });
+            return (
+                [
+                    (header::CONTENT_TYPE, "text/event-stream; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                Body::from_stream(body),
+            )
+                .into_response();
+        }
+        let result = task.await;
+        drop(guard);
+        match result {
+            Ok(Ok(json)) => Json(json).into_response(),
+            Ok(Err(e)) => {
+                let (status, kind, msg) = describe(&e);
+                error(api, status, kind, msg)
+            }
+            Err(_) => error(
+                api,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Generation task failed",
+            ),
+        }
+    }
+
+    async fn generate(
+        &self,
+        input: Input,
+        tx: Option<&Sender>,
+        cancel: &CancellationToken,
+    ) -> Result<(Value, tarnik_server::reply::Report), EngineError> {
+        let mut worker = tokio::select! {
+            biased;
+            _=cancel.cancelled()=>return Err(EngineError::Cancelled),
+            worker=self.worker.lock()=>worker,
+        };
+        let runtime = Runtime {
+            args: &self.args,
+            tokenizer: &self.tokenizer,
+            tokens: &self.tokens,
+        };
+        runtime.generate(&mut worker, input, tx, cancel).await
+    }
+}
+
+fn describe(err: &EngineError) -> (StatusCode, &'static str, &str) {
+    match err {
+        EngineError::InvalidRequest(msg) => (StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+        EngineError::Server(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg),
+        EngineError::Cancelled => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "Generation cancelled",
+        ),
+    }
+}
+
+async fn signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM");
+        tokio::select! {_=term.recv()=>(),_=tokio::signal::ctrl_c()=>()}
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn serve(args: Args) -> Result<(), String> {
+    let host = args.host.trim_start_matches('[').trim_end_matches(']');
+    let ip = lookup_host((host, args.port))
+        .await
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("host has no address")?
+        .ip();
+    if !ip.to_canonical().is_loopback() && args.api_key.trim().is_empty() {
+        return Err("non-loopback binding requires --api-key or QWEN4_API_KEY".into());
+    }
+    let mut launch = args.resolve()?;
+    if args.dry_run {
+        let plan = launch.preview(args.engine_cmd.is_some());
+        println!(
+            "{}",
+            if args.json {
+                plan.to_string()
+            } else {
+                format!("{plan:#}")
+            }
+        );
+        return Ok(());
+    }
+    let mut port = args.port;
+    let listener = loop {
+        match TcpListener::bind((ip, port)).await {
+            Ok(l) => break l,
+            Err(e)
+                if args.auto_port
+                    && port < args.port.saturating_add(15)
+                    && e.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                port += 1
+            }
+            Err(e) => return Err(format!("cannot bind {ip} port {port}: {e}")),
+        }
+    };
+    let address = listener.local_addr().map_err(|e| e.to_string())?;
+    let tokenizer = Tokenizer::load(&launch.tokenizer)?;
+    let tokens = Tokens::new(&tokenizer, &args)?;
+    let worker = Worker::spawn_on(std::mem::take(&mut launch.argv), launch.device.clone())
+        .await
+        .map_err(|e| e.to_string())?;
+    let version = if worker.version.is_empty() {
+        "qwen4_fast (unversioned)".into()
+    } else {
+        worker.version.clone()
+    };
+    let shutdown = CancellationToken::new();
+    let app = Arc::new(Server {
+        args,
+        launch,
+        address,
+        tokenizer,
+        tokens,
+        worker: AsyncMutex::new(worker),
+        version,
+        stats: Mutex::default(),
+        started: Instant::now(),
+        modified: time::OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .unwrap()
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap(),
+        shutdown: shutdown.clone(),
+        admission: Arc::new(Semaphore::new(16)),
+    });
+    let router = Router::new().fallback(handle).with_state(app.clone());
+    eprintln!(
+        "[serve] Tarnik listening on http://{address} ({})",
+        app.version
+    );
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        signal().await;
+        shutdown.cancel();
+    })
+    .await;
+    let _ = timeout(Duration::from_secs(7), async {
+        app.worker.lock().await.stop().await
+    })
+    .await;
+    result.map_err(|e| e.to_string())
+}
+
+#[tokio::main]
+async fn main() {
+    if let Err(e) = serve(Args::parse()).await {
+        eprintln!("Tarnik: {e}");
+        std::process::exit(1);
+    }
+}

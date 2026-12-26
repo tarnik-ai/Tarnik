@@ -8,8 +8,11 @@ fn id(prefix: &str, n: usize) -> String {
     format!("{prefix}{}", &Uuid::new_v4().simple().to_string()[..n])
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Report {
+    pub response_id: String,
+    pub finish_reason: &'static str,
+    pub stop_reason: &'static str,
     pub prompt: usize,
     pub completion: usize,
     pub cached: Option<usize>,
@@ -313,11 +316,12 @@ impl<'a> Reply<'a> {
         self.calls.push(call);
     }
 
-    pub fn finish(&mut self, report: &Report) -> Value {
+    pub fn finish(&mut self, report: &mut Report) -> Value {
         self.close();
         let has_tools = !self.calls.is_empty();
         let mut usage = report.usage(self.options.api);
         let model = &self.options.model;
+        report.response_id = self.id.clone();
         match self.options.api {
             Api::Chat => {
                 let reason = if has_tools {
@@ -327,6 +331,7 @@ impl<'a> Reply<'a> {
                 } else {
                     "stop"
                 };
+                report.finish_reason = reason;
                 let timings = report.chat_timings();
                 if self.options.stream {
                     let mut last = self.chunk(json!({}), Some(reason));
@@ -354,6 +359,13 @@ impl<'a> Reply<'a> {
                 } else {
                     "completed"
                 };
+                report.finish_reason = if report.truncated {
+                    "length"
+                } else if has_tools {
+                    "tool_calls"
+                } else {
+                    "completed"
+                };
                 let mut response = json!({"id":self.id,"object":"response","created_at":self.created,"status":status,"model":model,
                     "output":self.items,"output_text":self.text,"usage":usage,"timings":report.details});
                 if report.truncated {
@@ -374,6 +386,7 @@ impl<'a> Reply<'a> {
                 } else {
                     "end_turn"
                 };
+                report.finish_reason = reason;
                 if self.options.stream {
                     usage.as_object_mut().unwrap().remove("input_tokens");
                     self.event("message_delta",json!({"delta":{"stop_reason":reason,"stop_sequence":report.stop},"usage":usage}));
@@ -406,14 +419,14 @@ mod tests {
         reply.push(false, "a");
         reply.push(false, "b");
         reply.tool(json!({"id":"call_a","function":{"name":"next","arguments":"{}"}}));
-        let report = Report {
+        let mut report = Report {
             prompt: 4,
             completion: 7,
             cached: Some(2),
             details: json!({}),
             ..Default::default()
         };
-        let response = reply.finish(&report);
+        let response = reply.finish(&mut report);
         assert_eq!(response["output_text"], "ab");
         assert_eq!(
             response["usage"]["input_tokens_details"]["cached_tokens"],

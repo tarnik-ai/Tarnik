@@ -535,8 +535,11 @@ impl Worker {
                         .filter(|s| s.completion_tokens == count)
                         .ok_or_else(|| Server("invalid engine DONE record".into()));
                 }
-                "ERR" if count == 0 => return Err(InvalidRequest(rest.to_owned())),
-                "ERR" => return Err(Server("engine error after generation began".into())),
+                // Only a rejected prefix before any output can safely be replayed.
+                "ERR" if count > 0 && rest == "prefix_mismatch" => {
+                    return Err(Server("late prefix mismatch".into()));
+                }
+                "ERR" => return Err(InvalidRequest(rest.to_owned())),
                 "CANCELLED" if self.tagged() && rest.parse().ok() == Some(self.request_id) => {
                     return Err(Cancelled);
                 }

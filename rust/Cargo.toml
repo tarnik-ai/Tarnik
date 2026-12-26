@@ -6,16 +6,20 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
+axum = "0.7"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
 crc32fast = "1"
+futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 memchr = "2"
 minijinja = { version = "2", features = ["preserve_order"] }
 regex = "1"
 serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+subtle = "2"
 tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
 tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

@@ -24,6 +24,8 @@ from tools import serve
 
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
+MESSAGES = "/v1/messages"
+COUNT = MESSAGES + "/count_tokens"
 SPECIAL = {
     "<|im_end|>": serve.STOP_TOKEN_IM_END, "<|endoftext|>": serve.STOP_TOKEN_EOS,
     "<think>": serve.TOK_THINK_START, "</think>": serve.TOK_THINK_END,
@@ -72,8 +74,10 @@ def reference():
 def worker(trace):
     fd = os.environ.get("QWEN4_CANCEL_FD")
     print("version: parity-worker")
-    if fd:
-        print("CAPS cancel_id")
+    caps = ["cancel_id"] if fd else []
+    if "--allow-sampling" in sys.argv:
+        caps.extend(["sample_penalties", "sample_history", "sample_rng_resume"])
+    print("CAPS", *caps)
     print("READY")
     for line in sys.stdin:
         if line == "QUIT\n":
@@ -81,16 +85,25 @@ def worker(trace):
         if fd:
             tag, request_id, line = line.split(" ", 2)
             assert tag == "REQ" and int(request_id) > 0
-        cmd, mode, limit, stops, csv = line.split()
-        assert cmd == "GEN" and set(map(int, stops.split(","))) == {serve.STOP_TOKEN_EOS, serve.STOP_TOKEN_IM_END}
+        cmd, mode, limit, *opts, stops, csv = line.split()
+        assert cmd in {"GEN", "GEN_S", "GEN_SP", "GEN_SPC", "GEN_SPCR"}
+        assert set(map(int, stops.split(","))) == {serve.STOP_TOKEN_EOS, serve.STOP_TOKEN_IM_END}
         ids = [int(n) for n in csv.split(",")]
         prompt = decode(ids)
-        print(json.dumps([os.getpid(), mode, int(limit), prompt]), file=trace, flush=True)
+        row = [os.getpid(), mode, int(limit), prompt]
+        if cmd != "GEN":
+            row.append([cmd, *opts])
+        print(json.dumps(row), file=trace, flush=True)
         if prompt == "cancel":
-            if not fd or not select.select([int(fd)], [], [], 3)[0]:
+            # A prior early stop can leave an older cancellation in the pipe.
+            while fd and select.select([int(fd)], [], [], 3)[0]:
+                cancelled = os.read(int(fd), 4096).splitlines()
+                if not cancelled:
+                    raise AssertionError("Cancellation pipe closed")
+                if request_id.encode() in cancelled:
+                    break
+            else:
                 raise AssertionError("No cancellation on QWEN4_CANCEL_FD")
-            if os.read(int(fd), 4096) != (request_id + "\n").encode():
-                raise AssertionError("Wrong cancellation ID")
             print("CANCELLED", request_id)
             continue
         if prompt == "stall":
@@ -99,30 +112,46 @@ def worker(trace):
             return
         if prompt == "crash":
             sys.exit(7)
-        if prompt == "error":
+        if prompt in ("error", "late-error"):
+            if prompt == "late-error":
+                print("T 111")
             print("ERR missing_dflash")
             continue
 
         reply = [*map(ord, "ok"), serve.STOP_TOKEN_IM_END]
         if prompt == "think":
             reply = [ord("r"), ord("r"), serve.TOK_THINK_END, *reply]
+        elif prompt == "natural":
+            reply = [serve.TOK_THINK_END, ord("o")]
+        elif prompt == "natural</think>o":
+            reply = [ord("k"), serve.STOP_TOKEN_IM_END]
+        elif prompt == "loop":
+            reply = [ord("x")] * 98
+        elif prompt == "eos":
+            reply = [ord("!"), serve.STOP_TOKEN_EOS]
         elif prompt == "tool":
             reply = [serve.TOK_TOOL_CALL_START, *map(ord, CALL),
                      serve.TOK_TOOL_CALL_END, serve.STOP_TOKEN_IM_END]
         elif prompt.startswith("echo"):
             reply = [*map(ord, prompt[4:]), serve.STOP_TOKEN_IM_END]
         reply = reply[:int(limit)]
-        for batch in (reply[:1], reply[1:]):
+        cut = 96 if prompt == "loop" else 2 if prompt.startswith("echo") else 1
+        for offset, batch in ((0, reply[:cut]), (cut, reply[cut:])):
             if batch:
-                print("T", ",".join(map(str, batch)))
-        print(f"DONE {len(reply)} 100 10 1 reused=0 prefilled={len(ids)}")
+                # The first token in a resumed-sampling trace consumes no draw.
+                mask = "".join("1" if offset + i else "0" for i in range(len(batch)))
+                print("TR " + mask if cmd == "GEN_SPCR" else "T", ",".join(map(str, batch)))
+        ms = 20 if "</think>" in prompt else 10
+        print(f"DONE {len(reply)} 100 10 1 reused=0 prefilled={len(ids)} prefill_ms={ms} decode_ms={ms}")
 
 
 def chat(text, **kwargs):
     return {"messages": [{"role": "user", "content": text}], "reasoning_effort": "off", **kwargs}
 
 
-class ServerParity(unittest.TestCase):
+class _ServerCase(unittest.TestCase):
+    options = ()
+
     @classmethod
     def setUpClass(cls):
         temp = tempfile.TemporaryDirectory()
@@ -140,7 +169,8 @@ class ServerParity(unittest.TestCase):
         cmd = [binary] if binary else module + ["--reference", "--models-dir", str(root), "--no-log-file"]
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
         cmd.extend(["--host", "127.0.0.1", "--port", str(cls.port), "--tokenizer", str(root),
-                    "--model-id", "parity", "--mode", "nospec", "--engine-cmd", join(native)])
+                    "--model-id", "parity", "--mode", "nospec", "--engine-cmd", join(native),
+                    "--api-key", "parity-fixture", *cls.options])
         env = {k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")}
         env["QWEN4_ENGINE_READ_TIMEOUT"] = "1.5"
         log = root / "server.log"
@@ -170,34 +200,107 @@ class ServerParity(unittest.TestCase):
             proc.wait()
             raise
 
-    def request(self, path, body=None, status=200):
+    def request(self, path, body=None, status=200, headers=None):
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
             if body is None:
-                conn.request("GET", path)
+                conn.request("GET", path, headers=headers or {})
             else:
-                conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                payload = body if isinstance(body, bytes) else json.dumps(body)
+                conn.request("POST", path, payload, {"Content-Type": "application/json", **(headers or {})})
             response = conn.getresponse()
             data = response.read().decode()
             self.assertEqual(response.status, status, data)
             if path == "/metrics":
                 return data
-            if not (body and body.get("stream")):
+            if status != 200 or not isinstance(body, dict) or not body.get("stream"):
                 return json.loads(data)
             self.assertEqual(response.headers.get_content_type(), "text/event-stream")
             events = [line[5:].strip() for line in data.splitlines() if line.startswith("data:")]
+            done = events and events[-1] == "[DONE]"
+            if done:
+                events.pop()
+            events = [json.loads(event) for event in events]
+            self.assertTrue(events)
             if path == CHAT:
-                self.assertEqual(events.pop(), "[DONE]")
-            return [json.loads(event) for event in events]
+                self.assertEqual(done, "error" not in events[-1])
+            else:
+                names = [line[6:].strip() for line in data.splitlines() if line.startswith("event:")]
+                self.assertEqual(names, [e["type"] for e in events])
+            return events
 
     def commands(self):
         return [json.loads(line) for line in self.trace.read_text().splitlines()]
 
+
+class ServerParity(_ServerCase):
     def test_discovery(self):
         self.assertEqual(self.request("/version")["version"], "parity-worker")
         for path in ("/v1/models", "/models"):
             ids = [item["id"] for item in self.request(path)["data"]]
             self.assertEqual(ids, ["parity", serve.LEGACY_MODEL_ID])
         self.assertIn("llamacpp:requests_total ", self.request("/metrics"))
+
+    def test_local_host_origin_and_api_key(self):
+        before = self.commands()
+        for headers, code in [
+            ({"Host": "external.invalid"}, 401),
+            ({"Host": f"localhost:{self.port - 1}"}, 401),
+            ({"Host": "external.invalid", "Authorization": "Bearer wrong"}, 401),
+            ({"Origin": "https://external.invalid", "x-api-key": "parity-fixture"}, 403),
+        ]:
+            with self.subTest(headers=headers):
+                error = self.request(CHAT, chat("blocked"), code, headers)["error"]
+                self.assertEqual(error["type"], "authentication_error" if code == 401 else "forbidden_error")
+        self.assertEqual(self.commands(), before)
+        for headers in [{"Host": f"localhost:{self.port}"},
+                        {"Host": "external.invalid", "Authorization": "Bearer parity-fixture"},
+                        {"Host": "external.invalid", "x-api-key": "parity-fixture"}]:
+            self.assertEqual(self.request("/v1/models", headers=headers)["data"][0]["id"], "parity")
+
+    def test_messages_count_sync_and_stream(self):
+        body = chat([{"type": "text", "text": "hello"}], thinking={"type": "disabled"}, max_tokens=8)
+        before = self.commands()
+        count = self.request(COUNT, body)["input_tokens"]
+        self.assertEqual(count, 5)
+        self.assertEqual(self.commands(), before)
+        result = self.request(MESSAGES, body)
+        self.assertEqual(result["content"], [{"type": "text", "text": "ok"}])
+        self.assertEqual(result["stop_reason"], "end_turn")
+        self.assertEqual((result["usage"]["input_tokens"], result["usage"]["output_tokens"]), (count, 3))
+        events = self.request(MESSAGES, dict(body, stream=True))
+        names = [e["type"] for e in events if e["type"] != "content_block_delta"]
+        self.assertEqual(names, ["message_start", "content_block_start", "content_block_stop",
+                                 "message_delta", "message_stop"])
+        self.assertEqual(events[0]["message"]["usage"]["input_tokens"], count)
+        self.assertEqual(events[-2]["delta"]["stop_reason"], "end_turn")
+        self.assertEqual(events[-2]["usage"]["output_tokens"], 3)
+        self.assertEqual("".join(e["delta"]["text"] for e in events if e["type"] == "content_block_delta"), "ok")
+
+    def test_split_stop_and_unmatched_prefix(self):
+        for prompt, expected, reason in [("echoaSTOPtail", "a", "stop_sequence"), ("echoaSTO", "aSTO", "end_turn")]:
+            with self.subTest(prompt=prompt):
+                body = chat(prompt, stop=["STOP"])
+                choice = self.request(CHAT, body)["choices"][0]
+                self.assertEqual((choice["message"]["content"], choice["finish_reason"]), (expected, "stop"))
+                chunks = self.request(CHAT, dict(body, stream=True))
+                self.assertEqual("".join(e["choices"][0]["delta"].get("content", "") for e in chunks), expected)
+                self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+                body = chat(prompt, stop_sequences=["STOP"], max_tokens=32)
+                result = self.request(MESSAGES, body)
+                self.assertEqual(result["content"], [{"type": "text", "text": expected}])
+                self.assertEqual(result["stop_reason"], reason)
+                events = self.request(MESSAGES, dict(body, stream=True))
+                self.assertEqual("".join(e.get("delta", {}).get("text", "") for e in events), expected)
+                self.assertEqual(events[-2]["delta"]["stop_reason"], reason)
+                self.assertEqual(events[-2]["delta"]["stop_sequence"], "STOP" if reason == "stop_sequence" else None)
+
+    def test_eos_at_limit_is_not_truncation(self):
+        result = self.request(CHAT, chat("eos", max_tokens=2))["choices"][0]
+        self.assertEqual((result["message"]["content"], result["finish_reason"]), ("!", "stop"))
+        events = self.request(RESPONSES, dict(input="eos", reasoning_effort="off", max_output_tokens=2, stream=True))
+        self.assertEqual(events[-1]["type"], "response.completed")
+        self.assertEqual(events[-1]["response"]["output_text"], "!")
+        self.assertEqual(self.request(MESSAGES, chat("eos", max_tokens=2))["stop_reason"], "end_turn")
 
     def test_chat_sync_stream(self):
         result = self.request(CHAT, chat("hello", model=serve.LEGACY_MODEL_ID, max_tokens=10))
@@ -238,6 +341,42 @@ class ServerParity(unittest.TestCase):
         self.assertEqual([row[2:] for row in self.commands()[-2:]], [[2, "think"], [5, "thinkrr</think>"]])
         self.assertEqual(result["choices"][0]["message"]["content"], "ok")
         self.assertEqual(result["usage"]["completion_tokens"], 6)
+        timings = result["timings"]
+        self.assertEqual([p["end"] for p in timings["phase_details"]], ["limit", "eos"])
+        self.assertEqual((timings["timed_tokens"], timings["untimed_tokens"], timings["injected_tokens"]), (5, 0, 1))
+        self.assertEqual((timings["prompt_n"], timings["prompt_ms"], timings["reprefill_ms"]), (5, 10, 20))
+        self.assertEqual(timings["predicted_ms"], 30)
+        self.assertAlmostEqual(timings["decode_tokens_per_second"], 100)  # 1 + 2 steps in 30 ms
+
+    def test_natural_close_and_eos_at_budget_boundary(self):
+        before = len(self.commands())
+        body = chat("natural", reasoning_effort="high", thinking_budget=2, max_tokens=8,
+                    stream=True, stream_options={"include_usage": True})
+        events = self.request(CHAT, body)
+        self.assertEqual([r[2:] for r in self.commands()[before:]], [[2, "natural"], [6, "natural</think>o"]])
+        self.assertEqual("".join(e["choices"][0]["delta"].get("content", "") for e in events), "ok")
+        self.assertEqual(events[-1]["timings"]["injected_tokens"], 0)
+        self.assertEqual(events[-1]["usage"]["completion_tokens"], 4)
+        before = len(self.commands())
+        body = dict(input="think", reasoning={"effort": "high", "max_tokens": 6}, max_output_tokens=16)
+        result = self.request(RESPONSES, body)
+        self.assertEqual([r[2:] for r in self.commands()[before:]], [[6, "think"]])
+        self.assertEqual((result["status"], result["output_text"]), ("completed", "ok"))
+
+    def test_loop_guard_excludes_discarded_tokens(self):
+        # The worker sends 96 repeating tokens, then two more before DONE.
+        body = chat("loop", reasoning_effort="high", max_tokens=162)
+        result = self.request(CHAT, body)
+        phases = self.commands()[-2:]
+        self.assertEqual([r[2:] for r in phases], [[98, "loop"], [65, "loop" + "x" * 96 + "</think>"]])
+        self.assertEqual(phases[0][0], phases[1][0])
+        self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(result["usage"]["completion_tokens"], 100)
+        timings = result["timings"]
+        self.assertFalse(timings["timing_complete"])
+        self.assertEqual((timings["timed_tokens"], timings["untimed_tokens"], timings["injected_tokens"]), (3, 96, 1))
+        first = timings["phase_details"][0]
+        self.assertEqual((first["end"], first["tokens"], first["native_tokens"]), ("loop_guard", 96, 98))
 
     def test_tool_gate(self):
         fn = {"name": "demo", "parameters": {"type": "object", "properties": {}}}
@@ -253,6 +392,15 @@ class ServerParity(unittest.TestCase):
         self.assertEqual((item["type"], item["name"]), ("function_call", "demo"))
         events = self.request(RESPONSES, dict(response, stream=True))
         self.assertIn("response.function_call_arguments.done", [e["type"] for e in events])
+        messages = chat("tool", tools=[dict(name="demo", input_schema=fn["parameters"])])
+        result = self.request(MESSAGES, messages)
+        self.assertEqual(result["stop_reason"], "tool_use")
+        self.assertEqual(result["content"][0]["name"], "demo")
+        events = self.request(MESSAGES, dict(messages, stream=True))
+        self.assertEqual(events[1]["content_block"]["type"], "tool_use")
+        args = "".join(e.get("delta", {}).get("partial_json", "") for e in events)
+        self.assertEqual(json.loads(args), {})
+        self.assertEqual(events[-2]["delta"]["stop_reason"], "tool_use")
         fn["name"] = "other"
         choice = self.request(CHAT, body)["choices"][0]
         self.assertEqual(choice["finish_reason"], "stop")
@@ -260,11 +408,33 @@ class ServerParity(unittest.TestCase):
 
     def test_invalid_requests_do_not_reach_worker(self):
         before = self.commands()
+        media = {"type": "image_url", "image_url": "https://example.invalid/image"}
         for path, body in [(CHAT, chat("hi", max_tokens=0)), (CHAT, {"messages": []}),
-                           (RESPONSES, {"input": "hi", "max_output_tokens": True})]:
-            result = self.request(path, body, 400)
-            self.assertEqual(result["error"]["type"], "invalid_request_error")
+                           (CHAT, b"{"), (CHAT, chat("hi", stream=True, stream_options=[])),
+                           (CHAT, chat("hi", top_k=1 << 31)), (CHAT, chat("hi", temperature=True)),
+                           (CHAT, chat("hi", tools=[{"function": {}}])), (CHAT, chat([media])),
+                           (RESPONSES, {"input": "hi", "max_output_tokens": True}),
+                           (RESPONSES, {"input": [{"type": "function_call_output", "output": [media]}]}),
+                           (MESSAGES, chat("hi", stop_sequences=[""])), (MESSAGES, chat([media])),
+                           (COUNT, chat("hi", system=[media])), (COUNT, chat("hi", system=3))]:
+            with self.subTest(path=path, body=body):
+                result = self.request(path, body, 400)
+                self.assertEqual(result["error"]["type"], "invalid_request_error")
+                if path in (MESSAGES, COUNT):
+                    self.assertEqual(result["type"], "error")
         self.assertEqual(self.commands(), before)
+
+    def test_stream_error_is_terminal_without_success_marker(self):
+        for path in (CHAT, RESPONSES, MESSAGES):
+            with self.subTest(path=path):
+                body = dict(input="late-error", reasoning_effort="off") if path == RESPONSES else chat("late-error")
+                events = self.request(path, dict(body, stream=True))
+                self.assertEqual(events[-1]["error"]["type"], "api_error" if path == MESSAGES else "server_error")
+                self.assertFalse(any(e.get("type") in ("message_stop", "response.completed") for e in events))
+                self.assertFalse(any(c.get("finish_reason") for e in events for c in e.get("choices", [])))
+                self.assertEqual(self.request(CHAT, chat("hi"))["choices"][0]["message"]["content"], "ok")
+                first, second = self.commands()[-2:]
+                self.assertEqual(first[0], second[0])
 
     def test_worker_errors_and_recovery(self):
         for text, code in [("error", 400), ("crash", 500), ("stall", 500)]:
@@ -277,14 +447,26 @@ class ServerParity(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cancellation pipe")
     def test_disconnect_before_first_token(self):
+        for path, body in [(CHAT, chat("cancel")), (CHAT, chat("cancel", stream=True)),
+                           (MESSAGES, chat("cancel", stream=True)),
+                           (RESPONSES, dict(input="cancel", stream=True))]:
+            with self.subTest(path=path, stream=body.get("stream")):
+                self.check_disconnect(path, body)
+
+    def check_disconnect(self, path, body):
         before = len(self.commands())
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
-            conn.request("POST", CHAT, json.dumps(chat("cancel")), {"Content-Type": "application/json"})
+            conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
             deadline = time.monotonic() + 2
             while len(self.commands()) == before and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(len(self.commands()), before + 1)
             self.assertEqual(self.commands()[-1][-1], "cancel")
+            if body.get("stream"):
+                with closing(conn.getresponse()) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers.get_content_type(), "text/event-stream")
+                    self.assertTrue(response.readline())
         self.assertEqual(self.request(CHAT, chat("hi"))["choices"][0]["message"]["content"], "ok")
         first, second = self.commands()[-2:]
         self.assertEqual(first[0], second[0], "cancellation must drain the original worker")
@@ -295,6 +477,29 @@ class ServerParity(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(echo, range(4))), ["0", "1", "2", "3"])
+
+
+class SamplingParity(_ServerCase):
+    options = ("--allow-sampling",)
+
+    def test_sampled_resume_preserves_history_seed_and_draws(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                body = chat("think", reasoning_effort="high", thinking_budget=2, max_tokens=8,
+                            top_p=0.8, top_k=4, seed=-1, presence_penalty=0.5, frequency_penalty=-0.25,
+                            repetition_penalty=1.1, min_p=0.05)
+                if explicit:
+                    body["temperature"] = 0.9
+                self.assertEqual(self.request(CHAT, body)["choices"][0]["message"]["content"], "ok")
+                first, second = self.commands()[-2:]
+                self.assertEqual(second[3], "thinkrr</think>")
+                for row, temp, history, draws in [(first, 1, 0, 0), (second, 0.7, 3, 1)]:
+                    cmd, t, p, k, seed, *penalties, suffix, offset = row[4]
+                    self.assertEqual(cmd, "GEN_SPCR")
+                    self.assertEqual((float(t), float(p), int(k)), (0.9 if explicit else temp, 0.8, 4))
+                    self.assertEqual(int(seed), (1 << 64) - 1)
+                    self.assertEqual(list(map(float, penalties)), [0.5, -0.25, 1.1, 0.05])
+                    self.assertEqual((int(suffix), int(offset)), (history, draws))
 
 
 if __name__ == "__main__":

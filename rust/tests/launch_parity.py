@@ -1,0 +1,69 @@
+"""Offline Linux launch differential. No real devices, weights, or worker processes."""
+import contextlib
+import io
+import itertools
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools import serve
+
+
+def reference(root, args):
+    out = io.StringIO()
+    with patch.object(serve, "__file__", str(root / "tools/serve.py")), \
+            patch.object(sys, "argv", ["serve.py", *args]), contextlib.redirect_stdout(out):
+        serve.main()
+    return json.loads(out.getvalue())
+
+
+def main(binary):
+    binary = str(Path(binary).resolve(strict=True))
+    with tempfile.TemporaryDirectory(prefix="test launch ") as tmp:
+        root = Path(tmp).resolve()
+        probe = root / "nvidia-smi"
+        probe.write_text("""#!/bin/sh
+case "$1" in
+  --query-gpu=index,name,*) echo "0, Test Device, $TEST_MEM, $TEST_CC.0" ;;
+  *) echo "0, $TEST_MEM, $TEST_CC.0" ;;
+esac
+""")
+        probe.chmod(0o755)
+        models = root / "models"
+        for path in ["tokenizer-compat/tokenizer.json", "iq3_xxs/qwen4_iq.q4iq",
+                     "ud_iq4_xs/qwen4_ud_iq4xs.q4iq", "nvfp4/qwen4_gpu.q4b",
+                     "iq3_xxs/expert_profile_q4ep.bin", "custom trunk.gguf"]:
+            (models / path).parent.mkdir(exist_ok=True, parents=True)
+            (models / path).touch()
+        args = ["--models-dir", str(models), "--dry-run", "--json"]
+        targets = [[], ["--track", "metal"], ["--track", "nvfp4", "--fp4"],
+                   ["--track", "ud_iq4_xs", "--kv", "int8", "--kv-resident", "0"],
+                   ["--track", "iq3_xxs", "--pf-chunk", "4096", "--vram-reserve-mb", "1"],
+                   ["--iq-model", str(models / "custom trunk.gguf"), "--max-seq", "16384"],
+                   ["--engine-cmd", "opaque-private-argument --max-seq 1234"]]
+        env = dict(HOME=str(root), PATH=str(root) + os.pathsep + os.defpath, QWEN4_API_KEY="private-key")
+        checked = 0
+        with patch.dict(os.environ, env, clear=True):
+            for mib, markers, mode in itertools.product([0, 8192, 12288, 24576, 32768],
+                    [b"", b"GEN_S --prefix-cache-slots"], [[], ["--no-sampling", "--prefix-cache-slots", "0"]]):
+                os.environ.update(TEST_MEM=str(mib), TEST_CC="12" if mib == 32768 else "8")
+                for name in ("qwen4_fast", "qwen4_fast_iq", "qwen4_fast_metal"):
+                    (root / name).write_bytes(markers)
+                for target in targets:
+                    flags = args + target + mode
+                    expected = reference(root, flags)
+                    cmd = subprocess.run([binary, *flags], cwd=root, capture_output=True, text=True, timeout=10)
+                    assert cmd.returncode == 0 and "private" not in cmd.stdout + cmd.stderr, cmd.stderr
+                    actual = json.loads(cmd.stdout)
+                    assert actual == expected, (mib, markers, flags, actual, expected)
+                    checked += 1
+        print(f"{checked} launch previews matched")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])
