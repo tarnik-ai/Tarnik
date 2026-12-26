@@ -43,6 +43,7 @@ pub struct PleMetadata {
 pub struct ModelFile {
     format: Format,
     files: Vec<File>,
+    packed_data: std::ops::Range<u64>,
     tensors: HashMap<String, Tensor>,
     first: String,
     ple: PleMetadata,
@@ -81,7 +82,12 @@ fn ggml(dtype: u32) -> Option<(u64, u64)> {
     })
 }
 
-fn flat(r: &mut impl Read, format: Format, size: u64) -> Result<Vec<(String, Tensor)>> {
+fn flat(
+    r: &mut impl Read,
+    format: Format,
+    size: u64,
+    data: &mut std::ops::Range<u64>,
+) -> Result<Vec<(String, Tensor)>> {
     // Magic and version are already consumed.
     let mut header = [0; 20];
     r.read_exact(&mut header)?;
@@ -91,6 +97,7 @@ fn flat(r: &mut impl Read, format: Format, size: u64) -> Result<Vec<(String, Ten
     if count == 0 || declared != size || start > size || 32 + u64::from(count) * 184 > start {
         return Err(invalid("invalid packed tensor table or total file length"));
     }
+    *data = start..size;
     // Grow only as entries are validated. Never reserve an untrusted count.
     let mut entries = Vec::new();
     for _ in 0..count {
@@ -108,6 +115,7 @@ fn flat(r: &mut impl Read, format: Format, size: u64) -> Result<Vec<(String, Ten
         let rank = u32::from_le_bytes(raw[148..152].try_into().unwrap()) as usize;
         if name.is_empty()
             || offset < start
+            || (format == Format::Q4B && !(offset - start).is_multiple_of(64))
             || offset > size
             || nbytes == 0
             || nbytes > size - offset
@@ -202,6 +210,7 @@ impl ModelFile {
         let mut model = Self {
             format: Format::Q4IQ,
             files: Vec::new(),
+            packed_data: 0..0,
             tensors: HashMap::new(),
             first: String::new(),
             ple: PleMetadata::default(),
@@ -275,7 +284,7 @@ impl ModelFile {
                 ple_only,
                 self.files.is_empty().then_some(&mut self.ple),
             )?,
-            _ => flat(&mut r, format, size)?,
+            _ => flat(&mut r, format, size, &mut self.packed_data)?,
         };
         if self.files.is_empty() {
             self.first = entries
@@ -305,6 +314,13 @@ impl ModelFile {
     }
     pub fn tensor(&self, name: &str) -> Option<&Tensor> {
         self.tensors.get(name)
+    }
+    /// The same open file and full payload range used by the native Q4B upload.
+    pub fn q4b_data(&self) -> Option<(&File, std::ops::Range<u64>)> {
+        (self.format == Format::Q4B).then(|| (&self.files[0], self.packed_data.clone()))
+    }
+    pub fn tensors(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.tensors.iter().map(|(name, t)| (name.as_str(), t))
     }
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()

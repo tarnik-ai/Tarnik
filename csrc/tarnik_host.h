@@ -32,6 +32,20 @@ const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
                                uint64_t rows, uint32_t ggml_type,
                                uint8_t* dst, size_t dst_len);
 
+#ifdef __linux__
+// A name is len bytes, without a NUL. Offsets are relative to data.
+typedef struct TarnikQ4BEntry {
+    const char* name;
+    size_t len, relative;
+} TarnikQ4BEntry;
+
+// Immutable file. Consume all borrowed data synchronously, without throwing.
+// The callback and loader return NULL on success or a static diagnostic.
+typedef const char* (*TarnikQ4BUpload)(void* ctx, const uint8_t* data, size_t bytes,
+                                       const TarnikQ4BEntry* entries, uint32_t count);
+const char* tarnik_upload_q4b(const char* path, void* ctx, TarnikQ4BUpload upload);
+#endif
+
 // Borrow only for this call. CRC32 covers the first prefix IDs as little-endian i64s.
 bool tarnik_host_prefix_matches(const int64_t* ids, size_t count, size_t prefix, uint32_t crc);
 

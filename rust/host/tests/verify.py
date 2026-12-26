@@ -21,6 +21,7 @@ def section(text, start, stop):
 def generate(tmp):
     iq = source("engine_iq.cu")
     fp = source("engine.cu")
+    (tmp / "q4b.inc").write_text(section(fp, "struct Q4BGpuBundle {", "\n};") + "\n};\n")
     # Extract the original dimensions and the actual host allocations. Omit CUDA
     # copies, pointer arithmetic and unrelated allocations / kernel launches.
     (tmp / "constants.inc").write_text(
@@ -67,6 +68,9 @@ def check(tmp):
 
     records = []
     for variant, flags in [("cpp", []), ("rust", ["-DTARNIK_RUST_HOST", *link])]:
+        q4b = build("q4b-" + variant, "rust/host/tests/q4b.cpp", flags)
+        subprocess.run([q4b, tmp / "model.q4b"], check=True, stdout=subprocess.DEVNULL)
+        print(f"Q4B {variant}: checked host copy, index and allocation lifetime")
         cli = build("cli-" + variant, "tests/test_cli_prompts_harness.cpp", flags)
         records.append(subprocess.check_output([cli, tmp / "ids.txt"], stderr=subprocess.STDOUT))
         subprocess.run([build("cancel-" + variant, "tests/test_generation_cancel.cpp", flags)], check=True)

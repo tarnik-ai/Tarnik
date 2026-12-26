@@ -1,6 +1,6 @@
 // qwen4_fast — Zero-Python C++17 / Blackwell sm_120a CUDA Inference Engine
 // for Qwen4-35B-A3B-NVFP4 + DFlash2 Parallel Block Speculative Decoding.
-// Tarnik modification: optionally plan QSA cache allocations in Rust.
+// Tarnik modification: optional Rust QSA cache planning and validated Q4B uploads.
 //
 // Highlights:
 // - 100% zero-Python native C++/CUDA binary, instant mmap .q4b GPU weight loader
@@ -142,6 +142,22 @@ struct Q4BGpuBundle {
     size_t total_data_bytes = 0;
     std::unordered_map<std::string, void*> ptrs;
 
+#ifndef _WIN32
+    cudaError_t upload(const uint8_t* src, size_t bytes) {
+        total_data_bytes = bytes;
+        auto status = cudaMalloc(&d_base, bytes);
+        if (status != cudaSuccess) return status;
+        uint8_t* dst = static_cast<uint8_t*>(d_base);
+        constexpr size_t CHUNK = 256ULL * 1024 * 1024;
+        for (size_t off = 0; off < bytes; off += CHUNK) {
+            size_t n = std::min(CHUNK, bytes - off);
+            status = cudaMemcpy(dst + off, src + off, n, cudaMemcpyHostToDevice);
+            if (status != cudaSuccess) return status;
+        }
+        return cudaSuccess;
+    }
+#endif
+
     void load(const std::string& path) {
         auto t0 = std::chrono::high_resolution_clock::now();
 #ifdef _WIN32
@@ -177,6 +193,28 @@ struct Q4BGpuBundle {
             ptrs[std::string(entries[i].name)] = dst + rel;
         }
         fclose(fp);
+#elif defined(TARNIK_RUST_HOST) && defined(__linux__)
+        auto receive = [](void* ctx, const uint8_t* data, size_t bytes,
+                          const TarnikQ4BEntry* entries, uint32_t count) noexcept -> const char* {
+            auto& bundle = *static_cast<Q4BGpuBundle*>(ctx);
+            auto status = bundle.upload(data, bytes);
+            if (status != cudaSuccess) return cudaGetErrorString(status);
+            auto* dst = static_cast<uint8_t*>(bundle.d_base);
+            try {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const auto& e = entries[i];
+                    bundle.ptrs.emplace(std::string(e.name, e.len), dst + e.relative);
+                }
+            } catch (...) {
+                return "Cannot allocate Q4B tensor index";
+            }
+            return nullptr;
+        };
+        if (const char* error = tarnik_upload_q4b(path.c_str(), this, receive)) {
+            fprintf(stderr, "%s: %s\n", path.c_str(), error);
+            std::exit(1);
+        }
+        const auto num_tensors = static_cast<uint32_t>(ptrs.size());
 #else
         int fd = open(path.c_str(), O_RDONLY);
         if (fd < 0) { perror(("open " + path).c_str()); std::exit(1); }
@@ -195,17 +233,9 @@ struct Q4BGpuBundle {
         const TensorEntry* entries = reinterpret_cast<const TensorEntry*>(
             static_cast<const uint8_t*>(mapped) + sizeof(Q4BHeader)
         );
-        total_data_bytes = hdr->total_file_bytes - hdr->data_start_offset;
-        CUDA_CHECK(cudaMalloc(&d_base, total_data_bytes));
-
-        // Copy in 256 MB chunks so OS page cache streams smoothly
         const uint8_t* src = static_cast<const uint8_t*>(mapped) + hdr->data_start_offset;
+        CUDA_CHECK(upload(src, hdr->total_file_bytes - hdr->data_start_offset));
         uint8_t* dst = static_cast<uint8_t*>(d_base);
-        constexpr size_t CHUNK = 256ULL * 1024 * 1024;
-        for (size_t off = 0; off < total_data_bytes; off += CHUNK) {
-            size_t n = std::min(CHUNK, total_data_bytes - off);
-            CUDA_CHECK(cudaMemcpy(dst + off, src + off, n, cudaMemcpyHostToDevice));
-        }
 
         const uint32_t num_tensors = hdr->num_tensors;
         for (uint32_t i = 0; i < num_tensors; ++i) {

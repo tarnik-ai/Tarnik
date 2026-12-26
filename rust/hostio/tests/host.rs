@@ -142,6 +142,11 @@ fn q4b_uses_distinct_dtype_codes_and_checks_actual_extent() {
     scalar.read_row("matrix", 0, &mut bytes).unwrap();
     assert_eq!(bytes, [0, 1]);
     drop(scalar);
+    // An aligned header cannot make an unaligned device tensor safe.
+    put(&mut data, 160, 449u64.to_le_bytes());
+    fs::write(&tmp.0, &data).unwrap();
+    assert!(ModelFile::open(&tmp.0).is_err());
+    put(&mut data, 160, 448u64.to_le_bytes());
     put(&mut data, 216 + 128, 448u64.to_le_bytes());
     fs::write(&tmp.0, &data).unwrap();
     assert!(ModelFile::open(&tmp.0).is_err());
