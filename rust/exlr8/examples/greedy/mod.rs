@@ -1,0 +1,80 @@
+//! Shared greedy decoding and final-logit export for the CPU examples.
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Write},
+    path::PathBuf,
+};
+
+#[derive(clap::Args)]
+pub struct Decode {
+    #[arg(long,default_value_t=1,value_parser=clap::value_parser!(u32).range(1..))]
+    pub max_new_tokens: u32,
+    /// Save the final logits in a new file as little-endian f32 values
+    #[arg(long)]
+    logits_out: Option<PathBuf>,
+}
+
+fn greedy(logits: &[f32]) -> usize {
+    (1..logits.len()).fold(0, |best, i| if logits[i] > logits[best] { i } else { best })
+}
+
+impl Decode {
+    pub fn run(
+        self,
+        profile: &str,
+        input_tokens: usize,
+        mut logits: Vec<f32>,
+        eos: Option<u32>,
+        mut step_one: impl FnMut(u32) -> io::Result<Vec<f32>>,
+    ) -> io::Result<(Value, Vec<u32>)> {
+        let limit = self.max_new_tokens as usize;
+        let mut generated = Vec::new();
+        let mut scores = Vec::new();
+        let mut stop_reason = "length";
+        for step in 0..limit {
+            let id = greedy(&logits);
+            scores.push(logits[id]);
+            generated.push(id as u32);
+            if Some(id as u32) == eos {
+                stop_reason = "eos";
+                break;
+            }
+            if step + 1 < limit {
+                logits = step_one(id as u32)?;
+            }
+        }
+        let bytes: Vec<_> = logits.into_iter().flat_map(f32::to_le_bytes).collect();
+        if let Some(path) = self.logits_out {
+            fs::File::create_new(path)?.write_all(&bytes)?;
+        }
+        let result = json!({"profile":profile,"input_tokens":input_tokens,"generated_ids":generated,
+        "selected_logits":scores,"stop_reason":stop_reason,
+        "final_logits_sha256":format!("{:x}",Sha256::digest(&bytes))});
+        Ok((result, generated))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ties_stop_at_first_and_eos_skips_the_next_step() -> io::Result<()> {
+        let opts = Decode {
+            max_new_tokens: 3,
+            logits_out: None,
+        };
+        let (result, ids) = opts.run(
+            "fixture",
+            4,
+            vec![-1., -0.2, -0.2, -1.],
+            Some(1),
+            |_| unreachable!(),
+        )?;
+        assert_eq!(ids, [1]);
+        assert_eq!(result["stop_reason"], "eos");
+        Ok(())
+    }
+}
