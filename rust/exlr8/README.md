@@ -260,10 +260,11 @@ advances by one token. Use `reset()` between independent conversations.
 On any read or computation error the model clears its prefix. Fix the cause
 and replay the full input.
 
-The reference reads weights for each token and projects the vocabulary in
-groups of 256 rows. It favors bounded memory and reproducible comparisons.
-It uses stored BF16 matrices, f32 mixer state and f64 accumulation for dense
-products. FP8 execution and device rounding are outside this reference.
+The reference rereads weights for each token. GDP, dense FFNs and the
+vocabulary head consume output rows in batches of up to 128 KiB, preserving
+the input order of the f64 sums. The other projections still use transposed
+matrices. Stored BF16 weights feed f32 mixer state. FP8 execution and device
+rounding are outside this reference.
 
 Use an authorized local copy of the [pinned release](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690).
 Verify the selected files against that release's SHA256SUMS before testing.

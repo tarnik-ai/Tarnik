@@ -2,12 +2,10 @@
 //! Uses stored BF16 values without runtime FP8 quantization.
 use super::{
     attention::{DIM, HEADS, INDEX_DIM, INDEX_HEADS},
-    dense_ffn,
-    ffn::{HIDDEN, LATENT},
-    gdp, gdp_row,
+    ffn::{squared_relu, HIDDEN, LATENT},
+    gdp,
     residual::DENSE,
-    Connection, FfnInputs, GdpState, GdpWeights, Layout, MqaCache, MqaWeights, Readout, Sublayer,
-    EXPERTS,
+    Connection, FfnInputs, GdpState, Layout, MqaCache, MqaWeights, Readout, Sublayer, EXPERTS,
 };
 use crate::{invalid, DenseShard, ExpertFiles, Manifest};
 use std::collections::BTreeMap;
@@ -119,26 +117,36 @@ impl Weights<'_> {
         )
     }
 
+    fn project(&mut self, name: &str, x: &[f32], out: usize) -> Result<Vec<f32>> {
+        self.0
+            .project(&format!("layers.{}.{name}.weight", self.1), x, out, 0.0)
+    }
+
     fn gdp(&mut self, state: &mut GdpState, x: &[f32]) -> Result<Vec<f32>> {
-        gdp_row(
+        let heads = gdp::mix_heads(
             state,
-            x,
-            GdpWeights {
-                wq: &self.matrix("attention.wq", gdp::Q, HIDDEN)?,
-                wk: &self.matrix("attention.wk", gdp::K, HIDDEN)?,
-                wv: &self.matrix("attention.wv", gdp::V, HIDDEN)?,
-                wo_gate: &self.matrix("attention.wo_gate", gdp::O, HIDDEN)?,
-                w_beta: &self.matrix("attention.w_beta", gdp::HEADS * 3, HIDDEN)?,
-                w_decay: &self.matrix("attention.w_decay", gdp::HEADS, HIDDEN)?,
-                q_conv1d: self.taps("q", gdp::Q)?.as_chunks::<4>().0,
-                k_conv1d: self.taps("k", gdp::K)?.as_chunks::<4>().0,
-                v_conv1d: self.taps("v", gdp::V)?.as_chunks::<4>().0,
-                a_log: &self.vector("attention.decay.A_log", gdp::HEADS)?,
-                dt_bias: &self.vector("attention.decay.dt_bias", gdp::HEADS)?,
-                o_norm: &self.vector("attention.o_norm.weight", gdp::O)?,
-                wo: &self.matrix("attention.wo", HIDDEN, gdp::O)?,
-            },
-        )
+            [
+                self.project("attention.wq", x, gdp::Q)?,
+                self.project("attention.wk", x, gdp::K)?,
+                self.project("attention.wv", x, gdp::V)?,
+            ],
+            [
+                self.taps("q", gdp::Q)?.as_chunks::<4>().0,
+                self.taps("k", gdp::K)?.as_chunks::<4>().0,
+                self.taps("v", gdp::V)?.as_chunks::<4>().0,
+            ],
+            [
+                self.project("attention.wo_gate", x, gdp::O)?,
+                self.project("attention.w_beta", x, gdp::HEADS * 3)?,
+                self.project("attention.w_decay", x, gdp::HEADS)?,
+            ],
+            [
+                &self.vector("attention.decay.A_log", gdp::HEADS)?,
+                &self.vector("attention.decay.dt_bias", gdp::HEADS)?,
+                &self.vector("attention.o_norm.weight", gdp::O)?,
+            ],
+        )?;
+        self.project("attention.wo", &heads, HIDDEN)
     }
 
     fn mqa(&mut self, state: &mut MqaCache, position: usize, x: &[f32]) -> Result<Vec<f32>> {
@@ -170,28 +178,10 @@ impl Weights<'_> {
     }
 }
 
-// Only a small group of vocabulary rows is resident, even for a full readout.
+// Iterator::sum on the original vocabulary rows starts at -0.0. Keep the
+// sign bit when every product is negative zero, including in logits hashes.
 fn logits<R: Read + Seek>(vocab: &mut DenseShard<R>, x: &[f32], rows: usize) -> Result<Vec<f32>> {
-    let mut y = Vec::with_capacity(rows);
-    for start in (0..rows).step_by(256) {
-        let w = vocab.read_rows_f32(
-            "output.weight",
-            [rows, x.len()],
-            start..(start + 256).min(rows),
-        )?;
-        for row in w.chunks_exact(x.len()) {
-            let a = row
-                .iter()
-                .zip(x)
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum::<f64>() as f32;
-            if !a.is_finite() {
-                return Err(invalid("nonfinite output logit"));
-            }
-            y.push(a);
-        }
-    }
-    Ok(y)
+    vocab.project("output.weight", x, rows, -0.0)
 }
 
 #[derive(Default)]
@@ -305,11 +295,11 @@ impl Nano {
                     ),
                     Sublayer::Dense(id) => {
                         let mut w = Weights(&mut self.dense, id);
-                        dense_ffn(
-                            x,
-                            &w.matrix("ffn.ffn.w1", DENSE, HIDDEN)?,
-                            &w.matrix("ffn.ffn.w2", HIDDEN, DENSE)?,
-                        )
+                        let mut y = w.project("ffn.ffn.w1", x, DENSE)?;
+                        for a in &mut y {
+                            *a = squared_relu(*a);
+                        }
+                        w.project("ffn.ffn.w2", &y, HIDDEN)
                     }
                     Sublayer::Routed(id) => {
                         let mut w = Weights(&mut self.dense, id);
@@ -348,7 +338,8 @@ mod tests {
 
     #[test]
     fn vocabulary_head_keeps_row_order_across_batches() -> Result<()> {
-        let n = 513;
+        // Three BF16 values per row cross the 128 KiB batch boundary.
+        let n = 22_001;
         let header = serde_json::json!({
             "__metadata__":{"format":"exlr8-v4","contents":"vocab"},
             "output.weight":{"dtype":"BF16","shape":[n,3],"data_offsets":[0,n*6]}
@@ -367,6 +358,32 @@ mod tests {
         for (i, a) in y.iter().enumerate() {
             assert_eq!(*a, 2. * (i % 127) as f32 - (i % 37) as f32 - 4.);
         }
+        // The first row is [0, 0, -1]. Its products here are all negative zero.
+        let y = logits(&mut vocab, &[-1., -1., 0.], n)?;
+        assert_eq!(y[0].to_bits(), (-0.0f32).to_bits());
+        Ok(())
+    }
+
+    #[test]
+    fn stored_f32_rows_preserve_input_order_and_reject_nonfinite_results() -> Result<()> {
+        let header = serde_json::json!({
+            "__metadata__":{"format":"exlr8-v4","contents":"dense"},
+            "w":{"dtype":"F32","shape":[2,3],"data_offsets":[0,24]}
+        });
+        let mut bytes = 65528u64.to_le_bytes().to_vec();
+        serde_json::to_writer(&mut bytes, &header)?;
+        bytes.resize(65536, b' ');
+        for v in [1e9f32, 1., -1e9, 1., 3., -2.] {
+            bytes.extend(v.to_le_bytes());
+        }
+        let mut shard = DenseShard::open(Cursor::new(&bytes))?;
+        assert_eq!(shard.project("w", &[1.; 3], 2, 0.)?, [1., 2.]);
+        assert!(shard.project("w", &[1.; 2], 3, 0.).is_err());
+        assert!(shard.project("w", &[f32::MAX, 0., 0.], 2, 0.).is_err());
+        bytes[65556..].copy_from_slice(&f32::NAN.to_le_bytes());
+        let mut bad = DenseShard::open(Cursor::new(bytes))?;
+        let err = bad.project("w", &[1., 1., 0.], 2, 0.).unwrap_err();
+        assert!(err.to_string().contains("nonfinite tensor value"));
         Ok(())
     }
 }

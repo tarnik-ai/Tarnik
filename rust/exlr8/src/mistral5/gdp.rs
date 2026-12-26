@@ -173,12 +173,35 @@ pub fn gdp_row(state: &mut GdpState, x: &[f32], w: GdpWeights<'_>) -> Result<Vec
         return Err(invalid("Mistral 5 Nano GDP shape mismatch"));
     }
     let mut next = state.clone();
-    let q = conv(dense(x, w.wq, Q)?, w.q_conv1d, &mut next.q);
-    let k = conv(dense(x, w.wk, K)?, w.k_conv1d, &mut next.k);
-    let v = conv(dense(x, w.wv, V)?, w.v_conv1d, &mut next.v);
-    let gate = dense(x, w.wo_gate, O)?;
-    let beta = dense(x, w.w_beta, HEADS * 3)?;
-    let decay = dense(x, w.w_decay, HEADS)?;
+
+    let heads = mix_heads(
+        &mut next,
+        [dense(x, w.wq, Q)?, dense(x, w.wk, K)?, dense(x, w.wv, V)?],
+        [w.q_conv1d, w.k_conv1d, w.v_conv1d],
+        [
+            dense(x, w.wo_gate, O)?,
+            dense(x, w.w_beta, HEADS * 3)?,
+            dense(x, w.w_decay, HEADS)?,
+        ],
+        [w.a_log, w.dt_bias, w.o_norm],
+    )?;
+    let output = dense(&heads, w.wo, HIDDEN)?;
+    *state = next;
+    Ok(output)
+}
+
+// Both callers verify the projection shapes. The public API stages the state
+// in a clone. Nano resets its entire prefix after a failed token.
+pub(super) fn mix_heads(
+    next: &mut GdpState,
+    [q, k, v]: [Vec<f32>; 3],
+    [qt, kt, vt]: [&[[f32; 4]]; 3],
+    [gate, beta, decay]: [Vec<f32>; 3],
+    [a_log, dt_bias, o_norm]: [&[f32]; 3],
+) -> Result<Vec<f32>> {
+    let q = conv(q, qt, &mut next.q);
+    let k = conv(k, kt, &mut next.k);
+    let v = conv(v, vt, &mut next.v);
     let mut heads = Vec::with_capacity(O);
     for (h, head) in next.heads.iter_mut().enumerate() {
         let row = GdpHeadInput {
@@ -192,13 +215,12 @@ pub fn gdp_row(state: &mut GdpState, x: &[f32], w: GdpWeights<'_>) -> Result<Vec
         let y = gdp_head_step(
             head,
             &row,
-            w.a_log[h],
-            w.dt_bias[h],
-            &w.o_norm.as_chunks::<DV>().0[h],
+            a_log[h],
+            dt_bias[h],
+            &o_norm.as_chunks::<DV>().0[h],
         )?;
         heads.extend_from_slice(&y);
     }
-    let output = dense(&heads, w.wo, HIDDEN)?;
-    *state = next;
-    Ok(output)
+
+    Ok(heads)
 }

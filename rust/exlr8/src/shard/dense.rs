@@ -69,13 +69,7 @@ impl<R: Read + Seek> DenseShard<R> {
         self.read(name, &shape, 0..shape[0], true)
     }
 
-    fn read(
-        &mut self,
-        name: &str,
-        shape: &[usize],
-        rows: Range<usize>,
-        transpose: bool,
-    ) -> Result<Vec<f32>> {
+    fn seek_rows(&mut self, name: &str, shape: &[usize], rows: &Range<usize>) -> Result<usize> {
         let t = self
             .header
             .tensors
@@ -92,6 +86,67 @@ impl<R: Read + Seek> DenseShard<R> {
         }
         let width = shape.get(1).copied().unwrap_or(1);
         let size = if t.dtype == "BF16" { 2 } else { 4 };
+        // Opening verified the entire byte range and element count.
+        let start = self.header.data_start
+            + t.data_offsets[0]
+            + rows.start as u64 * width as u64 * size as u64;
+        self.source.seek(SeekFrom::Start(start))?;
+        Ok(size)
+    }
+
+    /// Evaluate a stored [out, in] matrix one batch of output rows at a time.
+    /// Visit inputs in increasing order to preserve the dense f64 reduction.
+    pub(crate) fn project(
+        &mut self,
+        name: &str,
+        x: &[f32],
+        rows: usize,
+        initial: f64,
+    ) -> Result<Vec<f32>> {
+        let size = self.seek_rows(name, &[rows, x.len()], &(0..rows))?;
+        let stride = x.len() * size;
+        let batch = (128 * 1024 / stride).clamp(1, rows);
+        let mut buffer = vec![0; batch * stride];
+        let mut y = vec![0.; rows];
+        for part in y.chunks_mut(batch) {
+            let bytes = &mut buffer[..part.len() * stride];
+            self.source.read_exact(bytes)?;
+            for (out, row) in part.iter_mut().zip(bytes.chunks_exact(stride)) {
+                let mut acc = initial;
+                let mut add = |v: f32, w: f32| -> Result<()> {
+                    if !w.is_finite() {
+                        return Err(invalid(format!("nonfinite tensor value in {name}")));
+                    }
+                    acc += f64::from(v) * f64::from(w);
+                    Ok(())
+                };
+                if size == 2 {
+                    for (&v, &[lo, hi]) in x.iter().zip(row.as_chunks::<2>().0) {
+                        add(v, f32::from_le_bytes([0, 0, lo, hi]))?;
+                    }
+                } else {
+                    for (&v, &b) in x.iter().zip(row.as_chunks::<4>().0) {
+                        add(v, f32::from_le_bytes(b))?;
+                    }
+                }
+                *out = acc as f32;
+                if !out.is_finite() {
+                    return Err(invalid(format!("nonfinite projection from {name}")));
+                }
+            }
+        }
+        Ok(y)
+    }
+
+    fn read(
+        &mut self,
+        name: &str,
+        shape: &[usize],
+        rows: Range<usize>,
+        transpose: bool,
+    ) -> Result<Vec<f32>> {
+        let size = self.seek_rows(name, shape, &rows)?;
+        let width = shape.get(1).copied().unwrap_or(1);
         let count = rows
             .len()
             .checked_mul(width)
@@ -101,11 +156,6 @@ impl<R: Read + Seek> DenseShard<R> {
             .try_reserve_exact(count)
             .map_err(|_| invalid("dense tensor too large"))?;
         values.resize(count, 0.);
-        // Opening verified the entire byte range and element count.
-        let start = self.header.data_start
-            + t.data_offsets[0]
-            + rows.start as u64 * width as u64 * size as u64;
-        self.source.seek(SeekFrom::Start(start))?;
         // Transpose a small batch of rows directly into contiguous output runs.
         // For storage order, treat the entire selection as a single column.
         let (stride, batch) = if transpose { (width, 16) } else { (1, 8192) };
