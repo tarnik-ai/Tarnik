@@ -290,6 +290,8 @@ impl Worker {
     }
 
     fn signal(&self, process: &mut Process) {
+        #[cfg(not(unix))]
+        let _ = process;
         #[cfg(target_os = "linux")]
         if self.tagged() {
             use std::io::Write;
@@ -422,7 +424,10 @@ impl Worker {
                 self.process = None;
             }
             if self.process.is_none() {
-                self.start().await?;
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(Cancelled),
+                    started = self.start() => started?,
+                }
             }
             let mut prefix = 0;
             if request.images.is_empty() && self.previous.len() >= 64 {
@@ -457,9 +462,15 @@ impl Worker {
             if self.has("delta_prompt") {
                 self.previous.extend_from_slice(request.prompt);
             }
-            let result = self
-                .receive(&mut process, request.max_new, resume, cancel, &mut on_token)
-                .await;
+            // A missing cancellation acknowledgement must not block the next request
+            // for the full model read timeout, even if tokens keep arriving.
+            let result = tokio::select! {
+                result = self.receive(&mut process, request.max_new, resume, cancel, &mut on_token) => result,
+                _ = async {
+                    cancel.cancelled().await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } => Err(Server("worker failed to stop after cancellation".into())),
+            };
             if result.is_err() {
                 self.previous.clear();
             }

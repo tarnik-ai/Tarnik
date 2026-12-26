@@ -293,10 +293,11 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
         };
     }
     let app2 = app.clone();
-    let prepared = tokio::task::spawn_blocking(move || app2.prepare(api, bytes)).await;
-    let mut input = match prepared {
-        Ok(Ok(input)) => input,
-        Ok(Err(message)) => return invalid(api, &message),
+    // Keep the admission slot until CPU and media work actually finishes.
+    let prepared = tokio::task::spawn_blocking(move || (app2.prepare(api, bytes), permit)).await;
+    let (mut input, permit) = match prepared {
+        Ok((Ok(input), permit)) => (input, permit),
+        Ok((Err(message), _)) => return invalid(api, &message),
         Err(_) => {
             return error(
                 api,
@@ -578,15 +579,22 @@ async fn serve(args: Args) -> Result<(), String> {
         "[serve] Tarnik listening on http://{address} ({})",
         app.version
     );
-    let result = axum::serve(
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
         signal().await;
         shutdown.cancel();
-    })
-    .await;
+    });
+    // A client that has stopped reading cannot finish a graceful HTTP drain.
+    let result = tokio::select! {
+        result = server => result,
+        _ = async {
+            app.shutdown.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        } => Ok(()),
+    };
     let _ = timeout(Duration::from_secs(7), async {
         app.worker.lock().await.stop().await
     })

@@ -31,6 +31,9 @@ def fixture(path):
             _, rid, _, _, limit, _, ids = line.split()
             prompt = decode(map(int, ids.split(",")))
             print(prompt, file=trace)
+            if prompt == "stuck":
+                sys.stdin.read()
+                return
             if prompt == "wait":
                 assert select.select([cancel], [], [], 6)[0]
                 assert rid.encode() in os.read(cancel, 4096).splitlines()
@@ -149,6 +152,21 @@ class Lifecycle(unittest.TestCase):
         self.stop()
         self.assertEqual(self.proc.returncode, 0)
         self.assertEqual(self.lines()[-1], "quit")
+        self.assertFalse(self.worker.exists())
+
+    def test_shutdown_while_worker_ignores_cancel(self):
+        self.request("stuck", stream=True)
+        self.wait_for(lambda: "stuck" in self.lines())
+        self.stop()
+        self.assertEqual(self.proc.returncode, 0)
+        self.assertFalse(self.worker.exists())
+
+    def test_shutdown_while_stream_is_blocked(self):
+        self.request("slow", stream=True, max_tokens=524288)
+        self.wait_for(lambda: "sent 4096" in self.lines())
+        time.sleep(0.3)
+        self.stop()
+        self.assertEqual(self.proc.returncode, 0)
         self.assertFalse(self.worker.exists())
 
 
