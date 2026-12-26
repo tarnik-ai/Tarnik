@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod manifest;
+pub mod mistral5;
 mod shard;
 mod tile;
 

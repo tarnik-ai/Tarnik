@@ -22,10 +22,54 @@ cargo run --locked --offline --example inspect -- /path/to/exlr8-manifest-*.json
 
 Tests compare both complete integer tables and three tile hash prefixes with the [published vectors](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L341-L359). Additional full hashes come from a separate bitstring implementation with the same synthetic byte sequence. A direct f64 matrix product over decoded tiles and explicit Sylvester entries checks five projection cases. The optional timer reports nine warm single-threaded in-memory multiplies after one warmup. It includes integrity checks and scale transforms and excludes shard opening, disk I/O and model inference.
 
+## Mistral 5 Nano metadata and CPU routing
+
+`mistral5::Layout::from_params` checks selected text architecture fields in
+[params.json](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/blob/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/params.json).
+The 72 sublayers include 32 GDP mixers, eight sparse MQA mixers, four dense
+FFNs and 28 routed FFNs. A routed `E` uses the [preceding mixer's
+ID](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/mod.rs#L75-L127).
+`Layout::check_experts` checks these IDs, the two projections, routed
+768 ↔ 4096 and shared 3072 ↔ 4096 dimensions, and allowed codebooks.
+These library checks establish structural compatibility only.
+
+The example additionally matches the exact parameter and profile bytes to
+[six published JSON profiles](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/blob/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/SHA256SUMS).
+It rejects unrecognized files, including reformatted copies. Provide local
+metadata only. An optional third file supplies one token's routing input.
+
+```sh
+route=$(mktemp)
+python3 - > "$route" <<'PY'
+import json
+print(json.dumps(dict(layer=5, logits=[0.0]*512, score_bias=[0.0]*511+[0.25])))
+PY
+cargo run --locked --offline --example check_mistral5 -- \
+  /path/to/params.json /path/to/manifests/exlr8-manifest-bit250.json "$route"
+```
+
+The JSON output lists the index and expected up/down filenames for ten
+selected experts and the shared expert. Shapes are input first. Use the
+layer and expert IDs with `Manifest::matrix` to select each projection.
+The checker distinguishes model, format, compatibility, release identity
+and routing errors. It never opens binary shards.
+
+`mistral5::route` starts at the [shortcut router
+logits](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L201-L257).
+It ranks the sigmoid scores plus score bias. The selected original scores
+are normalized to sum to [3.16](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/mod.rs#L173-L210).
+The CPU reference chooses lower IDs first on ties and rejects non-finite
+inputs and zero normalization mass. GPU tie order is unverified.
+
+This does not run the model. Missing pieces include GDP and sparse MQA,
+wide residual streams, the shortcut and shared FFNs, [Tekken
+tokenization](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/tokenize/src/tekken.rs#L47-L86),
+chat formatting, vision and multi-token prediction.
+
 ## Limits and sources
 
 The [Qwen4 JSON profiles](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/manifests) and [Mistral 5 JSON profiles](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/tree/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/manifests) informed the supported manifest subset. The Mistral release notes also mention `exlr8-e4m3-v2`. That scheme is unverified and rejected. All binary tests use synthetic fixtures. Actual checkpoints, tokenizer behavior, model quality and GPU performance remain unverified.
 
-This library omits binary manifests, per-unit width changes, mixed codebooks, native stores, dense overrides, PLE, tensor parallelism, model routing and inference. Dense and PLE manifest options are outside expert validation. Unsupported expert formats require another reader.
+This library omits binary manifests, per-unit width changes, mixed codebooks, native stores, dense overrides, PLE, tensor parallelism, end-to-end model execution and token generation. Dense and PLE manifest options are outside expert validation. Unsupported expert formats require another reader.
 
 The implementation is original Apache-2.0 code based on the [EXLR8 specification](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md) ([MIT or Apache-2.0](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/README.md#license)). [Tessera's expert reader](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/frontend/exlr8/src/experts.rs#L863-L944) ([MIT](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/LICENSE)) documents two-projection indexing. Model licenses apply separately, including the [Mistral 5 terms](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/blob/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/LICENSE.md).
