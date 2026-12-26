@@ -1,3 +1,4 @@
+# Tarnik modifications: verify only measured decode rates are shown.
 """Exercise the chat UI in Node with mocked fetch responses and DOM elements."""
 import re
 import shutil
@@ -144,6 +145,21 @@ class MediaQueueTests(unittest.TestCase):
           assert.deepEqual(result, {finishReason: 'stop', usage: {completion_tokens: 3}, timings: {decode_tps: 7}});
           assert.equal(cancelled, true);
           assert.equal(body.locked, false);
+        """)
+
+    def test_usage_is_not_a_decode_rate(self):
+        self.run_js(r"""
+          const c = newConv(null);
+          for (const rate of [0, 18.5]) {
+            const meta = {choices: [], usage: {completion_tokens: 21}};
+            if (rate) meta.timings = {decode_tokens_per_second: rate};
+            fetch = async () => new Response(chunk('one') + chunk(' two', 'stop') +
+              'data: ' + JSON.stringify(meta) + '\n\n' + done);
+            await sendUserTurn(c, 'question');
+            const stats = getPath(c).at(-1).stats;
+            assert.equal(stats.compTokens, 21);
+            assert.equal(stats.tps, rate);
+          }
         """)
 
     def test_compact_requires_complete_nonempty_stop(self):

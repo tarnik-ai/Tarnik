@@ -1,4 +1,5 @@
 <!doctype html>
+<!-- Tarnik modifications: display measured decode rates only. -->
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8" />
@@ -3100,7 +3101,7 @@
         lbl.textContent = `Thinking · ${sec.toFixed(1)}s`;
       } else {
         const sec = typeof n.thinkSec === 'number' ? n.thinkSec : 0;
-        lbl.textContent = `Thought for ${Math.max(0.1, sec).toFixed(1)}s` + (n.thinkTok ? ` · ~${fmtK(n.thinkTok)} tok` : '');
+        lbl.textContent = `Thought for ${Math.max(0.1, sec).toFixed(1)}s`;
       }
     }
     function searchPartEl(search, live) {
@@ -3510,10 +3511,10 @@
       const ctrl = new AbortController();
       const S = {
         convId: c.id, nodeId: a.id, ctrl, tSend: performance.now(), tFirst: 0, tLast: 0,
-        deltas: 0, thinkDeltas: 0, thinkStart: 0, thinkEnd: 0, thinkUserToggled: false, stopped: false, raf: 0, lastPill: 0,
+        thinkStart: 0, thinkEnd: 0, thinkUserToggled: false, stopped: false, raf: 0,
       };
       state.stream = S;
-      Object.assign(a, { content: '', reasoning: '', error: null, errorNoRetry: false, stats: null, thinkSec: null, thinkTok: null });
+      Object.assign(a, { content: '', reasoning: '', error: null, errorNoRetry: false, stats: null, thinkSec: null });
       updateComposerState();
       renderSidebar();
       if (curConv() === c) { renderThread(); scrollToBottom(true); }
@@ -3539,7 +3540,7 @@
           if (!S.thinkEnd) tb.scrollTop = tb.scrollHeight;
           const isLive = !S.thinkEnd;
           thoughtD.classList.toggle('live', isLive);
-          setThoughtLabel(thoughtD, Object.assign({}, a, { thinkSec: S.thinkEnd ? (S.thinkEnd - S.thinkStart) / 1000 : 0, thinkTok: S.thinkDeltas }), isLive);
+          setThoughtLabel(thoughtD, Object.assign({}, a, { thinkSec: S.thinkEnd ? (S.thinkEnd - S.thinkStart) / 1000 : 0 }), isLive);
           if (!isLive && !S.thinkUserToggled && state.autoCollapse && thoughtD.open && !thoughtD.dataset.collapsed) {
             thoughtD.open = false;
             thoughtD.dataset.collapsed = '1';
@@ -3553,12 +3554,6 @@
           body.innerHTML = '';
         }
         if (stick) scrollArea.scrollTop = scrollArea.scrollHeight;
-        const now = performance.now();
-        if (now - S.lastPill > 250 && S.tFirst) {
-          S.lastPill = now;
-          const sec = (now - S.tFirst) / 1000;
-          if (sec > 0.3) renderPill('busy', S.deltas / sec);
-        }
         if (art.open && art.nodeId === a.id) scheduleArtifactRefresh();
       };
       const schedule = () => {
@@ -3572,7 +3567,7 @@
         if (thoughtD && !S.thinkEnd && view()) setThoughtLabel(thoughtD, a, true);
       }, 100);
 
-      const mark = () => { const now = performance.now(); if (!S.tFirst) S.tFirst = now; S.tLast = now; S.deltas++; };
+      const mark = () => { const now = performance.now(); if (!S.tFirst) S.tFirst = now; S.tLast = now; };
       const payload = {
         model: state.model,
         messages,
@@ -3593,7 +3588,6 @@
           onReasoning: (t) => {
             if (sent.effort === 'off') return;
             mark();
-            S.thinkDeltas++;
             if (!S.thinkStart) S.thinkStart = performance.now();
             a.reasoning += t;
             schedule();
@@ -3626,18 +3620,16 @@
         clearInterval(liveTimer);
         state.stream = null;
         if (S.thinkStart && !S.thinkEnd) S.thinkEnd = S.tLast || performance.now();
-        if (S.thinkStart) { a.thinkSec = Math.round((S.thinkEnd - S.thinkStart) / 100) / 10; a.thinkTok = S.thinkDeltas; }
+        if (S.thinkStart) a.thinkSec = Math.round((S.thinkEnd - S.thinkStart) / 100) / 10;
         if (!a.error) {
           const u = res && res.usage;
           const tm = res && res.timings;
           const compTokens = Number((u && u.completion_tokens) ?? (tm && tm.completion_tokens) ?? 0);
           const promptTokens = Number((u && u.prompt_tokens) ?? (tm && tm.prompt_tokens) ?? 0);
           const serverDecode = Number((tm && (tm.decode_tokens_per_second ?? tm.decode_tps)) ?? 0);
-          const span = S.tFirst && S.tLast > S.tFirst ? (S.tLast - S.tFirst) / 1000 : 0;
-          const clientTps = compTokens > 0 && span > 0 ? compTokens / span : 0;
           a.stats = {
             compTokens, promptTokens,
-            tps: serverDecode > 0 ? serverDecode : clientTps,
+            tps: serverDecode > 0 ? serverDecode : 0,
             prefill: Number((tm && (tm.prefill_tokens_per_second ?? tm.prefill_tps)) ?? 0),
             accept: Number((tm && (tm.spec_avg_accept ?? tm.avg_accept)) ?? 0),
             ttft: S.tFirst ? Math.max(1, Math.round(S.tFirst - S.tSend)) : 0,
@@ -4801,10 +4793,9 @@
       telePill.hidden = false;
       telePill.classList.remove('idle', 'busy', 'offline');
       telePill.classList.add(mode);
-      if (mode === 'offline') { teleVal.textContent = 'offline'; telePill.querySelector('.u').hidden = true; return; }
-      telePill.querySelector('.u').hidden = false;
-      teleVal.textContent = tps > 0 ? tps.toFixed(1) : '—';
-      telePill.title = mode === 'busy' ? 'Live decode rate (streaming)' : 'Last decode rate';
+      telePill.querySelector('.u').hidden = mode !== 'idle';
+      telePill.title = mode === 'idle' ? 'Last decode rate' : '';
+      teleVal.textContent = mode === 'busy' ? 'generating' : mode === 'offline' ? 'offline' : tps.toFixed(1);
     }
     async function fetchHealth() {
       try {
