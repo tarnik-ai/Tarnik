@@ -1,0 +1,40 @@
+#pragma once
+// Tarnik Community. C++ owns the buffers. Rust retains no caller pointers.
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum { TARNIK_KV_IQ = 0, TARNIK_KV_NVFP4 = 1 };
+enum {
+    TARNIK_KV_OK = 0,
+    TARNIK_KV_INVALID = 1,
+    TARNIK_KV_INVALID_RESIDENT = 2,
+    TARNIK_KV_REQUIRES_INT8 = 3
+};
+
+// Bytes for one K or one V in one layer. Resident pools include a full last page.
+typedef struct TarnikKvPlan {
+    int32_t status, mode, groups, resident_tokens;
+    uint64_t data_bytes, scale_bytes;
+} TarnikKvPlan;
+
+// -1 selects auto mode or omits --kv-resident. Zero disables IQ streaming.
+TarnikKvPlan tarnik_kv_plan(uint32_t backend, int32_t max_seq, int32_t requested_mode,
+                            int32_t resident, uint64_t effective_vram_bytes);
+
+// Synchronous host-only load into dst_len initialized, exclusively writable bytes.
+// Returns NULL on success or a static error string. Discard dst on error.
+const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
+                               uint64_t rows, uint32_t ggml_type,
+                               uint8_t* dst, size_t dst_len);
+
+// Borrow only for this call. CRC32 covers the first prefix IDs as little-endian i64s.
+bool tarnik_host_prefix_matches(const int64_t* ids, size_t count, size_t prefix, uint32_t crc);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,5 +1,6 @@
 // qwen4_fast_iq: Multi-Arch C++17 + CUDA Engine for Qwen4-35B-A3B GSQ-RCO / GGUF
 // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
+// Tarnik modification: optionally plan QSA cache allocations and load RAM PLE in Rust.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -125,6 +126,9 @@ struct WinMmapUVA {
 #endif
 
 #include <type_traits>
+#ifdef TARNIK_RUST_HOST
+#include "tarnik_host.h"
+#endif
 #include "q4iq_file.hpp"
 #include "generation_cancel.hpp"
 #include "ple_table_iq.hpp"
@@ -287,7 +291,7 @@ struct DFlashLayerIQ {
 
 // (GGUF parsing/validation for the external PLE table moved to csrc/ple_table_iq.hpp)
 
-static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
+static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes, bool zero_fallback = false) {
 #if defined(__linux__)
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != MAP_FAILED) {
@@ -322,7 +326,11 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
         munmap(p, bytes);
     }
 #endif
-    return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
+    if (cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+    // Anonymous mmap supplies zeroed pages. The pinned fallback does not
+    // guarantee initialized bytes for the Rust reader's mutable slice.
+    if (zero_fallback) std::memset(*out_host, 0, bytes);
+    return true;
 }
 
 // ============================================================================
@@ -353,6 +361,9 @@ struct Qwen4IQEngine {
     bool gdn_defer_round = false;
     bool qsa_packed_i8_prefill = false;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
+#ifdef TARNIK_RUST_HOST
+    TarnikKvPlan kv_plan{};
+#endif
     int pf_chunk = 256;
     int max_verify_T = 8;
     int idx_batch = 64;
@@ -1458,10 +1469,23 @@ struct Qwen4IQEngine {
                 } else
 #endif
                 {
-                    if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
+#ifdef TARNIK_RUST_HOST
+                    const bool allocated = alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes, true);
+#else
+                    const bool allocated = alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes);
+#endif
+                    if (!allocated) {
                         fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
                         std::exit(1);
                     }
+#ifdef TARNIK_RUST_HOST
+                    const char* err = tarnik_load_ple_ram(ple_gguf_path.c_str(), pinfo.data_off,
+                                                          pinfo.rows, pinfo.ggml_type, h_ple_uva, ple_bytes);
+                    if (err) {
+                        fprintf(stderr, "ERROR: %s (%s)\n", err, ple_gguf_path.c_str());
+                        std::exit(1);
+                    }
+#else
                     FILE* pf = fopen(ple_gguf_path.c_str(), "rb");
                     fseeko(pf, (int64_t)pinfo.data_off, SEEK_SET);
                     size_t done = 0;
@@ -1472,6 +1496,7 @@ struct Qwen4IQEngine {
                         done += got;
                     }
                     fclose(pf);
+#endif
                     void* dev_p = nullptr;
                     CUDA_CHECK(cudaHostGetDevicePointer(&dev_p, h_ple_uva, 0));
                     d_ple_tbl = reinterpret_cast<const block_iq4_nl*>(dev_p);
@@ -1486,6 +1511,21 @@ struct Qwen4IQEngine {
 
         // 5. Auto-select highest-precision KV mode & allocate states + KV + scratch!
         max_seq = req_max_seq;
+#ifdef TARNIK_RUST_HOST
+        kv_plan = tarnik_kv_plan(TARNIK_KV_IQ, max_seq, req_kv_mode, req_kv_resident.value_or(-1), eff_total_b);
+        if (kv_plan.status != TARNIK_KV_OK) {
+            if (kv_plan.status == TARNIK_KV_INVALID_RESIDENT)
+                fprintf(stderr, "ERROR: --kv-resident expects a multiple of 4 between 0 and --max-seq=%d\n", max_seq);
+            else if (kv_plan.status == TARNIK_KV_REQUIRES_INT8)
+                fprintf(stderr, "ERROR: --kv-resident requires INT8 KV (got kv_mode=%d; pass --kv int8)\n", kv_plan.mode);
+            else
+                fprintf(stderr, "ERROR: invalid KV plan (max_seq=%d, mode=%d)\n", max_seq, req_kv_mode);
+            std::exit(1);
+        }
+        kv_mode = kv_plan.mode;
+        max_groups = kv_plan.groups;
+        kv_resident_tokens = kv_plan.resident_tokens;
+#else
         max_groups = max_seq / 4 + (max_seq % 4 != 0);
         if (req_kv_mode >= 0) {
             kv_mode = req_kv_mode;
@@ -1510,6 +1550,7 @@ struct Qwen4IQEngine {
             fprintf(stderr, "ERROR: --kv-resident expects a multiple of 4 between 0 and --max-seq=%d\n", max_seq);
             std::exit(1);
         }
+#endif
         kv_resident = kv_resident_tokens > 0;
         kv_resident_slots = kv_resident ? kv_resident_tokens / 4 : 0;
         kv_resident_miss_cap = kv_resident_slots;  // one task per slot; overflow stays unresident
@@ -1856,9 +1897,14 @@ struct Qwen4IQEngine {
         // cudaHostAllocMapped) is used instead.
         if (kv_resident) {
             const int page_bytes = kResPageBytes();
+#ifdef TARNIK_RUST_HOST
+            const size_t kb_r = kv_plan.data_bytes;
+            const size_t sb_r = kv_plan.scale_bytes;
+#else
             const size_t padded_tokens = (size_t)max_groups * 4;  // resident fills read whole pages
             const size_t kb_r = padded_tokens * 2 * 256 * sizeof(int8_t);
             const size_t sb_r = padded_tokens * 2 * 8 * sizeof(half);
+#endif
             CUDA_CHECK(cudaMalloc(&d_stream_pf_k, 2 * kb_r + 2 * sb_r));
             d_stream_pf_v = d_stream_pf_k + kb_r;
             d_stream_pf_ks = reinterpret_cast<half*>(d_stream_pf_v + kb_r);
@@ -1931,6 +1977,16 @@ struct Qwen4IQEngine {
 
         // KV Cache (10 QSA layers)
         for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+#ifdef TARNIK_RUST_HOST
+            if (!kv_resident) {
+                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kv_plan.data_bytes));
+                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kv_plan.data_bytes));
+                if (kv_plan.scale_bytes) {
+                    CUDA_CHECK(cudaMalloc(&d_k_scales[q], kv_plan.scale_bytes));
+                    CUDA_CHECK(cudaMalloc(&d_v_scales[q], kv_plan.scale_bytes));
+                }
+            }
+#else
             if (kv_resident) {
                 // d_k_cache/d_v_cache/scales already point at the pinned host pools (set up above).
             } else if (kv_mode == 0) {
@@ -1952,6 +2008,7 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
                 CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
             }
+#endif
             CUDA_CHECK(cudaMalloc(&d_idx_k_grp[q], (size_t)max_groups * 128 * sizeof(int8_t)));
             CUDA_CHECK(cudaMalloc(&d_idx_k_sc[q],  (size_t)max_groups * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_idx_tail[q],  3 * 128 * sizeof(__nv_bfloat16)));

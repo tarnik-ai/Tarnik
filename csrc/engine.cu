@@ -1,5 +1,6 @@
 // qwen4_fast — Zero-Python C++17 / Blackwell sm_120a CUDA Inference Engine
 // for Qwen4-35B-A3B-NVFP4 + DFlash2 Parallel Block Speculative Decoding.
+// Tarnik modification: optionally plan QSA cache allocations in Rust.
 //
 // Highlights:
 // - 100% zero-Python native C++/CUDA binary, instant mmap .q4b GPU weight loader
@@ -43,6 +44,9 @@
 #include <omp.h>
 #endif
 
+#ifdef TARNIK_RUST_HOST
+#include "tarnik_host.h"
+#endif
 #include "model_format.hpp"
 #include "cli_prompts.hpp"
 #include "generation_cancel.hpp"
@@ -490,6 +494,9 @@ struct Qwen4Engine {
     static constexpr int LM_PARTS = 1024;
     int  max_seq             = 262144; // Default 256K context! (Use --max-seq 1048576 --kv int4 for 1M!)
     int  kv_mode             = -1;     // -1=auto (<=64K:BF16, <=256K:FP8, >256K:INT4), 0=BF16, 1=FP8, 2=INT4
+#ifdef TARNIK_RUST_HOST
+    TarnikKvPlan kv_plan{};
+#endif
     bool use_chunked_prefill = true;   // Fast C=256..512 chunked prefill (--no-chunked-prefill to A/B test!)
     int  pf_max_c            = PF_MAX_C;
     double last_prefill_tps  = 0.0;
@@ -998,10 +1005,20 @@ struct Qwen4Engine {
             dl.mconv_proj = dflash_bundle.get<__nv_bfloat16>(dp + "mconv.proj");
         }
 
+#ifdef TARNIK_RUST_HOST
+        kv_plan = tarnik_kv_plan(TARNIK_KV_NVFP4, max_seq, kv_mode, -1, 0);
+        if (kv_plan.status != TARNIK_KV_OK) {
+            fprintf(stderr, "ERROR: invalid KV plan (max_seq=%d, mode=%d)\n", max_seq, kv_mode);
+            std::exit(1);
+        }
+        kv_mode = kv_plan.mode;
+        max_groups = kv_plan.groups;
+#else
         if (kv_mode < 0) {
             kv_mode = (max_seq <= 65536) ? 0 : ((max_seq <= 524544) ? 1 : 2);
         }
         max_groups = (max_seq + QSA_COMPRESS_RATIO - 1) / QSA_COMPRESS_RATIO;
+#endif
         pf_max_c = (max_seq >= 524288) ? (target_jmeans_lm ? 1024 : 2048) : PF_MAX_C;
 
         alloc_state_and_scratch();
@@ -1557,6 +1574,14 @@ struct Qwen4Engine {
         CUDA_CHECK(cudaMemcpy(d_gdn_preconv_saved_ptrs, d_gdn_preconv_saved, 30 * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
         // Multi-precision QSA KV cache (10 layers x 2 KV heads x 256 dims)
         for (int i = 0; i < 10; ++i) {
+#ifdef TARNIK_RUST_HOST
+            CUDA_CHECK(cudaMalloc(&d_k_data[i], kv_plan.data_bytes));
+            CUDA_CHECK(cudaMalloc(&d_v_data[i], kv_plan.data_bytes));
+            if (kv_plan.scale_bytes) {
+                CUDA_CHECK(cudaMalloc(&d_k_sc[i], kv_plan.scale_bytes));
+                CUDA_CHECK(cudaMalloc(&d_v_sc[i], kv_plan.scale_bytes));
+            }
+#else
             if (kv_mode == 0) {
                 CUDA_CHECK(cudaMalloc(&d_k_data[i], (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMalloc(&d_v_data[i], (size_t)max_seq * 2 * 256 * sizeof(__nv_bfloat16)));
@@ -1571,6 +1596,7 @@ struct Qwen4Engine {
                 CUDA_CHECK(cudaMalloc(&d_k_sc[i],   (size_t)max_seq * 2 * 8 * sizeof(__half)));
                 CUDA_CHECK(cudaMalloc(&d_v_sc[i],   (size_t)max_seq * 2 * 8 * sizeof(__half)));
             }
+#endif
         }
         CUDA_CHECK(cudaMalloc(&d_k_data_ptrs, 10 * sizeof(void*)));
         CUDA_CHECK(cudaMalloc(&d_k_sc_ptrs,   10 * sizeof(void*)));

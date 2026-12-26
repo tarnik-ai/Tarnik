@@ -1,4 +1,5 @@
 #pragma once
+// Tarnik modification: optionally check delta prefixes in the Rust host.
 
 #include <array>
 #include <charconv>
@@ -10,6 +11,9 @@
 #include "cli_modes.hpp"
 #include "sampling_host.hpp"
 #include "model_format_iq.hpp"
+#ifdef TARNIK_RUST_HOST
+#include "tarnik_host.h"
+#endif
 
 namespace q4_ipc {
 
@@ -61,6 +65,7 @@ inline bool append_ids(std::string_view csv, std::vector<int64_t>& ids) {
     return true;
 }
 
+#ifndef TARNIK_RUST_HOST
 // Standard IEEE 802.3 CRC32 over little-endian int64_t token bytes (Python zlib.crc32).
 inline uint32_t crc32_i64_prefix(const int64_t* ids, size_t n) {
     static const auto table = [] {
@@ -79,6 +84,11 @@ inline uint32_t crc32_i64_prefix(const int64_t* ids, size_t n) {
     }
     return crc ^ 0xFFFFFFFFu;
 }
+
+inline bool tarnik_host_prefix_matches(const int64_t* ids, size_t count, size_t prefix, uint32_t crc) {
+    return prefix <= count && crc32_i64_prefix(ids, prefix) == crc;
+}
+#endif
 
 struct GenRequest {
     std::string mode;
@@ -126,7 +136,7 @@ struct GenRequest {
         if (delta && (!fields.integer(prefix) || !fields.integer(crc, 16))) return "bad_request";
         const auto ids = fields.next();
         if (ids.empty() || !fields.next().empty()) return "bad_request";
-        if (delta && (prefix > previous.size() || crc32_i64_prefix(previous.data(), prefix) != crc))
+        if (delta && !tarnik_host_prefix_matches(previous.data(), previous.size(), prefix, crc))
             return "prefix_mismatch";
         prompt.reserve(prefix + ids.size() / 5 + 8);
         prompt.assign(previous.begin(), previous.begin() + prefix);

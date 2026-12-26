@@ -6,7 +6,9 @@
 #
 #   tools/build_iq.sh                  # IQ engine   -> ./qwen4_fast_iq  (sm_86)
 #   tools/build_iq.sh --blackwell      # Blackwell   -> ./qwen4_fast     (sm_120a)
+#   tools/build_iq.sh --rust-host      # opt-in Host -> rust/target/release/
 #   tools/build_iq.sh /tmp/engine      # custom output path
+# Tarnik modification: optionally link the local Rust Host on Linux.
 #
 # Overrides: QWEN4_FORK_OWNER (legacy stamp prefix), NVCC, CCBIN, ARCH.
 # Binary names qwen4_fast_iq / qwen4_fast are kept as legacy compatibility
@@ -20,11 +22,13 @@ NVCC="${NVCC:-/opt/cuda-12.8/bin/nvcc}"
 CCBIN="${CCBIN:-/usr/bin/g++-13}"
 
 engine=iq
+rust_host=0
 out=""
 for arg in "$@"; do
     case "$arg" in
         -b|--blackwell) engine=blackwell ;;
-        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+        --rust-host) rust_host=1 ;;
+        -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
         *) out="$arg" ;;
     esac
 done
@@ -34,20 +38,33 @@ if [ "$engine" = blackwell ]; then
     lib=-lcublasLt
     arch="${ARCH:-sm_120a}"
     extra=(-Xcompiler -fopenmp)
-    [ -n "$out" ] || out=qwen4_fast
+    name=qwen4_fast
 else
     src=csrc/engine_iq.cu
     lib=-lcublas
     arch="${ARCH:-sm_86}"
     extra=()
-    [ -n "$out" ] || out=qwen4_fast_iq
+    name=qwen4_fast_iq
 fi
 
 version=$(bash tools/build_version.sh)
+host_libs=()
+if (( rust_host )); then
+    target="${CARGO_TARGET_DIR:-rust/target}"
+    cargo build --release --locked --manifest-path rust/Cargo.toml --target-dir "$target" -p tarnik-host
+    extra+=(-DTARNIK_RUST_HOST)
+    host_libs=("$target/release/libtarnik_host.a" -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc)
+    name="$target/release/$name"
+    if [[ -e .git && $version != *-dirty ]] && ! git diff --quiet HEAD -- rust/host rust/hostio rust/Cargo.{toml,lock}; then
+        version+=-dirty
+    fi
+    version+=-rust-host
+fi
+[ -n "$out" ] || out="$name"
 
 echo "[build] $src -> $out (arch=$arch)"
 echo "[build] version=$version"
 "$NVCC" -ccbin "$CCBIN" -O3 -std=c++17 --use_fast_math -Icsrc \
     -arch="$arch" -DQWEN4_BUILD_VERSION="\"$version\"" \
-    "${extra[@]}" "$src" -o "$out" "$lib"
+    "${extra[@]}" "$src" -o "$out" "$lib" "${host_libs[@]}"
 echo "[build] done: $out"

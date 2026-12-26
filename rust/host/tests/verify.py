@@ -1,0 +1,83 @@
+"""Linux CPU gate for both native implementations, linked against the real staticlib."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[3]
+CXX = os.environ.get("CXX", "c++")
+
+
+def source(name):
+    return (ROOT / "csrc" / name).read_text()
+
+
+def section(text, start, stop):
+    first = text.index(start)
+    return text[first:text.index(stop, first)]
+
+
+def generate(tmp):
+    iq = source("engine_iq.cu")
+    fp = source("engine.cu")
+    # Extract the original dimensions and the actual host allocations. Omit CUDA
+    # copies, pointer arithmetic and unrelated allocations / kernel launches.
+    (tmp / "constants.inc").write_text(
+        section(source("model_format.hpp"), "constexpr int QSA_COMPRESS_RATIO", "\n") + "\n"
+        + section(source("model_format_iq.hpp"), "static constexpr int NUM_QSA_LAYERS", "\n") + "\n"
+        + section(source("kernels_kv_stream.cuh"), "inline int kResPageBytes()", "\n") + "\n")
+    (tmp / "plan.inc").write_text("\n".join([
+        "if (backend == TARNIK_KV_IQ) {",
+        section(iq, "max_seq = req_max_seq;", "allocate_states_and_scratch("),
+        section(iq, "if (kv_resident) {\n            const int page_bytes", "d_stream_pf_v ="),
+        "for (int q = 0; q < NUM_QSA_LAYERS; ++q) {",
+        section(iq, "if (!alloc_numa_interleaved_mapped(&hk,", "void* dk ="),
+        section(iq, "CUDA_CHECK(cudaMalloc(&d_slot_pool[q]", "CUDA_CHECK(cudaMemset(d_page_table"),
+        section(iq, "CUDA_CHECK(cudaMalloc(&d_stream_miss[q]", "h_ctx[q] ="),
+        "} }",
+        section(iq, "        // KV Cache (10 QSA layers)", "CUDA_CHECK(cudaMalloc(&d_idx_tail"),
+        "}",
+        "} else {",
+        section(fp, "#ifdef TARNIK_RUST_HOST\n        kv_plan = tarnik_kv_plan", "pf_max_c ="),
+        section(fp, "// Multi-precision QSA KV cache", "CUDA_CHECK(cudaMalloc(&d_k_data_ptrs"),
+        "}",
+    ]))
+
+
+def check(tmp):
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "rust" / "target")).resolve()
+    cargo = ["--locked", "--manifest-path", "rust/Cargo.toml", "--target-dir", target]
+    subprocess.run(["cargo", "build", *cargo, "--release", "-p", "tarnik-host"], check=True)
+    link = [target / "release/libtarnik_host.a", "-ldl", "-lm"]
+    common = [CXX, "-std=c++17", "-O2", "-pthread", "-Icsrc", "-Itests", "-I", tmp]
+    generate(tmp)
+
+    def build(name, path, flags):
+        exe = tmp / name
+        subprocess.run([*common, path, *flags, "-o", exe], check=True)
+        return exe
+
+    subprocess.run([build("kv", "rust/host/tests/kv.cpp", link)], check=True)
+    subprocess.run([sys.executable, "-B", "tools/ple_row_golden.py", "--write-fixtures", tmp / "ple"], check=True)
+    subprocess.run([build("ple-load", "rust/host/tests/ple.cpp", link), tmp / "ple"], check=True)
+    build("reference", "rust/hostio/tests/reference.cpp", [])
+    subprocess.run(["cargo", "test", *cargo, "-p", "tarnik-hostio", "--test", "host", "--",
+                    "--ignored", "--nocapture"], env=dict(os.environ, TARNIK_FIXTURES=str(tmp)), check=True)
+
+    records = []
+    for variant, flags in [("cpp", []), ("rust", ["-DTARNIK_RUST_HOST", *link])]:
+        cli = build("cli-" + variant, "tests/test_cli_prompts_harness.cpp", flags)
+        records.append(subprocess.check_output([cli, tmp / "ids.txt"], stderr=subprocess.STDOUT))
+        subprocess.run([build("cancel-" + variant, "tests/test_generation_cancel.cpp", flags)], check=True)
+    if records[0] != records[1]:
+        raise AssertionError("CLI and generation request checks differ between native builds")
+    worker = build("sample", "tests/sample_stream_fixture.cpp", ["-DTARNIK_RUST_HOST", *link])
+    subprocess.run(["cargo", "test", *cargo, "-p", "tarnik-server", "--lib", "engine::tests::cpp_sample_stream",
+                    "--", "--ignored"], env=dict(os.environ, TARNIK_SAMPLE_WORKER=str(worker)), check=True)
+
+
+if __name__ == "__main__":
+    os.chdir(ROOT)
+    with tempfile.TemporaryDirectory(prefix="tarnik-host-") as path:
+        check(Path(path))
