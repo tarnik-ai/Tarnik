@@ -397,8 +397,13 @@ impl Worker {
         line.push(' ');
         if prefix > 0 {
             let mut crc = crc32fast::Hasher::new();
-            for &id in &r.prompt[..prefix] {
-                crc.update(&u64::from(id).to_le_bytes());
+            // The native CRC covers little-endian i64s. Batch updates on the stack.
+            let mut packed = [[0u8; 8]; 256];
+            for part in r.prompt[..prefix].chunks(packed.len()) {
+                for (slot, &id) in packed.iter_mut().zip(part) {
+                    *slot = u64::from(id).to_le_bytes();
+                }
+                crc.update(packed[..part.len()].as_flattened());
             }
             write!(line, "{prefix} {:08x} ", crc.finalize()).unwrap();
         }
@@ -639,10 +644,10 @@ print('CAPS delta_prompt sample_penalties sample_history sample_rng_resume')
 print('READY')
 first = input().split()
 assert first[0] == 'GEN_SPCR' and first[11:14] == ['0', '0', '-']
-print('TR 01 65,66\nDONE 2 100 10 1 reused=0 prefilled=70 prefill_ms=2.5 decode_ms=1')
+print('TR 01 65,66\nDONE 2 100 10 1 reused=0 prefilled=513 prefill_ms=2.5 decode_ms=1')
 delta = input().split()
-assert delta[0] == 'GEN_DSPCR' and delta[11:15] == ['2', '1', '-', '70']
-assert int(delta[15],16) == zlib.crc32(struct.pack('<70q', *([42]*70)))
+assert delta[0] == 'GEN_DSPCR' and delta[11:15] == ['2', '1', '-', '513']
+assert int(delta[15],16) == zlib.crc32(struct.pack('<513q', *range(513)))
 assert delta[-1] == '65,66'
 print('ERR prefix_mismatch')
 retry = input().split()
@@ -665,7 +670,7 @@ assert input() == 'QUIT'
             repetition_penalty: 1.0,
             min_p: 0.0,
         };
-        let mut prompt = vec![42; 70];
+        let mut prompt: Vec<u32> = (0..513).collect();
         let mut got = Vec::new();
         for (history, draws) in [(0, 0), (2, 1)] {
             let req = Generation {
@@ -683,7 +688,7 @@ assert input() == 'QUIT'
                 .unwrap();
             if history == 0 {
                 assert_eq!(stats.prefill_ms, Some(2.5));
-                assert_eq!(stats.prefilled, Some(70));
+                assert_eq!(stats.prefilled, Some(513));
                 prompt.extend([65, 66]);
             }
         }
