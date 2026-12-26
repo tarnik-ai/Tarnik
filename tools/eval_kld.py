@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-Exact full-248,320-vocab teacher-forced KL Divergence (KL(P_bf16 || P_quant)), Perplexity,
-and Top-1/Top-5 agreement evaluator on real coding + tool-calling + reasoning trajectories.
+Teacher-forced full-vocabulary KL divergence, perplexity and Top-1/Top-5 agreement.
+Modified by Tarnik Community for validated mixed FP16/FP32 Q4LG comparisons.
 
 Subcommands:
   1. `build-corpus`   : Tokenize a deterministic multi-domain coding/agent/reasoning corpus -> .ids + .meta.json
   2. `dump-bf16-ref`  : Compute exact uncompressed BF16 reference logits from Qwen/Qwen4-35B-A3B (PyTorch) -> .q4lg
-  3. `compare`        : Compute exact FP32 KL(P_bf16 || P_quant), PPL, Top-1/Top-5 agreement across .q4lg files!
+  3. `compare`        : Compare .q4lg files using KL(P_reference || P_candidate) in float64
 """
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ import math
 import os
 import struct
 import time
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 import numpy as np
 
@@ -232,72 +232,110 @@ def cmd_dump_bf16_ref(args):
     print(f"Wrote BF16 reference logits -> {out_p} ({out_p.stat().st_size / 1e9:.2f} GB)")
 
 
-def _read_q4lg_header(path: Path):
-    with open(path, "rb") as f:
-        magic, n_tok, vocab, dtype = struct.unpack("<4I", f.read(16))
-    assert magic == Q4LG_MAGIC, f"Bad magic in {path}: {hex(magic)}"
-    assert dtype == 16, f"Expected FP16 logits, got {dtype}"
-    return n_tok, vocab
+def _open_q4lg(stack, path):
+    f = stack.enter_context(path.open("rb"))
+    header = f.read(16)
+    if len(header) != 16:
+        raise ValueError(f"{path}: incomplete Q4LG header")
+    magic, n, vocab, bits = struct.unpack("<4I", header)
+    if magic != Q4LG_MAGIC or not n or vocab not in (VOCAB_SIZE, 262144) or bits not in (16, 32):
+        raise ValueError(f"{path}: invalid Q4LG header ({magic:#x}, {n}, {vocab}, {bits})")
+    dtype = np.dtype("<f2" if bits == 16 else "<f4")
+    if os.fstat(f.fileno()).st_size != 16 + n * vocab * dtype.itemsize:
+        raise ValueError(f"{path}: Q4LG file size does not match header")
+    return f, dtype, n, vocab
 
 
-def _eval_track(ref_mm, cand_mms, valid_pos_arr, target_tok_arr, track_name: str):
-    # Compute BF16 reference perplexity once
-    ref_nll = []
-    for start in range(0, len(valid_pos_arr), 64):
-        idx = valid_pos_arr[start:start + 64]
-        tgt = target_tok_arr[start:start + 64]
-        p_logits = ref_mm[idx].astype(np.float32)
-        p_max = p_logits.max(axis=-1, keepdims=True)
-        p_lse = p_max + np.log(np.exp(p_logits - p_max).sum(axis=-1, keepdims=True))
-        log_p = p_logits - p_lse
-        ref_nll.append(-log_p[np.arange(len(idx)), tgt])
-    ref_ppl = float(np.exp(np.mean(np.concatenate(ref_nll))))
-    print(f"\n=== Track: {track_name} ({len(valid_pos_arr)} evaluated positions | BF16 PPL = {ref_ppl:.4f}) ===", flush=True)
+def _targets(meta, n, vocab):
+    if not isinstance(meta, dict) or not isinstance(meta.get("sequences"), list):
+        raise ValueError("metadata requires a sequences list")
+    total = meta.get("total_tokens", n)
+    if type(total) is not int or total != n:
+        raise ValueError("total_tokens does not match Q4LG rows")
+    declared = meta.get("vocab_size", vocab)
+    if type(declared) is not int or declared != vocab:
+        raise ValueError("metadata vocab_size does not match Q4LG header")
+    targets = np.full(n, -1, dtype=np.int64)
+    tracks = {}
+    offset = 0
+    for seq in meta["sequences"]:
+        if not isinstance(seq, dict) or not isinstance(seq.get("ids"), list) or not seq["ids"]:
+            raise ValueError("each sequence needs a nonempty ids list")
+        ids = seq["ids"]
+        count = seq.get("n_tokens", len(ids))
+        if type(count) is not int or count != len(ids) or offset + count > n:
+            raise ValueError("sequence n_tokens or total length mismatch")
+        if any(type(token) is not int or not 0 <= token < vocab for token in ids):
+            raise ValueError("invalid token ID in metadata")
+        track = seq.get("track", "all")
+        if not isinstance(track, str) or not track.strip():
+            raise ValueError("invalid evaluation track")
+        rows = tracks.setdefault(track, [])
+        if "eval_positions" in seq and not isinstance(seq["eval_positions"], list):
+            raise ValueError("expected a list of eval_positions")
+        for i in seq.get("eval_positions", range(count - 1)):
+            if type(i) is not int or not 0 <= i < count - 1 or targets[offset + i] != -1:
+                raise ValueError("invalid or repeated next-token evaluation position")
+            rows.append(offset + i)
+            targets[offset + i] = ids[i + 1]
+        offset += count
+    if offset != n:
+        raise ValueError("metadata token count does not match Q4LG rows")
+    if not tracks or not all(tracks.values()):
+        raise ValueError("no evaluation positions for one or more tracks")
+    return targets, tracks
 
-    out = {"track": track_name, "n_positions": int(len(valid_pos_arr)), "ref_ppl": round(ref_ppl, 4), "quants": []}
-    for label, cand_mm in cand_mms:
-        kls = []
-        nlls = []
-        top1_eq = 0
-        top5_eq = 0
-        for start in range(0, len(valid_pos_arr), 64):
-            idx = valid_pos_arr[start:start + 64]
-            tgt = target_tok_arr[start:start + 64]
-            p_l = ref_mm[idx].astype(np.float32)
-            q_l = cand_mm[idx].astype(np.float32)
 
-            p_max = p_l.max(axis=-1, keepdims=True)
-            log_p = p_l - (p_max + np.log(np.exp(p_l - p_max).sum(axis=-1, keepdims=True)))
-            p_prob = np.exp(log_p)
+def _read_row(f, dtype, vocab, index):
+    row = np.fromfile(f, dtype=dtype, count=vocab)
+    if row.size != vocab or not np.isfinite(row).all():
+        raise ValueError(f"{f.name}: incomplete or non-finite logits at row {index}")
+    return row.astype(np.float64)
 
-            q_max = q_l.max(axis=-1, keepdims=True)
-            log_q = q_l - (q_max + np.log(np.exp(q_l - q_max).sum(axis=-1, keepdims=True)))
 
-            kl_batch = np.maximum(0.0, np.sum(p_prob * (log_p - log_q), axis=-1))
-            kls.append(kl_batch)
-            nlls.append(-log_q[np.arange(len(idx)), tgt])
+def _log_softmax(row):
+    shifted = row - row.max()
+    return shifted - np.log(np.exp(shifted).sum())
 
-            p_top1 = np.argmax(p_l, axis=-1)
-            q_top1 = np.argmax(q_l, axis=-1)
-            top1_eq += int(np.sum(p_top1 == q_top1))
-            q_top5 = np.argpartition(q_l, -5, axis=-1)[:, -5:]
-            top5_eq += int(np.sum(np.any(q_top5 == p_top1[:, None], axis=-1)))
 
-        kl_all = np.concatenate(kls)
-        ppl = float(np.exp(np.mean(np.concatenate(nlls))))
+def _kld(ref, cand, log_p, log_q, p):
+    # KL = sum(q - p - p*log(q/p)). Each term is nonnegative. Preserve
+    # small changes before subtracting the much larger log normalizers.
+    d = cand - ref
+    if np.ptp(d) < 0.5:
+        d -= d.max()
+        d -= np.log1p(np.sum(p * np.expm1(d)))
+    else:
+        d = log_q - log_p
+    terms = np.exp(log_q) - p * (1.0 + d)
+    small = np.abs(d) < 1e-3
+    x = d[small]
+    # expm1(x) - x with no subtraction of nearly equal numbers.
+    terms[small] = p[small] * x * x * (0.5 + x * (1 / 6 + x / 24))
+    return terms.sum()
+
+
+def _eval_track(name, rows, ref_nll, scores):
+    ref_ppl = math.exp(float(ref_nll[rows].mean()))
+    print(f"\n=== Track: {name} ({len(rows)} evaluated positions | reference PPL = {ref_ppl:.4f}) ===", flush=True)
+    out = {"track": name, "n_positions": len(rows), "ref_ppl": ref_ppl, "quants": []}
+    for label, dtype, values in scores:
+        kl, nll, top1, top5 = values[rows].T
+        ppl = math.exp(float(nll.mean()))
         rec = {
             "label": label,
-            "mean_kld": round(float(np.mean(kl_all)), 5),
-            "median_kld": round(float(np.median(kl_all)), 5),
-            "p99_kld": round(float(np.percentile(kl_all, 99)), 5),
-            "ppl": round(ppl, 4),
-            "delta_ppl": round(ppl - ref_ppl, 4),
-            "top1_match_pct": round(100.0 * top1_eq / len(valid_pos_arr), 2),
-            "top5_match_pct": round(100.0 * top5_eq / len(valid_pos_arr), 2),
+            "dtype": dtype.name,
+            "mean_kld": float(kl.mean()),
+            "median_kld": float(np.median(kl)),
+            "p99_kld": float(np.percentile(kl, 99)),
+            "ppl": ppl,
+            "delta_ppl": ppl - ref_ppl,
+            "top1_match_pct": round(100.0 * int(top1.sum()) / len(rows), 2),
+            "top5_match_pct": round(100.0 * int(top5.sum()) / len(rows), 2),
         }
         out["quants"].append(rec)
         print(
-            f"  {label:24s} | mean KLD = {rec['mean_kld']:.5f} (med={rec['median_kld']:.5f}, p99={rec['p99_kld']:.4f}) "
+            f"  {label:24s} | mean KLD = {rec['mean_kld']:.8g} (med={rec['median_kld']:.8g}, p99={rec['p99_kld']:.8g}) "
             f"| PPL = {rec['ppl']:.4f} ({rec['delta_ppl']:+.4f}) "
             f"| Top1 = {rec['top1_match_pct']:.2f}% | Top5 = {rec['top5_match_pct']:.2f}%",
             flush=True,
@@ -305,59 +343,74 @@ def _eval_track(ref_mm, cand_mms, valid_pos_arr, target_tok_arr, track_name: str
     return out
 
 
-def cmd_compare(args):
-    meta = json.loads(Path(args.meta).read_text())
-    seqs = meta["sequences"]
-    ref_p = Path(args.ref)
-    n_ref, v_ref = _read_q4lg_header(ref_p)
-    ref_mm = np.memmap(ref_p, dtype=np.float16, mode="r", offset=16, shape=(n_ref, v_ref))
-
-    cand_mms = []
+def _compare(args):
+    ref_path = Path(args.ref)
+    meta_path = Path(args.meta)
+    candidates = {}
     for spec in args.cand:
-        label, path_str = spec.split("=", 1) if "=" in spec else (Path(spec).stem, spec)
-        cand_p = Path(path_str)
-        # A candidate that is the reference file itself yields a trivially perfect
-        # KLD and is not a quantization comparison. Reject self-comparison.
-        if cand_p.resolve() == ref_p.resolve() or (cand_p.exists() and ref_p.exists() and os.path.samefile(cand_p, ref_p)):
-            raise SystemExit(f"FAIL: candidate '{label}' is the reference file itself; KLD self-comparison is invalid")
-        n_c, v_c = _read_q4lg_header(cand_p)
-        assert n_c == n_ref and v_c == v_ref, f"Shape mismatch {label}: ({n_c},{v_c}) vs ({n_ref},{v_ref})"
-        cand_mms.append((label, np.memmap(cand_p, dtype=np.float16, mode="r", offset=16, shape=(n_c, v_c))))
+        label, path = spec.split("=", 1) if "=" in spec else (Path(spec).stem, spec)
+        if not label.strip() or not path or label in candidates:
+            raise ValueError("expected a unique, nonempty label and candidate file")
+        if ref_path.samefile(path):
+            raise ValueError(f"candidate '{label}' is the reference file itself, KLD self-comparison is invalid")
+        candidates[label] = Path(path)
+    if args.out:
+        out = Path(args.out).resolve()
+        if out.exists() and any(out.samefile(path) for path in (ref_path, meta_path, *candidates.values())):
+            raise ValueError("--out must not overwrite an input file")
 
-    # Group evaluated next-token positions by track (plus overall masked)
-    by_track: Dict[str, Tuple[List[int], List[int]]] = {}
-    all_pos: List[int] = []
-    all_tgt: List[int] = []
-    off = 0
-    for s in seqs:
-        ids = s["ids"]
-        track = s.get("track", "all")
-        ep = s.get("eval_positions", list(range(len(ids) - 1)))
-        tp, tt = by_track.setdefault(track, ([], []))
-        for i in ep:
-            tp.append(off + i)
-            tt.append(ids[i + 1])
-            all_pos.append(off + i)
-            all_tgt.append(ids[i + 1])
-        off += len(ids)
+    with ExitStack() as stack:
+        ref, ref_type, n, vocab = _open_q4lg(stack, ref_path)
+        targets, tracks = _targets(json.loads(meta_path.read_text(encoding="utf-8")), n, vocab)
+        files = []
+        scores = []
+        for label, path in candidates.items():
+            f, dtype, n_c, v_c = _open_q4lg(stack, path)
+            if (n_c, v_c) != (n, vocab):
+                raise ValueError(f"{label}: candidate shape does not match reference")
+            files.append(f)
+            scores.append((label, dtype, np.empty((n, 4))))
+        # Stream all rows once, including masked rows for the finite check.
+        # Keep only the scalar metrics used by per-track and combined summaries.
+        ref_nll = np.empty(n)
+        for i, target in enumerate(targets):
+            row = _read_row(ref, ref_type, vocab, i)
+            if target >= 0:
+                log_p = _log_softmax(row)
+                p = np.exp(log_p)
+                ref_nll[i] = -log_p[target]
+                best = np.argmax(row)
+            for f, (_, dtype, values) in zip(files, scores):
+                cand = _read_row(f, dtype, vocab, i)
+                if target >= 0:
+                    log_q = _log_softmax(cand)
+                    kl = _kld(row, cand, log_p, log_q, p)
+                    # Break ties by lowest ID, consistent with argmax.
+                    rank = np.count_nonzero(cand > cand[best]) + np.count_nonzero(cand[:best] == cand[best])
+                    values[i] = kl, -log_q[target], rank == 0, rank < 5
 
-    tracks_out = {}
-    for tname, (tp, tt) in by_track.items():
-        if tp:
-            tracks_out[tname] = _eval_track(ref_mm, cand_mms, np.array(tp, np.int64), np.array(tt, np.int64), tname)
-    combined = _eval_track(ref_mm, cand_mms, np.array(all_pos, np.int64), np.array(all_tgt, np.int64), "combined_masked")
-
+    model = getattr(args, "ref_model", None) or ref_path.name
+    print(f"Reference: {model} ({ref_type.name}, vocab={vocab})")
     results = {
-        "ref_model": "Qwen/Qwen4-35B-A3B (uncompressed BF16)",
-        "vocab_size": int(v_ref),
-        "tracks": tracks_out,
-        "combined": combined,
+        "ref_model": model,
+        "ref_dtype": ref_type.name,
+        "vocab_size": vocab,
+        "tracks": {name: _eval_track(name, rows, ref_nll, scores) for name, rows in tracks.items()},
+        "combined": _eval_track("combined_masked", np.flatnonzero(targets >= 0), ref_nll, scores),
     }
     if args.out:
-        out_p = Path(args.out)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(results, indent=2) + "\n")
-        print(f"\nSaved KLD summary -> {out_p}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(results, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        print(f"\nSaved KLD summary -> {out}")
+
+
+def cmd_compare(args):
+    try:
+        _compare(args)
+    except OverflowError:
+        raise SystemExit("FAIL: perplexity outside the finite float64 range") from None
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"FAIL: {exc}") from None
 
 
 def main():
@@ -378,6 +431,7 @@ def main():
     c = sub.add_parser("compare")
     c.add_argument("--meta", required=True)
     c.add_argument("--ref", required=True)
+    c.add_argument("--ref-model", help="Reference source label (default: reference filename)")
     c.add_argument("--cand", nargs="+", required=True, help="label=path.q4lg entries")
     c.add_argument("--out", default=None)
 
