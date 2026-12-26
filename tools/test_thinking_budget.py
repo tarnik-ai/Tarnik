@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modifications: compare with the pinned Community API and normalize reasoning IDs.
 """
 Tests for the thinking budget in tools/serve.py (--thinking-budget). No GPU, no weights, no dependencies:
 the engine and the tokenizer are faked, the HTTP handler is the real one.
@@ -26,9 +27,8 @@ sys.path.insert(0, str(TOOLS_DIR))
 
 import serve  # noqa: E402
 
-# The server before this change is tools/serve.py at the merge base of HEAD with the first of these that git knows:
-# a budget of 0 must answer exactly as it did.
-BASELINE_REFS = ("upstream/main", "origin/main", "main")
+# Public Community reference before the 0.5 launcher and server changes.
+BASELINE = "2fe42de5bfed78124768bb9f2a0c5391e09ca4a5"
 
 THINK_START, THINK_END = serve.TOK_THINK_START, serve.TOK_THINK_END
 TC_START, TC_END = serve.TOK_TOOL_CALL_START, serve.TOK_TOOL_CALL_END
@@ -624,23 +624,20 @@ def git_output(*args: str) -> Optional[str]:
 
 
 def load_baseline() -> Any:
-    """tools/serve.py as it was before this change. Skips the calling test when git cannot give it."""
-    base = next((b.strip() for b in (git_output("merge-base", "HEAD", ref) for ref in BASELINE_REFS) if b), None)
-    src = git_output("show", f"{base}:tools/serve.py") if base else None
+    """Load the reference server when the checkout includes its history."""
+    src = git_output("show", f"{BASELINE}:tools/serve.py")
     if not src:
-        raise unittest.SkipTest(f"no merge base with {', '.join(BASELINE_REFS)} is available from git here")
+        raise unittest.SkipTest(f"Community reference {BASELINE} is unavailable in this checkout")
     spec = importlib.util.spec_from_loader("serve_baseline", loader=None)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules["serve_baseline"] = mod
     exec(compile(src, "serve_baseline.py", "exec"), mod.__dict__)
-    if hasattr(mod.ServerContext, "stream_reply"):
-        raise unittest.SkipTest(f"the merge base {base[:7]} already has the thinking budget: nothing older to compare with")
     return mod
 
 
 class TestBudgetOffIsTheOldServer(unittest.TestCase):
-    """No budget anywhere: same engine requests and same reply bytes as the server before this change."""
+    """Omitted budget keeps the reference engine requests, replies and diagnostics."""
 
     REQUESTS = [
         ("/v1/chat/completions", chat_body()),
@@ -652,7 +649,7 @@ class TestBudgetOffIsTheOldServer(unittest.TestCase):
         ("/v1/responses", responses_body()),
         ("/v1/responses", responses_body(stream=True)),
     ]
-    VOLATILE = re.compile(r'(chatcmpl-|msg_|resp_|call_|fc_)[0-9a-f]+|"created(_at)?": \d+')
+    VOLATILE = re.compile(r'(chatcmpl-|msg_|resp_|call_|fc_|rs_)[0-9a-f]+|"created(_at)?": \d+')
 
     def record(self, module: Any, worker_kwargs: Dict[str, Any]) -> List[Any]:
         out: List[Any] = []
