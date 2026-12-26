@@ -125,8 +125,14 @@ stable softmax in f64 and returns fp32 heads before the output projection.
 Run `cargo test --locked --offline --test mistral5_attention` from this crate
 to compare synthetic prefill and decode rows with a dense masked reference.
 
-The head and index functions take precomputed projections. FP8 storage and
-tree masking are outside this reference.
+For a `Sublayer::SparseMqa(id)` callback, use a fresh `MqaCache::default()`
+per layer and sequence. Its `step(position, x, weights)` accepts the normalized
+mixer input and dequantized row-major [input, output] matrices. It performs
+the [main and index projections](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L413-L533),
+including separate LayerNorm for the index query input and projected key.
+It includes the current position in the causal prefix, applies the output
+projection and advances only on success. Cache entries are f32. The reference
+omits FP8 rounding and tree masking.
 
 ### Gated DeltaProduct
 
@@ -136,6 +142,21 @@ values and unactivated gates. The [reference recurrence](https://github.com/kind
 decays the state once and applies three rank-one corrections in order.
 Run `cargo test --locked --offline --test mistral5 gdp::` for a comparison
 against explicit f64 matrix products.
+
+For a `Sublayer::Gdp(id)` callback in `Layout::wide_row`, pass the normalized
+3072-value readout directly to `mistral5::gdp_row(&mut state, x, weights)`.
+Supply a fresh `GdpState::default()` per GDP layer and sequence, advancing
+once per token in order. A failed GDP call leaves that layer unchanged.
+The caller supplies [dequantized matrices and vectors](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L260-L289)
+in input-first order and [four taps](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/ir/interp/src/cpu.rs#L379-L428)
+per Q/K/V channel, oldest first. Six dense projections feed the causal
+convolutions, output gates, update rates and decay. The 24 heads each run
+three updates before their gated, normalized outputs are concatenated
+and [projected back to 3072 values](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L307-L393).
+Dense products accumulate in f64 and round to f32. Convolution and the
+existing `gdp_head_step` use f32. This CPU reference covers individual
+ordered tokens. It assumes no particular checkpoint storage, GPU rounding,
+tree verification or duplicate-position handling.
 
 ### Mistral 5 Nano latent expert FFN
 

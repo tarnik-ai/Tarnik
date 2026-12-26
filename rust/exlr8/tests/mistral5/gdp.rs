@@ -1,5 +1,8 @@
 use std::array::from_fn;
-use tarnik_exlr8::mistral5::{gdp_head_step, GdpHeadInput};
+use tarnik_exlr8::mistral5::{
+    gdp_head_step, gdp_row, Connection, GdpHeadInput, GdpState, GdpWeights, Layout, Readout,
+    Sublayer,
+};
 
 fn sample(t: usize) -> GdpHeadInput {
     let x = |i: usize| (((i + 17) * (t + 7) % 103) as f32 - 51.) / 53.;
@@ -143,4 +146,115 @@ fn invalid_steps_do_not_change_the_cache() {
     norm[63] = f32::INFINITY;
     assert!(gdp_head_step(&mut state, &sample(4), 0., 0., &norm).is_err());
     assert_eq!(state, before);
+}
+
+#[test]
+fn wide_gdp_matches_batch_convolution_and_independent_heads() -> std::io::Result<()> {
+    const H: usize = 3072;
+    // Two nonzero source coordinates per output, in the real dense shapes.
+    let matrix = |rows: usize, cols: usize, shift: usize| {
+        let mut w = vec![0.; rows * cols];
+        for c in 0..cols {
+            let i = (17 * c + shift) % rows;
+            w[i * cols + c] = 0.5;
+            w[((i + 11) % rows) * cols + c] = -0.25;
+        }
+        w
+    };
+    let taps = |n: usize| -> Vec<_> {
+        (0..n)
+            .map(|i| [0.25, -0.375, 0.125, (i % 7 + 1) as f32 / 8.])
+            .collect()
+    };
+    let w = GdpWeights {
+        wq: &matrix(H, 3072, 1),
+        wk: &matrix(H, 9216, 2),
+        wv: &matrix(H, 4608, 3),
+        wo_gate: &matrix(H, 1536, 4),
+        w_beta: &matrix(H, 72, 5),
+        w_decay: &matrix(H, 24, 6),
+        q_conv1d: &taps(3072),
+        k_conv1d: &taps(9216),
+        v_conv1d: &taps(4608),
+        a_log: &from_fn::<_, 24, _>(|i| i as f32 / 31. - 0.5),
+        dt_bias: &from_fn::<_, 24, _>(|i| i as f32 / 13. - 1.),
+        o_norm: &from_fn::<_, 1536, _>(|i| (i % 9) as f32 / 8. - 0.5),
+        wo: &matrix(1536, H, 7),
+    };
+    let mut state = GdpState::default();
+    assert!(gdp_row(&mut state, &[], w).is_err());
+    assert!(gdp_row(&mut state, &[0.; H], GdpWeights { wk: &[], ..w }).is_err());
+    assert!(gdp_row(&mut state, &[0.; H], GdpWeights { v_conv1d: &[], ..w }).is_err());
+
+    let layout = Layout::from_params(&serde_json::to_vec(&super::params())?)?;
+    let read = Readout {
+        logits: [0.; 3],
+        gain: &[1.; H],
+    };
+    let plan: Vec<_> = layout
+        .sublayers()
+        .iter()
+        .map(|&sublayer| Connection {
+            sublayer,
+            read,
+            write_logits: [0.; 3],
+            retention_logits: [0.; 3],
+            shortcut: matches!(sublayer, Sublayer::Routed(_)).then_some(read),
+        })
+        .collect();
+
+    let project = |x: &[f32], c: usize, shift: usize| {
+        let i = 17 * c + shift;
+        x[i % x.len()] * 0.5 - x[(i + 11) % x.len()] * 0.25
+    };
+    let mut history = Vec::<Vec<f32>>::new();
+    let mut heads = vec![[[0.; 64]; 128]; 24];
+    let mut max_error = 0.0f32;
+    for t in 0..6 {
+        let embedding = from_fn::<_, H, _>(|i| ((i + 7) * (t + 11) % 107) as f32 / 53. - 1.);
+        layout.wide_row(&embedding, &plan, read, |layer, x, _| {
+            if layer != Sublayer::Gdp(0) {
+                return Ok(vec![0.; H]);
+            }
+            if t == 3 {
+                // Force a late failure after all 24 heads. Retrying must be identical.
+                let mut bad = w.wo.to_vec();
+                *bad.last_mut().unwrap() = f32::NAN;
+                assert!(gdp_row(&mut state, x, GdpWeights { wo: &bad, ..w }).is_err());
+            }
+            let actual = gdp_row(&mut state, x, w)?;
+            history.push(x.to_vec());
+            // Direct four-row, zero-padded convolution, evaluated in f64.
+            let conv = |c: usize, shift, taps: &[[f32; 4]]| {
+                let mut y = 0.0f64;
+                for lag in 0..=t.min(3) {
+                    y += f64::from(project(&history[t - lag], c, shift))
+                        * f64::from(taps[c][3 - lag]);
+                }
+                (y / (1. + (-y).exp())) as f32
+            };
+            let mut before_wo = Vec::new();
+            for (h, saved) in heads.iter_mut().enumerate() {
+                let row = GdpHeadInput {
+                    query: from_fn(|i| conv(128 * h + i, 1, w.q_conv1d)),
+                    keys: from_fn(|n| from_fn(|i| conv(128 * (3 * h + n) + i, 2, w.k_conv1d))),
+                    values: from_fn(|n| from_fn(|i| conv(64 * (3 * h + n) + i, 3, w.v_conv1d))),
+                    gate: from_fn(|i| project(x, 64 * h + i, 4)),
+                    beta_logits: from_fn(|n| project(x, 3 * h + n, 5)),
+                    decay_logit: project(x, h, 6),
+                };
+                let gain = w.o_norm[h * 64..][..64].try_into().unwrap();
+                before_wo.extend(gdp_head_step(saved, &row, w.a_log[h], w.dt_bias[h], gain)?);
+            }
+            for (j, &v) in actual.iter().enumerate() {
+                let err = (v - project(&before_wo, j, 7)).abs();
+                assert!(err < 1e-5, "token {t} output {j} error {err}");
+                max_error = max_error.max(err);
+            }
+            Ok(actual)
+        })?;
+    }
+    assert_eq!(history.len(), 6);
+    println!("GDP mixer, 6 x 3072 outputs, max_abs={max_error:e}");
+    Ok(())
 }

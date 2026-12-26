@@ -1,3 +1,6 @@
+#[path = "mistral5/mqa.rs"]
+mod mqa;
+
 #[path = "mistral5/residual.rs"]
 mod residual;
 
@@ -63,13 +66,14 @@ fn params() -> Value {
         .join(",");
     json!({
         "dim":3072, "hidden_dim":12288, "vocab_size":262144, "n_layers":72,
-        "n_heads":16, "n_kv_heads":1, "head_dim":256, "nope":"nope",
+        "n_heads":16, "n_kv_heads":1, "head_dim":256, "nope":"nope", "ssmax_scaling":false,
         "hybrid_layer_pattern":pattern, "residual":{"wide_residual":{
             "num_residuals":3,"wide_embedding":false,"retention":{"max_forget":0.1}}},
         "ffn_type":"squared_relu", "squared_relu_tanh_clamp_scale":16, "norm_eps":1e-5,
         "gdp":{"n_qk_heads":24, "n_v_heads":24, "qk_head_dim":128, "v_head_dim":64,
                "conv_kernel_size":4, "num_householder":3},
-        "dsa":{"n_heads":4, "head_dim":128, "topk":2048, "rope_head_dim":0, "sharing":sharing},
+        "dsa":{"n_heads":4, "head_dim":128, "topk":2048, "rope_head_dim":0, "sharing":sharing,
+               "match_nope":true, "ssmax_scaling":false, "norm_eps":1e-6},
         "moe":{"num_experts":512, "num_experts_per_tok":10, "num_shared_experts":1,
                "num_expert_groups":1, "num_expert_groups_per_tok":1, "expert_latent_dim":768,
                "expert_hidden_dim":4096, "shortcut_moe_pos1":true, "expert_latent_rms_norm":true,
@@ -93,6 +97,10 @@ fn architecture_and_expert_layout_are_checked_independently() {
         ("/residual/wide_residual/retention/max_forget", json!(0.2)),
         ("/moe/routed_scale", json!(1.0)),
         ("/dsa/sharing", json!("off")),
+        ("/dsa/norm_eps", json!(1e-5)),
+        ("/dsa/match_nope", json!(false)),
+        ("/ssmax_scaling", json!(true)),
+        ("/dsa/ssmax_scaling", json!(true)),
         ("/hybrid_layer_pattern", json!("E")),
     ] {
         let mut p = params();

@@ -1,4 +1,5 @@
-//! One Gated DeltaProduct head for the Mistral 5 Nano text trunk.
+//! Gated DeltaProduct for the Mistral 5 Nano text trunk.
+use super::ffn::{dense, EPS, HIDDEN};
 use crate::invalid;
 use std::io::Result;
 
@@ -82,13 +83,122 @@ pub fn gdp_head_step(
     for (o, &gate) in output.iter_mut().zip(&input.gate) {
         *o *= gate / (1. + (-gate).exp());
     }
-    output = rms(&output, 1e-5)?;
+    output = rms(&output, EPS)?;
     for (o, &weight) in output.iter_mut().zip(o_norm) {
         *o *= weight;
         if !o.is_finite() {
             return Err(invalid("nonfinite GDP output"));
         }
     }
+    *state = next;
+    Ok(output)
+}
+
+const HEADS: usize = 24;
+const Q: usize = HEADS * DK;
+const K: usize = Q * 3;
+const O: usize = HEADS * DV;
+const V: usize = O * 3;
+
+/// Dequantized [GDP weights](https://github.com/kindlingai/tessera/blob/3ae1425dcf58d968fb1e45e8431691d161acd114/engine/models/moe/src/mistral5/parts.rs#L260-L289).
+/// Matrices use row-major [input, output] order. Outputs are head-major,
+/// with three consecutive K/V/beta updates per head. Taps run oldest first.
+#[derive(Clone, Copy)]
+pub struct GdpWeights<'a> {
+    pub wq: &'a [f32],
+    pub wk: &'a [f32],
+    pub wv: &'a [f32],
+    pub wo_gate: &'a [f32],
+    pub w_beta: &'a [f32],
+    pub w_decay: &'a [f32],
+    pub q_conv1d: &'a [[f32; 4]],
+    pub k_conv1d: &'a [[f32; 4]],
+    pub v_conv1d: &'a [[f32; 4]],
+    pub a_log: &'a [f32],
+    pub dt_bias: &'a [f32],
+    pub o_norm: &'a [f32],
+    pub wo: &'a [f32],
+}
+
+/// One layer and one sequence. Start with zero state via `Default`.
+#[derive(Clone)]
+pub struct GdpState {
+    heads: Vec<[[f32; DV]; DK]>,
+    q: Vec<[f32; 3]>,
+    k: Vec<[f32; 3]>,
+    v: Vec<[f32; 3]>,
+}
+
+impl Default for GdpState {
+    fn default() -> Self {
+        Self {
+            heads: vec![[[0.; DV]; DK]; HEADS],
+            q: vec![[0.; 3]; Q],
+            k: vec![[0.; 3]; K],
+            v: vec![[0.; 3]; V],
+        }
+    }
+}
+
+// The cached row path adds the current tap first. Keep raw projections in history.
+fn conv(mut x: Vec<f32>, taps: &[[f32; 4]], history: &mut [[f32; 3]]) -> Vec<f32> {
+    for ((v, w), past) in x.iter_mut().zip(taps).zip(history) {
+        let [a, b, c] = *past;
+        let y = *v * w[3] + a * w[0] + b * w[1] + c * w[2];
+        *past = [b, c, *v];
+        *v = y / (1. + (-y).exp());
+    }
+    x
+}
+
+/// One normalized 3072-value input from `Layout::wide_row` to the projected
+/// mixer update. Advance once per token in sequence order. Errors leave this
+/// layer untouched. Dense projections accumulate in f64, other math in f32.
+pub fn gdp_row(state: &mut GdpState, x: &[f32], w: GdpWeights<'_>) -> Result<Vec<f32>> {
+    if x.len() != HIDDEN
+        || w.wq.len() != HIDDEN * Q
+        || w.wk.len() != HIDDEN * K
+        || w.wv.len() != HIDDEN * V
+        || w.wo_gate.len() != HIDDEN * O
+        || w.w_beta.len() != HIDDEN * HEADS * 3
+        || w.w_decay.len() != HIDDEN * HEADS
+        || w.q_conv1d.len() != Q
+        || w.k_conv1d.len() != K
+        || w.v_conv1d.len() != V
+        || w.a_log.len() != HEADS
+        || w.dt_bias.len() != HEADS
+        || w.o_norm.len() != O
+        || w.wo.len() != O * HIDDEN
+    {
+        return Err(invalid("Mistral 5 Nano GDP shape mismatch"));
+    }
+    let mut next = state.clone();
+    let q = conv(dense(x, w.wq, Q)?, w.q_conv1d, &mut next.q);
+    let k = conv(dense(x, w.wk, K)?, w.k_conv1d, &mut next.k);
+    let v = conv(dense(x, w.wv, V)?, w.v_conv1d, &mut next.v);
+    let gate = dense(x, w.wo_gate, O)?;
+    let beta = dense(x, w.w_beta, HEADS * 3)?;
+    let decay = dense(x, w.w_decay, HEADS)?;
+    let mut heads = Vec::with_capacity(O);
+    for (h, head) in next.heads.iter_mut().enumerate() {
+        let row = GdpHeadInput {
+            query: q.as_chunks::<DK>().0[h],
+            keys: k.as_chunks::<DK>().0.as_chunks::<3>().0[h],
+            values: v.as_chunks::<DV>().0.as_chunks::<3>().0[h],
+            beta_logits: beta.as_chunks::<3>().0[h],
+            decay_logit: decay[h],
+            gate: gate.as_chunks::<DV>().0[h],
+        };
+        let y = gdp_head_step(
+            head,
+            &row,
+            w.a_log[h],
+            w.dt_bias[h],
+            &w.o_norm.as_chunks::<DV>().0[h],
+        )?;
+        heads.extend_from_slice(&y);
+    }
+    let output = dense(&heads, w.wo, HIDDEN)?;
     *state = next;
     Ok(output)
 }

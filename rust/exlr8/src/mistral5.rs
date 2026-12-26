@@ -11,9 +11,9 @@ mod ffn;
 pub use ffn::{ffn, FfnInputs};
 
 mod attention;
-pub use attention::{sparse_index_row, sparse_mqa_row};
+pub use attention::{sparse_index_row, sparse_mqa_row, MqaCache, MqaWeights};
 mod gdp;
-pub use gdp::{gdp_head_step, GdpHeadInput};
+pub use gdp::{gdp_head_step, gdp_row, GdpHeadInput, GdpState, GdpWeights};
 
 const EXPERTS: usize = 512;
 const TOP: usize = 10;
@@ -62,12 +62,18 @@ impl Layout {
             }
         }
         for key in [
+            "/dsa/match_nope",
             "/moe/shortcut_moe_pos1",
             "/moe/expert_latent_rms_norm",
             "/moe/use_load_balancing_bias",
         ] {
             if p.pointer(key).and_then(Value::as_bool) != Some(true) {
                 return Err(invalid(format!("expected {key} = true")));
+            }
+        }
+        for key in ["/ssmax_scaling", "/dsa/ssmax_scaling"] {
+            if p.pointer(key).and_then(Value::as_bool) != Some(false) {
+                return Err(invalid(format!("expected {key} = false")));
             }
         }
         if p.pointer("/residual/wide_residual/wide_embedding")
@@ -97,6 +103,7 @@ impl Layout {
             ("/moe/routed_scale", SCALE),
             ("/squared_relu_tanh_clamp_scale", ffn::CLAMP),
             ("/norm_eps", ffn::EPS),
+            ("/dsa/norm_eps", attention::INDEX_EPS),
             (
                 "/residual/wide_residual/retention/max_forget",
                 residual::MAX_FORGET,
