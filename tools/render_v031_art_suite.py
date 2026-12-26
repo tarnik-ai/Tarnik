@@ -2,6 +2,7 @@
 """
 Render the cohesive v0.3.1 studio art suite for qwen4_fast using Headless Chromium (Playwright)
 at 2x retina DPR + ffmpeg high-quality palette GIF encoding.
+Tarnik modification: point source and installer links to Tarnik.
 
 Every single metric is read directly from the Carbon-High-audited JSON/CSV receipts on disk:
   - benchmarks/a2a_8gb_rtx3070_iq3xxs/
@@ -443,7 +444,7 @@ def render_a2a_strata_html(rows, p_base: float, p_ours_list):
         </div>
         <div class="hdr-pills">
           <span class="pill mono">53/60 vs 53/60 Sanity Tie</span>
-          <span class="pill pill-slate mono">qwen4-fast.vercel.app</span>
+          <span class="pill pill-slate mono">tarnik-ai/Tarnik</span>
         </div>
       </div>
 
@@ -468,7 +469,7 @@ def render_a2a_strata_html(rows, p_base: float, p_ours_list):
           <span class="lg-item"><span class="sw" style="background:#14b8a6"></span>qwen4_fast sampled (<span class="mono">1.0/0.95/20</span>)</span>
           <span class="lg-item"><span class="sw" style="background:#f59e0b"></span>Speedup vs Strata</span>
         </div>
-        <div class="mono" style="white-space:nowrap">benchmarks/a2a_* · github.com/chenwainuo/qwen4_fast</div>
+        <div class="mono" style="white-space:nowrap">benchmarks/a2a_* · github.com/tarnik-ai/Tarnik</div>
       </div>
     </div></div></body></html>"""
 
@@ -619,7 +620,7 @@ def render_gpu_bars_html(rows, p_base: float, p_ours_list):
           <h1>Qwen4-35B-A3B Home Hardware Decode Speed</h1>
           <div class="sub">Single-stream deterministic greedy (<span class="mono">temp=0</span>, 100% <span class="mono">0-diff</span> verified) · HumanEval-164 avg (RTX 3070: 16P greedy) stacked over stock <span class="mono">llama.cpp</span></div>
         </div>
-        <span class="pill mono">qwen4-fast.vercel.app</span>
+        <span class="pill mono">tarnik-ai/Tarnik</span>
       </div>
 
       <div class="sonnet-note mono">
@@ -1204,8 +1205,8 @@ def render_social_card_html():
       </div>
 
       <div class="cmd-bar mono">
-        <div><span class="pr">$</span>curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash</div>
-        <div style="color:var(--em-hi);font-weight:700">qwen4-fast.vercel.app</div>
+        <div><span class="pr">$</span>curl -fsSL https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/install.sh | bash</div>
+        <div style="color:var(--em-hi);font-weight:700">tarnik-ai/Tarnik</div>
       </div>
     </div></div></body></html>"""
 

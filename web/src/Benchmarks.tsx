@@ -264,7 +264,8 @@ export default function Benchmarks({
   return (
     <div className="bench-page">
       <header className="page-head">
-        <p className="eyebrow-text mono">Receipts</p>
+        {/* Tarnik modification: preserve the original performance attribution. */}
+        <p className="eyebrow-text mono">Historical qwen4_fast results</p>
         <h1>Quality &amp; speed benchmarks</h1>
         <p>
           The RTX 5090 <span className="mono">--fp6</span> results below use 32K sampled decoding for GPQA Diamond

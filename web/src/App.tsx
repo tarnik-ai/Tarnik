@@ -1,3 +1,4 @@
+// Tarnik modification: identify the current project and the historical benchmark source.
 import { MouseEvent, useMemo, useState } from 'react';
 import Benchmarks from './Benchmarks';
 import Overview from './Overview';
@@ -118,9 +119,9 @@ export default function App() {
             }}
           >
             <span className="brand-mark mono" aria-hidden="true">
-              q4
+              T
             </span>
-            <span className="brand-name mono">qwen4_fast</span>
+            <span className="brand-name mono">Tarnik</span>
           </a>
 
           <nav className="topnav" aria-label="Primary">
@@ -154,7 +155,7 @@ export default function App() {
               href={data.repoUrl}
               target="_blank"
               rel="noreferrer"
-              aria-label="qwen4_fast on GitHub"
+              aria-label="Tarnik on GitHub"
             >
               <GitHubMark />
             </a>
@@ -267,7 +268,7 @@ export default function App() {
           </div>
 
           <p className="footer-method">
-            <strong>Methodology.</strong> The 32K GPQA Diamond result uses sampled decoding. Speculative parity
+            <strong>Historical qwen4_fast benchmarks through {VERIFY_ASOF}.</strong> The 32K GPQA Diamond result uses sampled decoding. Speculative parity
             checks compare greedy decoding (<span className="mono">temp=0</span>) with speculation on and off.
             HE-164 shows HumanEval pass@1 for each device and quantization where measured. The CUDA{' '}
             <span className="mono">llama.cpp</span> baseline uses build <span className="mono">{data.llamacppBuild}</span>.
@@ -277,9 +278,9 @@ export default function App() {
           <div className="footer-bottom">
             <span className="brand brand-sm">
               <span className="brand-mark mono" aria-hidden="true">
-                q4
+                T
               </span>
-              <span className="brand-name mono">qwen4_fast</span>
+              <span className="brand-name mono">Tarnik</span>
             </span>
             <nav className="footer-links" aria-label="Footer">
               <a href={data.repoUrl} target="_blank" rel="noreferrer">

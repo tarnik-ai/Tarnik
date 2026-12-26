@@ -1,3 +1,4 @@
+// Tarnik modification: distinguish the stable installer from pinned candidates.
 import { Fragment, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { GpuBenchmark } from './types';
 import {
@@ -370,7 +371,7 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
       <div className="hero-inner">
         <a className="eyebrow mono" href={RELEASES_URL} target="_blank" rel="noreferrer">
           <span className="eyebrow-dot" aria-hidden="true" />
-          v0.3.1 <span className="eyebrow-sep">·</span> Apache-2.0 <span className="eyebrow-sep">·</span> CUDA &amp;
+          Community <span className="eyebrow-sep">·</span> Apache-2.0 <span className="eyebrow-sep">·</span> CUDA &amp;
           Apple Silicon
           <span className="eyebrow-arrow" aria-hidden="true">
             →
@@ -381,7 +382,8 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
           <span className="nowrap">Qwen4-35B-A3B,</span> compiled for your machine.
         </h1>
         <p className="hero-lead">
-          One line installs a native build for your NVIDIA GPU or Mac, tuned to balance speed with quality.
+          Check for a stable release before using the installer. For a release candidate, follow the{' '}
+          <ExtLink href={`${data.repoUrl}/blob/main/docs/releases/0.5.0/RELEASE-READINESS.md`}>pinned installation guide</ExtLink>.
         </p>
 
         <div className="install">
@@ -435,7 +437,7 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
               <>
                 <ExtLink href={scriptUrl}>Inspect {scriptName} ↗</ExtLink>
                 <span aria-hidden="true">·</span>
-                <ExtLink href={RELEASES_URL}>Prebuilt binaries ↗</ExtLink>
+                <ExtLink href={RELEASES_URL}>Releases ↗</ExtLink>
               </>
             )}
           </div>

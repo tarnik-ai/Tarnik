@@ -3,6 +3,7 @@
 Render a clean, Twitter/X-ready animated stacking horizontal bar GIF + static PNG
 for qwen4_fast home GPUs (single metric: Avg Decode Speed tok/s vs stock llama.cpp).
 Reads strictly from web/src/data/benchmarks.json (zero hardcoded numbers).
+Tarnik modification: label historical results and link to the current repository.
 """
 import json
 import math
@@ -125,7 +126,7 @@ def render_frame(rows, base_prog: float, gain_prog_list, fonts):
     )
 
     # Top-right badge pill (perfectly centered text)
-    pill_txt = "qwen4-fast.vercel.app"
+    pill_txt = "Tarnik archive"
     pb = d.textbbox((0, 0), pill_txt, font=fonts["mono_sm"])
     pw = pb[2] - pb[0]
     ph = pb[3] - pb[1]
@@ -230,7 +231,7 @@ def render_frame(rows, base_prog: float, gain_prog_list, fonts):
     draw_rounded_rect(d, (656, fy + 2, 672, fy + 18), 4, fill=AMBER)
     d.text((680, fy + 1), "Speedup vs llama.cpp (*12GB CPU offload / 4080 PCIe host)", fill=MUTED, font=fonts["legend"])
 
-    d.text((W - 355, fy + 1), "github.com/chenwainuo/qwen4_fast", fill=DIM, font=fonts["mono_xs"])
+    d.text((W - 355, fy + 1), "github.com/tarnik-ai/Tarnik", fill=DIM, font=fonts["mono_xs"])
 
     return img
 

@@ -1,3 +1,4 @@
+// Tarnik modification: use the Community repository for both installers.
 import { ReactNode, useEffect, useRef, useState } from 'react';
 import rawData from './data/benchmarks.json';
 import { BenchmarkDataset, GpuBenchmark } from './types';
@@ -11,8 +12,8 @@ export const VERIFY_ASOF = data.generatedAt.slice(0, 10);
 export const RELEASES_URL = `${data.repoUrl}/releases`;
 export const KLD_RECEIPT = 'benchmarks/quality/kld_vs_bf16.json';
 
-export const LINUX_INSTALL = `curl -fsSL https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/install.sh | bash`;
-export const WIN_INSTALL = `irm https://raw.githubusercontent.com/chenwainuo/qwen4_fast/main/deploy.ps1 | iex`;
+export const LINUX_INSTALL = `curl -fsSL https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/install.sh | bash`;
+export const WIN_INSTALL = `irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex`;
 
 /* ---------- Apple Silicon receipts (Wave 12 / 13) ---------- */
 

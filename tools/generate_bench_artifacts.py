@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Append new benchmark IDs from saved logs and print Markdown tables.
+Tarnik modification: generate launch commands for the public Tarnik repository.
 
 The checked-in web/src/data/benchmarks.json is required. Some published rows
 combine runs from several suites or waves. Review same-ID updates manually.
@@ -173,19 +174,19 @@ def parse_iq_dir(tag: str, meta: dict):
     if vram_gb <= 12:
         tier = "12gb"
         settings = "INT8 KV · hot-expert profile"
-        deploy_cmd = "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh  # auto-enables 12 GB hot-expert profile"
+        deploy_cmd = "git clone https://github.com/tarnik-ai/Tarnik.git && cd Tarnik\nbash deploy.sh  # auto-enables 12 GB hot-expert profile"
     elif vram_gb <= 16:
         tier = "16gb"
         settings = "INT8 KV · 100% experts VRAM"
-        deploy_cmd = "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh  # auto-selects IQ3_XXS + INT8 KV"
+        deploy_cmd = "git clone https://github.com/tarnik-ai/Tarnik.git && cd Tarnik\nbash deploy.sh  # auto-selects IQ3_XXS + INT8 KV"
     elif vram_gb <= 24:
         tier = "24gb"
         settings = "BF16 KV · 100% experts VRAM"
-        deploy_cmd = "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh  # auto-selects IQ3_XXS + BF16 KV"
+        deploy_cmd = "git clone https://github.com/tarnik-ai/Tarnik.git && cd Tarnik\nbash deploy.sh  # auto-selects IQ3_XXS + BF16 KV"
     else:
         tier = "32gb+"
         settings = "BF16 KV · 100% experts VRAM"
-        deploy_cmd = "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh"
+        deploy_cmd = "git clone https://github.com/tarnik-ai/Tarnik.git && cd Tarnik\nbash deploy.sh"
 
     cc = ginfo.get("cc", meta.get("cc", ""))
     arch = f"sm_{cc.replace('.', '')}" if cc else meta.get("arch", "")
@@ -289,7 +290,7 @@ def parse_nvfp4_dir(tag: str, mode: str, meta: dict):
         "speedupPrefill": round(sp_pf, 2) if sp_pf else None,
         "llamacpp": lc,
         "settings": f"{flag} · FP8 KV · 256K–1M ctx",
-        "deployCmd": f"git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh  # auto-selects NVFP4 track; pass {flag}",
+        "deployCmd": f"git clone https://github.com/tarnik-ai/Tarnik.git && cd Tarnik\nbash deploy.sh  # auto-selects NVFP4 track; pass {flag}",
         "logPath": f"benchmarks/multi_gpu/{tag}",
         "notes": meta.get("notes") or "Higher precision (NVFP4/MXFP6) than llama.cpp IQ3_XXS baseline on the exact same GPU.",
     }
@@ -370,7 +371,7 @@ def collect_records():
             "speedupPrefill": None,
             "llamacpp": None,
             "settings": "INT8 KV · 100% experts VRAM · 70W",
-            "deployCmd": "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh",
+            "deployCmd": "git clone https://github.com/tarnik-ai/Tarnik.git && cd Tarnik\nbash deploy.sh",
             "logPath": "benchmarks/sm89",
             "notes": "Low-profile 70W workstation card; 100% of experts fit in 14.25 GiB VRAM.",
         })
@@ -467,7 +468,7 @@ def collect_records():
                     "speedupPrefill": sp_pf,
                     "llamacpp": lc_m2,
                     "settings": "INT8 KV · 16K–64K ctx · NVMe PLE + pre-warmed 1536-slot LRU",
-                    "deployCmd": "git clone https://github.com/chenwainuo/qwen4_fast.git && cd qwen4_fast\nbash deploy.sh",
+                    "deployCmd": "git clone https://github.com/tarnik-ai/Tarnik.git && cd Tarnik\nbash deploy.sh",
                     "logPath": "benchmarks/apple_silicon/m2pro_16gb",
                     "notes": "Wave 12 vs upstream llama.cpp (9ccc71b) on the exact same 16 GB M2 Pro: 4.3× faster than llama.cpp's fastest 16 GB config (-ngl 0 CPU/AMX = 13.0 tok/s) and 6.8× faster than best Metal (-fitt 1024 = 8.4 tok/s; default -ngl 99 OOM crashes). 56.6 tok/s HumanEval-164 avg (150/164 = 91.5%, 34/34 prompts 0-Diff) in 10.29 GiB with 96.8–98.8% RAM hit.",
                 }
