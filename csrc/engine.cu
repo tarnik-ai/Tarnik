@@ -1,6 +1,7 @@
 // qwen4_fast — Zero-Python C++17 / Blackwell sm_120a CUDA Inference Engine
 // for Qwen4-35B-A3B-NVFP4 + DFlash2 Parallel Block Speculative Decoding.
 // Tarnik modification: optional Rust QSA cache planning and validated Q4B uploads.
+// Tarnik modification: check 64-bit PLE shard offsets on Windows and POSIX.
 //
 // Highlights:
 // - 100% zero-Python native C++/CUDA binary, instant mmap .q4b GPU weight loader
@@ -35,6 +36,7 @@
 #include <filesystem>
 #include <thread>
 #define Q4F_FSEEK64 _fseeki64
+#define Q4F_FTELL64 _ftelli64
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -42,6 +44,8 @@
 #include <unistd.h>
 #include <dirent.h>
 #include <omp.h>
+#define Q4F_FSEEK64 fseeko
+#define Q4F_FTELL64 ftello
 #endif
 
 #ifdef TARNIK_RUST_HOST
@@ -379,8 +383,8 @@ struct PleHostTable {
             }
             FILE* sf = fopen(loc.file_path.c_str(), "rb");
             if (!sf) { fprintf(stderr, "Cannot open PLE shard file %s\n", loc.file_path.c_str()); std::exit(1); }
-            if (fseek(sf, 0, SEEK_END) != 0) { fclose(sf); fprintf(stderr, "Cannot seek PLE shard file\n"); std::exit(1); }
-            long fsz = ftell(sf); fclose(sf);
+            if (Q4F_FSEEK64(sf, 0, SEEK_END) != 0) { fclose(sf); fprintf(stderr, "Cannot seek PLE shard file\n"); std::exit(1); }
+            const int64_t fsz = Q4F_FTELL64(sf); fclose(sf);
             if (fsz < 0 || loc.file_offset > (uint64_t)fsz || loc.nbytes > (uint64_t)fsz - loc.file_offset) {
                 fprintf(stderr, "PLE shard %d extent past EOF in %s\n", loc.shard_idx, loc.file_path.c_str()); std::exit(1);
             }
@@ -398,7 +402,11 @@ struct PleHostTable {
                     const auto& loc = locs[i];
                     FILE* fp = fopen(loc.file_path.c_str(), "rb");
                     if (!fp) { perror("fopen shard"); std::exit(1); }
-                    Q4F_FSEEK64(fp, (int64_t)loc.file_offset, SEEK_SET);
+                    if (Q4F_FSEEK64(fp, (int64_t)loc.file_offset, SEEK_SET) != 0) {
+                        fclose(fp);
+                        fprintf(stderr, "Cannot seek PLE shard %d in %s\n", loc.shard_idx, loc.file_path.c_str());
+                        std::exit(1);
+                    }
                     uint8_t* dst = h_ptr + (size_t)loc.shard_idx * SHARD_ROWS * PLE_HEAD_DIM;
                     size_t done = 0;
                     while (done < loc.nbytes) {
