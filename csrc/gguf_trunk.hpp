@@ -1,5 +1,6 @@
 #pragma once
 // Direct GGUF v3 trunk reader for engine_iq (Qwen4-35B-A3B).
+// Tarnik modification: optional Rust reads directly into native expert slots on Linux.
 //
 // Produces, per entry name, exactly the bytes tools/pack_gguf_iq.py
 // pack_target_gguf() would write into a .q4iq file (raw pass-through,
@@ -19,6 +20,9 @@
 #include <sys/stat.h>
 
 #include "model_format_iq.hpp"
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
+#include "tarnik_host.h"
+#endif
 
 namespace gguf_trunk {
 // Portable >2GiB seek / file-size (MSVC: _fseeki64/_stat64; POSIX: fseeko/stat).
@@ -328,7 +332,7 @@ private:
                 for (int ex = 0; ex < spec.experts; ++ex)
                     std::memset(out + (size_t)ex * e.blob_sz + offs[p - 1] + esz[p - 1], 0, (size_t)gap);
             }
-            if (!read_sequential_experts(*srcs[p], esz[p], out, e.blob_sz, offs[p], err)) return false;
+            if (!read_sequential_experts(*srcs[p], esz[p], out, e, offs[p], err)) return false;
         }
         if (e.blob_sz > e.dn_off + e.de_sz)
             for (int ex = 0; ex < spec.experts; ++ex)
@@ -338,22 +342,31 @@ private:
     }
     // Stream one expert tensor front-to-back into strided dst slots.
     bool read_sequential_experts(const TensorInfo& t, uint64_t esz, uint8_t* out,
-                                   uint64_t blob_sz, uint64_t slot_off, std::string& err) const {
+                                   const Entry& e, uint64_t slot_off, std::string& err) const {
         if (esz == 0 || esz > t.nbytes) { err = "bad expert slice size: " + t.name; return false; }
         if (t.shard < 0 || (size_t)t.shard >= shards_.size() || !shards_[t.shard].fp) { err = "bad shard"; return false; }
         const Shard& s = shards_[t.shard];
         if (t.abs_off > s.size || t.nbytes > s.size - t.abs_off) { err = "read past end of GGUF shard"; return false; }
-        if (esz > t.nbytes / (uint64_t)spec.experts) { err = "expert slice size mismatch: " + t.name; return false; }
         FILE* fp = s.fp;
         uint64_t total = 0;
         if (spec.experts <= 0 || !checked_mul(esz, (uint64_t)spec.experts, total) || total != t.nbytes) {
             err = "expert slice size does not cover tensor: " + t.name; return false;
         }
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
+        if (slot_off >= e.nbytes || slot_off >= e.blob_sz || esz > e.blob_sz - slot_off) {
+            err = "invalid expert slot: " + t.name; return false;
+        }
+        if (const char* error = tarnik_read_model_rows(fileno(fp), t.abs_off, out + slot_off,
+                                                       e.nbytes - slot_off, esz, e.blob_sz, spec.experts)) {
+            err = error; return false;
+        }
+#else
         if (seek64(fp, (int64_t)t.abs_off) != 0) { err = "seek failed in GGUF"; return false; }
         for (int ex = 0; ex < spec.experts; ++ex) {
-            uint8_t* slot = out + (size_t)ex * blob_sz + slot_off;
+            uint8_t* slot = out + (size_t)ex * e.blob_sz + slot_off;
             if (std::fread(slot, 1, (size_t)esz, fp) != (size_t)esz) { err = "short read in GGUF"; return false; }
         }
+#endif
         return true;
     }
     bool read_exact(int shard, uint64_t off, void* dst, size_t n, std::string& err) const {
@@ -361,6 +374,12 @@ private:
         const Shard& s = shards_[shard];
         if (off > s.size || (uint64_t)n > s.size - off) { err = "read past end of GGUF shard"; return false; }
         FILE* fp = s.fp;
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
+        if (!n) return true;
+        if (const char* error = tarnik_read_model_rows(fileno(fp), off, dst, n, n, n, 1)) {
+            err = error; return false;
+        }
+#else
         if (seek64(fp, (int64_t)off) != 0) { err = "seek failed in GGUF"; return false; }
         uint8_t* p = (uint8_t*)dst; size_t done = 0;
         while (done < n) {
@@ -368,6 +387,7 @@ private:
             if (!got) { err = "short read in GGUF"; return false; }
             done += got;
         }
+#endif
         return true;
     }
     bool read_raw(const TensorInfo& t, void* dst, std::string& err) const {

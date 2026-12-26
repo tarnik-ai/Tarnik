@@ -80,12 +80,19 @@ def check(tmp):
     subprocess.run([placement, tmp / "counts.q4ep"], check=True)
     subprocess.run([sys.executable, "-B", "tools/ple_row_golden.py", "--write-fixtures", tmp / "ple"], check=True)
     subprocess.run([build("ple-load", "rust/host/tests/ple.cpp", link), tmp / "ple"], check=True)
+    subprocess.run([build("rows", "rust/host/tests/rows.cpp", link)], check=True)
     build("reference", "rust/hostio/tests/reference.cpp", [])
     subprocess.run(["cargo", "test", *cargo, "-p", "tarnik-hostio", "--test", "host", "--",
                     "--ignored", "--nocapture"], env=dict(os.environ, TARNIK_FIXTURES=str(tmp)), check=True)
 
     records = []
     for variant, flags in [("cpp", []), ("rust", ["-DTARNIK_RUST_HOST", *link])]:
+        reader = build("reader-" + variant, "tests/test_gguf_trunk.cpp", flags)
+        run = subprocess.run([reader], capture_output=True)
+        if run.returncode:
+            sys.stderr.buffer.write(run.stdout + run.stderr)
+            run.check_returncode()
+        print(f"GGUF and Q4IQ {variant}: synthetic trunk checks passed")
         q4b = build("q4b-" + variant, "rust/host/tests/q4b.cpp", flags)
         subprocess.run([q4b, tmp / "model.q4b"], check=True, stdout=subprocess.DEVNULL)
         print(f"Q4B {variant}: checked host copy, index and allocation lifetime")

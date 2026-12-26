@@ -325,6 +325,10 @@ impl ModelFile {
     pub fn tensor_count(&self) -> usize {
         self.tensors.len()
     }
+    /// Borrow the validated descriptor for positional I/O, without reopening a path.
+    pub fn shard_file(&self, index: usize) -> Option<&File> {
+        self.files.get(index)
+    }
     pub fn shard_count(&self) -> usize {
         self.files.len()
     }

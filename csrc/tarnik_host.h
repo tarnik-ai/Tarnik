@@ -37,13 +37,18 @@ typedef struct TarnikExpertPlacement {
 TarnikExpertPlacement tarnik_place_iq_experts(const size_t* aligned, size_t layers,
     const uint32_t* counts, uint8_t* resident, size_t total, size_t budget);
 
-// Synchronous host-only load into dst_len initialized, exclusively writable bytes.
+#ifdef __linux__
+// Synchronous host-only load into dst_len exclusively writable bytes.
 // Returns NULL on success or a static error string. Discard dst on error.
 const char* tarnik_load_ple_ram(const char* path, uint64_t data_off,
                                uint64_t rows, uint32_t ggml_type,
                                uint8_t* dst, size_t dst_len);
 
-#ifdef __linux__
+// Scatter rows of width bytes into a writable buffer. Both fd and dst are
+// borrowed synchronously. On error discard the partially written buffer.
+const char* tarnik_read_model_rows(int fd, uint64_t offset, void* dst, size_t dst_len,
+                                   size_t width, size_t stride, size_t rows);
+
 // A name is len bytes, without a NUL. Offsets are relative to data.
 typedef struct TarnikQ4BEntry {
     const char* name;

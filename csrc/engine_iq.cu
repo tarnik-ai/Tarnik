@@ -291,7 +291,7 @@ struct DFlashLayerIQ {
 
 // (GGUF parsing/validation for the external PLE table moved to csrc/ple_table_iq.hpp)
 
-static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes, bool zero_fallback = false) {
+static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
 #if defined(__linux__)
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p != MAP_FAILED) {
@@ -326,11 +326,7 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
         munmap(p, bytes);
     }
 #endif
-    if (cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
-    // Anonymous mmap supplies zeroed pages. The pinned fallback does not
-    // guarantee initialized bytes for the Rust reader's mutable slice.
-    if (zero_fallback) std::memset(*out_host, 0, bytes);
-    return true;
+    return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
 }
 
 // ============================================================================
@@ -1469,16 +1465,11 @@ struct Qwen4IQEngine {
                 } else
 #endif
                 {
-#ifdef TARNIK_RUST_HOST
-                    const bool allocated = alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes, true);
-#else
-                    const bool allocated = alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes);
-#endif
-                    if (!allocated) {
+                    if (!alloc_numa_interleaved_mapped(&h_ple_uva, ple_bytes)) {
                         fprintf(stderr, "ERROR: Failed to allocate pinned PLE buffer (%.2f GiB)\n", ple_bytes / 1073741824.0);
                         std::exit(1);
                     }
-#ifdef TARNIK_RUST_HOST
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
                     const char* err = tarnik_load_ple_ram(ple_gguf_path.c_str(), pinfo.data_off,
                                                           pinfo.rows, pinfo.ggml_type, h_ple_uva, ple_bytes);
                     if (err) {

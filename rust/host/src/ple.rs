@@ -1,8 +1,9 @@
 //! Synchronous RAM-mode PLE load. No caller pointers survive the call.
-use std::ffi::{CStr, c_char};
+use crate::rows::tarnik_read_model_rows;
+use std::ffi::{CStr, OsStr, c_char};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::panic::catch_unwind;
-use std::path::Path;
-use std::{ptr, slice};
 use tarnik_hostio::{ModelFile, PLE_TENSOR};
 
 /// Return null on success, otherwise a static diagnostic. Discard the
@@ -10,7 +11,7 @@ use tarnik_hostio::{ModelFile, PLE_TENSOR};
 ///
 /// # Safety
 /// `path` is a NUL-terminated filename. `dst` points to one exclusively
-/// writable allocation of at least `dst_len` initialized bytes disjoint from `path`.
+/// writable allocation of at least `dst_len` bytes disjoint from `path`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tarnik_load_ple_ram(
     path: *const c_char,
@@ -20,25 +21,14 @@ pub unsafe extern "C" fn tarnik_load_ple_ram(
     dst: *mut u8,
     dst_len: usize,
 ) -> *const c_char {
-    let result = catch_unwind(|| -> Result<(), &'static CStr> {
+    let result = catch_unwind(|| -> Result<*const c_char, &'static CStr> {
         if path.is_null() || dst.is_null() || dst_len == 0 || dst_len > isize::MAX as usize {
             return Err(c"Invalid PLE RAM destination or path");
         }
         // SAFETY: The caller keeps the filename alive for this synchronous call.
         let filename = unsafe { CStr::from_ptr(path) };
-        #[cfg(unix)]
-        let path = {
-            use std::os::unix::ffi::OsStrExt;
-            Path::new(std::ffi::OsStr::from_bytes(filename.to_bytes()))
-        };
-        #[cfg(not(unix))]
-        let path = Path::new(
-            filename
-                .to_str()
-                .map_err(|_| c"Invalid PLE filename encoding")?,
-        );
-        let mut model =
-            ModelFile::open_ple(path).map_err(|_| c"Cannot open or validate PLE GGUF")?;
+        let model = ModelFile::open_ple(OsStr::from_bytes(filename.to_bytes()))
+            .map_err(|_| c"Cannot open or validate PLE GGUF")?;
         let tensor = model.tensor(PLE_TENSOR).ok_or(c"Missing PLE tensor")?;
         if tensor.offset != data_off
             || tensor.shape != [rows, 128]
@@ -47,16 +37,18 @@ pub unsafe extern "C" fn tarnik_load_ple_ram(
         {
             return Err(c"PLE descriptor differs from the allocated table");
         }
-        // SAFETY: The caller owns an initialized, exclusive host allocation.
-        // The descriptor and destination lengths match and fit a Rust slice.
-        let bytes = unsafe { slice::from_raw_parts_mut(dst, dst_len) };
-        model
-            .read_tensor_at(PLE_TENSOR, 0, bytes)
-            .map_err(|_| c"Short PLE read or I/O error")?;
-        Ok(())
+        let fd = model
+            .shard_file(tensor.shard)
+            .ok_or(c"Missing PLE file")?
+            .as_raw_fd();
+        // SAFETY: The file lives through the call and its extent matches the
+        // exclusive destination. The kernel can fill uninitialized pinned memory.
+        Ok(unsafe {
+            tarnik_read_model_rows(fd, data_off, dst.cast(), dst_len, dst_len, dst_len, 1)
+        })
     });
     match result {
-        Ok(Ok(())) => ptr::null(),
+        Ok(Ok(error)) => error,
         Ok(Err(msg)) => msg.as_ptr(),
         Err(_) => c"PLE RAM reader panicked".as_ptr(),
     }

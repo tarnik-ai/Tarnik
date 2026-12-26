@@ -1,4 +1,8 @@
 #pragma once
+// Tarnik modification: optional position-independent Rust reads on Linux.
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
+#include "tarnik_host.h"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -78,9 +82,18 @@ struct Q4IQFile {
     bool has(const std::string& name) const { return map.find(name) != map.end(); }
 
     void read_slice(uint64_t file_off, void* dst, size_t nbytes) {
-        if (!fp || file_off > hdr.total_size || nbytes > hdr.total_size - file_off ||
-            seek((int64_t)file_off, SEEK_SET)) {
+        if (!fp || file_off > hdr.total_size || nbytes > hdr.total_size - file_off) {
             std::fprintf(stderr, "Invalid .q4iq read in %s\n", path.c_str()); std::exit(1);
+        }
+#if defined(TARNIK_RUST_HOST) && defined(__linux__)
+        if (!nbytes) return;
+        if (const char* error = tarnik_read_model_rows(fileno(fp), file_off, dst, nbytes, nbytes, nbytes, 1)) {
+            std::fprintf(stderr, "%s: %s\n", path.c_str(), error);
+            std::exit(1);
+        }
+#else
+        if (seek((int64_t)file_off, SEEK_SET)) {
+            std::fprintf(stderr, "Invalid .q4iq seek in %s\n", path.c_str()); std::exit(1);
         }
         size_t done = 0;
         uint8_t* p = reinterpret_cast<uint8_t*>(dst);
@@ -90,6 +103,7 @@ struct Q4IQFile {
             if (got == 0) { std::fprintf(stderr, "Short read in %s\n", path.c_str()); std::exit(1); }
             done += got;
         }
+#endif
     }
 
     void read_tensor_host(const std::string& name, void* dst) {
