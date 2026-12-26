@@ -79,8 +79,8 @@ The two servers use the same local file layout. No model conversion is required.
   continuations. The worker read timeout defaults to 1,800 seconds and can be
   changed via `QWEN4_ENGINE_READ_TIMEOUT`. Disconnects cancel queued work.
   An unresponsive worker is discarded after a cancellation grace period.
-  One exact in-memory prefix of the previous Qwen prompt may be retained
-  for tokenization, capped at 1 MiB of text, IDs and boundaries.
+  The server tokenizes each rendered Qwen prompt in full. The worker can
+  still receive just the changed suffix through the native delta protocol.
 * `--engine-cmd` supplies the worker argv directly. It bypasses built-in model
   selection and stays hidden in previews. Use `--tokenizer DIR` for its local
   tokenizer. The Rust server logs to stderr and leaves browser launch and

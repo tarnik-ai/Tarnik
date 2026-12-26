@@ -29,6 +29,20 @@ fn parse(v: &Value) -> std::io::Result<Tekken> {
 }
 
 #[test]
+fn raw_alphabet_and_long_pieces_preserve_rank_offsets() {
+    let t = parse(&document()).unwrap();
+    let ids: Vec<_> = (3..259).collect();
+    assert_eq!(
+        t.decode_bytes(&ids).unwrap(),
+        (0..=255).collect::<Vec<u8>>()
+    );
+    let mut expected = [261, 262].repeat(1024);
+    expected.extend([35, 261, 262]);
+    let text = "abcé".repeat(1024) + " abcé";
+    assert_eq!(t.encode(&text).unwrap(), expected);
+}
+
+#[test]
 fn ranked_merges_follow_the_unicode_split_and_reserved_offset() {
     let t = parse(&document()).unwrap();
     assert_eq!(t.vocab_size(), 264);

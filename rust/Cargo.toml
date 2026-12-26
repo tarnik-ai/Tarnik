@@ -31,7 +31,7 @@ tarnik-hostio = { path = "hostio" }
 tarnik-tekken = { path = "tekken" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
-tokenizers = { version = "0.21.4", default-features = false, features = ["fancy-regex"] }
+tokenizers = { version = "1.0.1", default-features = false, features = ["bpe", "wordlevel", "regex", "convert"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }

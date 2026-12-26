@@ -9,8 +9,8 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{Error, ErrorKind, Result};
 use tokenizers::{
-    Model,
-    models::bpe::{BPE, Vocab},
+    models::bpe::{BPE, BpeConfig, Vocab},
+    pipeline::Tokenize,
 };
 
 #[derive(Deserialize)]
@@ -56,6 +56,7 @@ pub enum SpecialPolicy {
 pub struct Tekken {
     pattern: Regex,
     model: BPE,
+    decoded: Vec<Box<[u8]>>, // Original bytes in ordinary rank order.
     specials: Vec<SpecialToken>,
     nano_chat: bool,
 }
@@ -101,6 +102,7 @@ impl Tekken {
         }
         let pattern = Regex::new(&config.pattern).map_err(|e| invalid(e.to_string()))?;
         let mut words = Vocab::with_capacity(vocab.len());
+        let mut decoded = Vec::with_capacity(vocab.len());
         let mut merges = Vec::new();
         for (rank, entry) in vocab.into_iter().enumerate() {
             let bytes = STANDARD
@@ -129,22 +131,25 @@ impl Tekken {
                     "duplicate or unreachable token at rank {rank}"
                 )));
             }
+            decoded.push(bytes.into_boxed_slice());
         }
-        let model = BPE::builder()
-            .vocab_and_merges(words, merges)
-            .ignore_merges(true)
-            .build()
-            .map_err(|e| invalid(e.to_string()))?;
+        let mut bpe = BpeConfig::default();
+        bpe.vocab = words;
+        bpe.merges = merges;
+        bpe.ignore_merges = true;
+        bpe.cache_capacity = 0; // Avoid allocating a new word cache for every encode.
+        let model = BPE::from_config(bpe).map_err(|e| invalid(e.to_string()))?;
         Ok(Self {
             pattern,
             model,
+            decoded,
             specials: special_tokens,
             nano_chat: chat::supports_settings(&model_settings_builder),
         })
     }
 
     pub fn vocab_size(&self) -> usize {
-        self.model.get_vocab_size() + self.specials.len()
+        self.decoded.len() + self.specials.len()
     }
 
     /// Whether this ID ends an ordinary UTF-8 run, including non-control specials.
@@ -159,7 +164,8 @@ impl Tekken {
 
     /// Encode text with no BOS, EOS, template or special-token recognition.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
-        let mut ids = Vec::new();
+        let mut scratch = self.model.init_scratch();
+        let mut tokens = Vec::new();
         let mut cursor = 0;
         for item in self.pattern.find_iter(text) {
             let m = item.map_err(|e| invalid(e.to_string()))?;
@@ -169,17 +175,15 @@ impl Tekken {
                 ));
             }
             let piece = byte_string(m.as_str().as_bytes());
-            let tokens = self
-                .model
-                .tokenize(&piece)
+            self.model
+                .tokenize(&piece, &mut scratch, &mut tokens)
                 .map_err(|e| invalid(e.to_string()))?;
-            ids.extend(tokens.into_iter().map(|t| t.id));
             cursor = m.end();
         }
         if cursor != text.len() {
             return Err(invalid("Tekken pattern did not cover the full input"));
         }
-        Ok(ids)
+        Ok(tokens.into_iter().map(|t| t.id()).collect())
     }
 
     /// Return raw bytes for ordinary IDs. Useful when a UTF-8 scalar spans
@@ -187,11 +191,11 @@ impl Tekken {
     pub fn decode_bytes(&self, ids: &[u32]) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(ids.len());
         for &id in ids {
-            let word = self
-                .model
-                .id_to_token(id)
+            let word = (id as usize)
+                .checked_sub(self.specials.len())
+                .and_then(|rank| self.decoded.get(rank))
                 .ok_or_else(|| invalid(format!("expected ordinary token ID, got {id}")))?;
-            bytes.extend(word.chars().map(|c| c as u8));
+            bytes.extend_from_slice(word);
         }
         Ok(bytes)
     }
