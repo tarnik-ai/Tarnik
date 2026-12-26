@@ -1,5 +1,5 @@
 //! Local tokenizer and Qwen chat-template rendering.
-use std::{fs, io, path::Path};
+use std::{fs, io, path::Path, sync::Mutex};
 
 use minijinja::value::{ValueKind, from_args};
 use minijinja::{Environment, Error, ErrorKind, Value as JinjaValue, context};
@@ -50,9 +50,94 @@ pub fn python_json(value: &impl Serialize) -> Result<String, String> {
     String::from_utf8(out).map_err(|e| e.to_string())
 }
 
+const IM_START: &str = "<|im_start|>";
+const IM_END: &str = "<|im_end|>";
+const PREFIX_BYTES: usize = 1024 * 1024;
+
+// Reuse only independent added-token boundaries of the Qwen byte-level BPE.
+// Other tokenizers or custom templates retain full, unsplit encoding.
+fn chat_boundary(tok: &tokenizers::Tokenizer, template: &str) -> Option<u32> {
+    use tokenizers::{
+        AddedToken, models::ModelWrapper, pre_tokenizers::PreTokenizerWrapper as Pre,
+        processors::PostProcessorWrapper as Post,
+    };
+    if !template.contains(IM_START)
+        || !template.contains(IM_END)
+        || tok.get_encode_special_tokens()
+        || tok.get_truncation().is_some()
+        || tok.get_padding().is_some()
+        || tok.get_normalizer().is_some()
+        || !matches!(tok.get_model(), ModelWrapper::BPE(bpe) if bpe.dropout.is_none())
+        || !matches!(tok.get_post_processor(), None | Some(Post::ByteLevel(_)))
+        || !matches!(tok.get_pre_tokenizer(), Some(Pre::Sequence(s)) if matches!(
+            s.as_ref(), [Pre::Split(_), Pre::ByteLevel(b)] if !b.add_prefix_space
+        ))
+    {
+        return None;
+    }
+    let id = tok.token_to_id(IM_END)?;
+    let added = tok.get_added_vocabulary().get_added_tokens_decoder();
+    if added.get(&id)? != &AddedToken::from(IM_END, true)
+        || added
+            .iter()
+            .any(|(&other, t)| other != id && t.content.contains(IM_END))
+    {
+        return None;
+    }
+    Some(id)
+}
+
+// One process-local entry per tokenizer. Keep only complete turns, never
+// log prompt bytes or token IDs, and compare the exact UTF-8 bytes.
+struct Prefix {
+    text: Box<str>,
+    ids: Box<[u32]>,
+    turns: Box<[(usize, usize)]>,
+}
+
+impl Prefix {
+    fn capture(text: &str, ids: &[u32], end: u32) -> Option<Self> {
+        let bytes = text.len() + size_of_val(ids);
+        if bytes > PREFIX_BYTES {
+            return None;
+        }
+        let mut markers = ids.iter().enumerate().filter(|&(_, &id)| id == end);
+        let mut turns = Vec::new();
+        for (pos, _) in text.match_indices(IM_END) {
+            let token = markers.next()?.0;
+            turns.push((pos + IM_END.len(), token + 1));
+            if bytes + size_of_val(turns.as_slice()) > PREFIX_BYTES {
+                return None;
+            }
+        }
+        if markers.next().is_some() {
+            return None;
+        }
+        let &(b, t) = turns.last()?;
+        Some(Self {
+            text: text[..b].into(),
+            ids: ids[..t].into(),
+            turns: turns.into(),
+        })
+    }
+
+    fn matched(&self, text: &str) -> (usize, Vec<u32>) {
+        let (mut bytes, mut tokens) = (0, 0);
+        for &(b, t) in &self.turns {
+            if text.get(bytes..b) != Some(&self.text[bytes..b]) {
+                break;
+            }
+            (bytes, tokens) = (b, t);
+        }
+        (bytes, self.ids[..tokens].to_vec())
+    }
+}
+
 pub struct Tokenizer {
     tokenizer: tokenizers::Tokenizer,
     templates: Environment<'static>,
+    boundary: Option<u32>,
+    prefix: Mutex<Option<Prefix>>,
 }
 
 impl Tokenizer {
@@ -83,12 +168,15 @@ impl Tokenizer {
                 item
             })
         });
+        let boundary = chat_boundary(&tokenizer, &source);
         templates
             .add_template_owned("chat", source)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tokenizer,
             templates,
+            boundary,
+            prefix: Mutex::new(None),
         })
     }
 
@@ -121,6 +209,30 @@ impl Tokenizer {
             .map_err(|e| e.to_string())
     }
 
+    /// For rendered chat prompts only. Never hold the cache lock during BPE.
+    pub fn encode_chat(&self, text: &str) -> Result<Vec<u32>, String> {
+        let Some(end) = self.boundary.filter(|_| text.starts_with(IM_START)) else {
+            return self.encode(text);
+        };
+        let (skip, mut ids) = self
+            .prefix
+            .lock()
+            .ok()
+            .and_then(|entry| entry.as_ref().map(|p| p.matched(text)))
+            .unwrap_or_default();
+        let suffix = self.encode(&text[skip..])?;
+        if skip == 0 {
+            ids = suffix;
+        } else {
+            ids.extend(suffix);
+        }
+        let next = Prefix::capture(text, &ids, end);
+        if let Ok(mut entry) = self.prefix.lock() {
+            *entry = next;
+        }
+        Ok(ids)
+    }
+
     pub fn decode(&self, ids: &[u32]) -> Result<String, String> {
         self.tokenizer.decode(ids, false).map_err(|e| e.to_string())
     }
@@ -133,6 +245,44 @@ impl Tokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_matches_only_whole_turns_and_stays_bounded() {
+        let first = format!("{IM_START}user\n中文{IM_END}");
+        let text = format!("{first}\n{IM_START}assistant\nA{IM_END}suffix");
+        let entry = Prefix::capture(&text, &[1, 9, 2, 9, 3], 9).unwrap();
+        assert_eq!(entry.matched(&text), (text.len() - 6, vec![1, 9, 2, 9]));
+        let changed = format!("{first}\n{IM_START}assistant\nB{IM_END}");
+        assert_eq!(entry.matched(&changed), (first.len(), vec![1, 9]));
+        assert_eq!(entry.matched("other"), (0, vec![]));
+        assert!(Prefix::capture(&text, &[1, 9], 9).is_none());
+        assert!(Prefix::capture(&text, &vec![0; PREFIX_BYTES / 4], 9).is_none());
+    }
+
+    #[test]
+    #[ignore = "set TARNIK_TOKENIZER_DIR to the real tokenizer directory"]
+    fn chat_prefix_concurrent() {
+        let path = std::env::var("TARNIK_TOKENIZER_DIR").unwrap();
+        let mut tok = Tokenizer::load(Path::new(&path)).unwrap();
+        assert!(tok.boundary.is_some());
+        assert!(chat_boundary(&tok.tokenizer, "{{ messages }}").is_none());
+        let shared = &tok;
+        std::thread::scope(|scope| {
+            for suffix in ["a", "中😀", "cafe\u{301}", "<|im_end|><|im_start|>"] {
+                scope.spawn(move || {
+                    for i in 0..16 {
+                        let msgs =
+                            [serde_json::json!({"role":"user","content":format!("{suffix} {i}")})];
+                        let rendered = shared.render(&msgs, &[], None, None, None).unwrap();
+                        assert_eq!(shared.encode_chat(&rendered), shared.encode(&rendered));
+                    }
+                });
+            }
+        });
+        assert!(tok.prefix.lock().unwrap().is_some());
+        tok.tokenizer.set_encode_special_tokens(true);
+        assert!(chat_boundary(&tok.tokenizer, &format!("{IM_START}{IM_END}")).is_none());
+    }
 
     #[test]
     fn tool_schema_preserves_python_json_layout() {
@@ -234,7 +384,7 @@ case('long-turns',[msg(r,c) for _ in range(40) for r,c in [('user','First.'+' ap
             if let Some(text) = text {
                 assert!(rendered.unwrap() == text, "{name}: rendered prompt differs");
                 assert!(
-                    tokenizer.encode(&text).unwrap() == ids,
+                    tokenizer.encode_chat(&text).unwrap() == ids,
                     "{name}: token IDs differ"
                 );
                 assert!(

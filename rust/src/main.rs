@@ -347,7 +347,7 @@ impl Server {
             options.effort.as_deref(),
             options.preserve_thinking,
         )?;
-        let mut ids = self.tokenizer.encode(&prompt)?;
+        let mut ids = self.tokenizer.encode_chat(&prompt)?;
         let pad = self.tokenizer.token_id("<|image_pad|>").unwrap_or(248056);
         let images = media.expand(&mut ids, pad, |text| self.tokenizer.encode(text))?;
         if ids.is_empty() && api != Api::Count {
