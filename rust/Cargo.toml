@@ -24,7 +24,7 @@ minijinja = { version = "2", features = ["preserve_order"] }
 quick-xml = { version = "0.42", features = ["escape-html"] }
 regex = "1"
 serde = "1"
-serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value", "arbitrary_precision"] }
 subtle = "2"
 tarnik-hostio = { path = "hostio" }
 tempfile = "3"

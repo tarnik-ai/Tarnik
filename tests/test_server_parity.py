@@ -32,7 +32,8 @@ SPECIAL = {
     serve.TAG_TC_START: serve.TOK_TOOL_CALL_START, serve.TAG_TC_END: serve.TOK_TOOL_CALL_END,
 }
 TAGS = {value: key for key, value in SPECIAL.items()}
-CALL = "<function=demo></function>"
+TOOL_ID = 123456789012345678901
+CALL = f"<function=demo><parameter=id>{TOOL_ID}</parameter></function>"
 
 
 def write_tokenizer(root):
@@ -458,27 +459,32 @@ class ServerParity(_ServerCase):
                         self.assertEqual(result["usage"][key], count)
 
     def test_tool_gate(self):
-        fn = {"name": "demo", "parameters": {"type": "object", "properties": {}}}
+        schema = {"type": "object", "properties": {"id": {"type": "integer"}}}
+        fn = {"name": "demo", "parameters": schema}
         body = chat("tool", tools=[{"type": "function", "function": fn}])
         choice = self.request(CHAT, body)["choices"][0]
         self.assertEqual(choice["finish_reason"], "tool_calls")
-        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "demo")
+        call = choice["message"]["tool_calls"][0]["function"]
+        self.assertEqual(call["name"], "demo")
+        self.assertEqual(json.loads(call["arguments"]), {"id": TOOL_ID})
         events = self.request(CHAT, dict(body, stream=True))
         calls = [call for e in events for call in e["choices"][0]["delta"].get("tool_calls", [])]
         self.assertEqual([c["function"]["name"] for c in calls], ["demo"])
         response = dict(input="tool", reasoning_effort="off", tools=[dict(fn, type="function")])
         item = self.request(RESPONSES, response)["output"][0]
         self.assertEqual((item["type"], item["name"]), ("function_call", "demo"))
+        self.assertEqual(json.loads(item["arguments"]), {"id": TOOL_ID})
         events = self.request(RESPONSES, dict(response, stream=True))
         self.assertIn("response.function_call_arguments.done", [e["type"] for e in events])
         messages = chat("tool", tools=[dict(name="demo", input_schema=fn["parameters"])])
         result = self.request(MESSAGES, messages)
         self.assertEqual(result["stop_reason"], "tool_use")
         self.assertEqual(result["content"][0]["name"], "demo")
+        self.assertEqual(result["content"][0]["input"], {"id": TOOL_ID})
         events = self.request(MESSAGES, dict(messages, stream=True))
         self.assertEqual(events[1]["content_block"]["type"], "tool_use")
         args = "".join(e.get("delta", {}).get("partial_json", "") for e in events)
-        self.assertEqual(json.loads(args), {})
+        self.assertEqual(json.loads(args), {"id": TOOL_ID})
         self.assertEqual(events[-2]["delta"]["stop_reason"], "tool_use")
         fn["name"] = "other"
         choice = self.request(CHAT, body)["choices"][0]

@@ -48,7 +48,9 @@ The two servers use the same local file layout. No model conversion is required.
   Other clients need a key. Set `QWEN4_API_KEY` before binding a non-loopback
   address. Provide your own TLS termination for remote traffic.
 * Chat, Responses and Messages support synchronous JSON and SSE. See the
-  [tool contract](../docs/tool-call-contract.md). Image and video data URLs
+  [tool contract](../docs/tool-call-contract.md). Numeric tool arguments in a
+  template support signed and unsigned 128-bit integers. Send larger IDs as
+  strings to avoid a rejected history. Image and video data URLs
   are for Chat with an actual `--mmproj` worker. Video needs FFmpeg with the
   `fd` protocol. JPEG decoder rounding can affect RGB bytes.
 * Use `max_tokens` or the API-specific completion limit. With thinking enabled,

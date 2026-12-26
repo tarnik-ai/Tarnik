@@ -1,6 +1,6 @@
 //! Only complete calls to explicitly declared functions may leave the text stream.
 use crate::tokenizer::python_json;
-use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -14,8 +14,7 @@ pub enum Reject {
     Malformed,
 }
 
-// Normal Value deserialization silently accepts duplicate keys and rounds
-// integers beyond u64. Borrow raw values so tool IDs and key order survive.
+// Check duplicate keys before Value deserialization loses them.
 struct Object;
 
 impl<'de> Visitor<'de> for Object {
@@ -98,16 +97,26 @@ fn invalid_argument(text: &str, error: &serde_json::Error) -> bool {
             return canonical(value, 0).is_none();
         }
     }
-    if serde_json::from_str::<Value>(text)
-        .is_err_and(|e| e.to_string().starts_with("number out of range"))
-    {
-        return true;
-    }
     let rest = text
-        .split('\n')
-        .nth(error.line().saturating_sub(1))
-        .and_then(|line| line.get(error.column().saturating_sub(1)..))
+        .splitn(error.line().max(1), '\n')
+        .last()
+        .and_then(|s| s.get(error.column().saturating_sub(1)..))
         .unwrap_or("");
+    // Arbitrary-precision JSON accepts 1e600. Check the complete scalars
+    // before the syntax error, skipping quoted strings as a single value.
+    let mut scan = text;
+    while scan.len() > rest.len() {
+        scan = scan.trim_start_matches(['{', '}', '[', ']', ':', ',', ' ', '\n', '\r', '\t']);
+        let Ok(raw) = <&RawValue>::deserialize(&mut serde_json::Deserializer::from_str(scan))
+        else {
+            break;
+        };
+        let value = raw.get();
+        if matches!(value.as_bytes()[0], b'-' | b'0'..=b'9') && canonical(raw, 0).is_none() {
+            return true;
+        }
+        scan = &scan[value.len()..];
+    }
     (error.to_string().starts_with("expected value")
         && (rest.starts_with("NaN") || rest.starts_with("Infinity")))
         || (error.to_string().starts_with("invalid number") && rest.starts_with("Infinity"))
@@ -412,7 +421,8 @@ for kind in (None, "string", "boolean", "number", "integer", "array", "object", 
     gate = serve.ToolCallGate([{"name": "f", "input_schema": {"properties": {"x": {"type": kind}}}}])
     for value in ("true", "false", " True ", "NaN", "[NaN]", "-Infinity", ".5", "+1", "1e400",
                   "4_5", "１２", "null", '"name"', "[]", "{}", '{"k":1,"k":2}', '{"k":-0}',
-                  "[18446744073709551619]", '{"x":1,"x":2}bad', '{"u":1e600,"v":1,}'):
+                  "[18446744073709551619]", '{"x":1,"x":2}bad', '{"u":1e600,"v":1,}',
+                  '{"text":"1e600","v":1,}', '{"n":\n1e600,}', '[1, "1e600", null,]'):
         gate.parse("<function=f><parameter=x>" + value + "</parameter></function>")
 for row in rows:
     print(json.dumps(row))

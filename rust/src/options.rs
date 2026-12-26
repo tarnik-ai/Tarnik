@@ -43,11 +43,9 @@ pub struct Options {
 }
 
 fn integer(v: &Value, key: &str, min: i128, max: i128) -> Result<i128, String> {
-    let n = if let Some(n) = v.as_i64() {
-        i128::from(n)
-    } else if let Some(n) = v.as_u64() {
-        i128::from(n)
-    } else if let Some(n) = v.as_f64().filter(|n| n.is_finite() && n.fract() == 0.) {
+    let n = if let Some(n) = v.as_number().and_then(|n| n.as_i128()) {
+        n
+    } else if let Some(n) = v.as_f64().filter(|n| v.is_f64() && n.fract() == 0.) {
         n as i128
     } else {
         return Err(format!("{key} must be an integer"));
@@ -311,6 +309,7 @@ mod tests {
             json!({"max_tokens":0}),
             json!({"max_tokens":true}),
             json!({"seed":"4"}),
+            json!({"seed":-9223372036854775809i128}),
             json!({"top_k":3.1}),
             json!({"temperature":-1}),
             json!({"top_p":1.1}),

@@ -30,6 +30,22 @@ impl serde_json::ser::Formatter for PythonJson {
         out.write_all(b": ")
     }
 
+    fn write_number_str<W: io::Write + ?Sized>(
+        &mut self,
+        out: &mut W,
+        text: &str,
+    ) -> io::Result<()> {
+        if !text.contains(['.', 'e', 'E']) {
+            return out.write_all(text.as_bytes());
+        }
+        let n = text
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "non-finite number"))?;
+        self.write_f64(out, n)
+    }
+
     fn write_f64<W: io::Write + ?Sized>(&mut self, out: &mut W, n: f64) -> io::Result<()> {
         if n == 0.0 || (1e-4..1e16).contains(&n.abs()) {
             return serde_json::ser::CompactFormatter.write_f64(out, n);
@@ -48,6 +64,28 @@ pub fn python_json(value: &impl Serialize) -> Result<String, String> {
         ))
         .map_err(|e| e.to_string())?;
     String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+// With arbitrary_precision serde_json serializes numbers as an internal map.
+// Give the template native numbers so an integer tool ID never passes through f64.
+fn template_value(value: &Value) -> Result<JinjaValue, String> {
+    match value {
+        Value::Array(items) => items.iter().map(template_value).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(k, v)| Ok((k.as_str(), template_value(v)?)))
+            .collect(),
+        Value::Number(n) if n.as_str().contains(['.', 'e', 'E']) => n
+            .as_f64()
+            .map(JinjaValue::from)
+            .ok_or_else(|| "non-finite template number".into()),
+        Value::Number(n) => n
+            .as_i128()
+            .map(JinjaValue::from)
+            .or_else(|| n.as_u128().map(JinjaValue::from))
+            .ok_or_else(|| "integer outside the 128-bit template range, use a string".into()),
+        _ => Ok(JinjaValue::from_serialize(value)),
+    }
 }
 
 const IM_START: &str = "<|im_start|>";
@@ -188,6 +226,14 @@ impl Tokenizer {
         reasoning_effort: Option<&str>,
         preserve_thinking: Option<bool>,
     ) -> Result<String, String> {
+        let messages = messages
+            .iter()
+            .map(template_value)
+            .collect::<Result<JinjaValue, _>>()?;
+        let tools = tools
+            .iter()
+            .map(template_value)
+            .collect::<Result<JinjaValue, _>>()?;
         let preserve_thinking = preserve_thinking
             .map(JinjaValue::from)
             .unwrap_or(JinjaValue::UNDEFINED);
@@ -297,12 +343,40 @@ mod tests {
     }
 
     #[test]
+    fn tool_history_keeps_large_numeric_ids() {
+        let args = r#"{"id":123456789012345678901,"items":[-123456789012345678901]}"#;
+        let saved = crate::toolcalls::parse_json(args).unwrap();
+        assert_eq!(saved.to_string(), args);
+        assert_eq!(
+            python_json(&template_value(&saved).unwrap()).unwrap(),
+            r#"{"id": 123456789012345678901, "items": [-123456789012345678901]}"#
+        );
+    }
+
+    #[test]
+    fn template_numeric_limits() {
+        for n in [i128::MIN.to_string(), u128::MAX.to_string()] {
+            let value: Value = serde_json::from_str(&n).unwrap();
+            assert_eq!(python_json(&template_value(&value).unwrap()).unwrap(), n);
+        }
+        for text in ["340282366920938463463374607431768211456", "1e600"] {
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert!(template_value(&value).is_err());
+        }
+        let value: Value = serde_json::from_str("[1e-5, 1e+16, 1e-8, 0.0001]").unwrap();
+        assert_eq!(
+            python_json(&value).unwrap(),
+            "[1e-05, 1e+16, 1e-08, 0.0001]"
+        );
+    }
+
+    #[test]
     fn tool_schema_preserves_python_json_layout() {
         let schema: Value = serde_json::from_str(
             r#"{"z":[1e-5,1e-7,1e-4,1e16,-0.0,2.9926345365518198e-21,272495022564861.62],"a":"Résumé <中文> & \"quoted\""}"#
         ).unwrap();
         assert_eq!(
-            python_json(&JinjaValue::from_serialize(schema)).unwrap(),
+            python_json(&template_value(&schema).unwrap()).unwrap(),
             r#"{"z": [1e-05, 1e-07, 0.0001, 1e+16, -0.0, 2.9926345365518198e-21, 272495022564861.62], "a": "Résumé <中文> & \"quoted\""}"#
         );
     }
@@ -350,6 +424,9 @@ for preserve in [True,False]:
     case('preserve-' + str(preserve),turns,preserve_thinking=preserve)
 case('reasoning',[msg('user','hello'),msg('assistant','Answer',reasoning=[{'type':'text','text':'thought'},{'reason':'other'}]),msg('user','continue')])
 case('empty',[])
+case('numeric-ids',[
+    msg('user','lookup'),msg('assistant','',tool_calls=[call('a','demo',{'x':123456789012345678901,'nested':[-123456789012345678901]})]),
+    msg('tool','ok',tool_call_id='a')])
 case('tool-args',[
     msg('user','check'),msg('assistant','',tool_calls=[call('a','weather',{'z':2,'a':'München','nested':{'list':[1,'中',False,None]}}),call('b','date',{})]),
     msg('tool','second',tool_call_id='b'),msg('tool','first',tool_call_id='a')])
@@ -410,7 +487,7 @@ case('long-turns',[msg(r,c) for _ in range(40) for r,c in [('user','First.'+' ap
                 counts.1 += 1;
             }
         }
-        assert_eq!((counts.0, counts.1), (28, 5));
+        assert_eq!((counts.0, counts.1), (29, 5));
         eprintln!(
             "{} prompts, {} rejected, {} matching token IDs",
             counts.0, counts.1, counts.2
