@@ -1,0 +1,148 @@
+//! Device selection and optional live telemetry. Missing probes never block startup.
+use std::time::Duration;
+use tokio::{process::Command, time::timeout};
+
+#[derive(Default)]
+pub struct Device {
+    pub(crate) index: Option<String>,
+    pub mib: u32,
+    pub(crate) compute: u32,
+    pub name: String,
+    pub used: Option<u32>,
+    pub util: Option<u32>,
+    pub temperature: Option<i32>,
+    pub memory: &'static str,
+}
+
+async fn output(cmd: &str, flags: &[&str]) -> String {
+    let mut probe = Command::new(cmd);
+    #[cfg(windows)]
+    probe.creation_flags(0x08000000);
+    let run = probe
+        .args(flags)
+        .env_remove("QWEN4_API_KEY")
+        .kill_on_drop(true)
+        .output();
+    match timeout(Duration::from_secs(2), run).await {
+        Ok(Ok(raw)) if raw.status.success() => String::from_utf8_lossy(&raw.stdout).trim().into(),
+        _ => String::new(),
+    }
+}
+
+fn select_gpu(csv: &str, visible: &str) -> Device {
+    let mut devices: Vec<_> = csv
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(str::trim);
+            let id = fields.next()?;
+            let gpu = Device {
+                index: None,
+                mib: fields.next()?.parse().ok()?,
+                compute: fields.next()?.split('.').next()?.parse().ok()?,
+                name: fields.next().unwrap_or_default().into(),
+                used: fields.next().and_then(|s| s.parse().ok()),
+                util: fields.next().and_then(|s| s.parse().ok()),
+                temperature: fields.next().and_then(|s| s.parse().ok()),
+                memory: "vram",
+            };
+            Some((id, gpu))
+        })
+        .collect();
+    let first = visible.split(',').next().unwrap_or("").trim();
+    let Some(pos) = devices.iter().position(|(id, _)| *id == first).or_else(|| {
+        devices
+            .iter()
+            .enumerate()
+            .rev()
+            .max_by_key(|(_, (_, d))| (d.mib, d.compute))
+            .map(|(i, _)| i)
+    }) else {
+        return Device::default();
+    };
+    let (id, mut gpu) = devices.swap_remove(pos);
+    if visible.is_empty() && !devices.is_empty() && id != "0" {
+        gpu.index = Some(id.to_owned());
+    }
+    gpu
+}
+
+fn mac_used(stats: &str) -> Option<u32> {
+    let size = stats
+        .split_once("page size of ")
+        .and_then(|(_, rest)| rest.split_whitespace().next()?.parse::<u64>().ok())
+        .unwrap_or(16384);
+    let mut pages = None;
+    for (key, value) in stats.lines().filter_map(|s| s.split_once(':')) {
+        if matches!(
+            key,
+            "Pages active" | "Pages wired down" | "Pages occupied by compressor"
+        ) {
+            let count = value.trim().trim_end_matches('.').parse::<u64>().ok()?;
+            pages = Some(pages.unwrap_or(0u64).checked_add(count)?);
+        }
+    }
+    u32::try_from(pages?.checked_mul(size)? >> 20).ok()
+}
+
+pub async fn probe(metal: bool, selected: Option<&str>) -> Device {
+    if metal {
+        let (total, name, stats) = tokio::join!(
+            output("sysctl", &["-n", "hw.memsize"]),
+            output("sysctl", &["-n", "machdep.cpu.brand_string"]),
+            output("vm_stat", &[]),
+        );
+        let Ok(bytes) = total.parse::<u64>() else {
+            return Device::default();
+        };
+        return Device {
+            mib: (bytes >> 20) as u32,
+            name: if name.is_empty() {
+                "Apple Silicon".into()
+            } else {
+                name
+            },
+            used: mac_used(&stats),
+            memory: "unified",
+            ..Device::default()
+        };
+    }
+    let env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let visible = selected.or(env.as_deref()).map(str::trim);
+    if matches!(visible, Some("" | "-1")) {
+        return Device::default();
+    }
+    let report = output("nvidia-smi", &[
+        "--query-gpu=index,memory.total,compute_cap,name,memory.used,utilization.gpu,temperature.gpu",
+        "--format=csv,noheader,nounits",
+    ]).await;
+    select_gpu(&report, visible.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visibility_and_worker_selection() {
+        let csv = "0, 11000, 8.6, A, 512, 45, 50\n1, 32000, 12.0, B, 1234, N/A, N/A";
+        let gpu = select_gpu(csv, "0,1");
+        assert_eq!((gpu.index, gpu.mib, gpu.compute), (None, 11000, 8));
+        assert_eq!(
+            (gpu.used, gpu.util, gpu.temperature),
+            (Some(512), Some(45), Some(50))
+        );
+        let gpu = select_gpu(csv, "");
+        assert_eq!(gpu.index.as_deref(), Some("1"));
+        assert_eq!(gpu.util, None);
+        assert_eq!(gpu.name, "B");
+        assert_eq!(select_gpu("0, 12288, 8.0\n1, 12288, 8.0", "").index, None);
+        assert_eq!(select_gpu("N/A", "").used, None);
+    }
+
+    #[test]
+    fn unified_memory_excludes_inactive_pages() {
+        let sample = "Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages active: 1024.\nPages wired down: 512.\nPages occupied by compressor: 256.\nPages inactive: 8192.";
+        assert_eq!(mac_used(sample), Some(7));
+        assert_eq!(mac_used(""), None);
+    }
+}

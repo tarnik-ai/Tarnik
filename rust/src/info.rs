@@ -7,7 +7,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::fmt::Write;
-use tarnik_server::{engine::EngineError, reply::Report};
+use std::time::{Duration, Instant};
+use tarnik_server::{device, engine::EngineError, reply::Report};
 
 const LEGACY: &str = "Qwen4-35B-A3B";
 
@@ -111,7 +112,7 @@ impl Server {
         let arg = &self.args;
         let plan = &self.launch;
         let custom = arg.engine_cmd.is_some();
-        let vision = arg.mmproj.is_some();
+        let vision = plan.vision;
         let precision =
             (!custom && plan.track == "nvfp4").then_some(if arg.fp4 { "fp4" } else { "fp6" });
         json!({"status":"ok","service":"qwen4_fast","model":arg.model_id,"max_seq":plan.max_seq,
@@ -121,7 +122,18 @@ impl Server {
             "features":if vision{vec!["search","vision"]}else{vec!["search"]},"pid":std::process::id()})
     }
 
-    fn telemetry(&self) -> Value {
+    async fn telemetry(&self) -> Value {
+        let mut cache = self.device.lock().await;
+        if cache
+            .as_ref()
+            .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(2))
+        {
+            let metal = self.launch.track == "metal" || cfg!(target_os = "macos");
+            let gpu = device::probe(metal, self.launch.device.as_deref()).await;
+            *cache = Some((Instant::now(), gpu));
+        }
+        let gpu = &cache.as_ref().unwrap().1;
+        let total = (gpu.mib > 0).then_some(gpu.mib);
         let stats = self.stats.lock().unwrap();
         let last = &stats.last;
         let mut v = json!({"status":"ok","service":"qwen4_fast","model":self.args.model_id,
@@ -136,8 +148,8 @@ impl Server {
             "last_prompt_tokens":last.prompt,"last_completion_tokens":last.completion,
             "last_timing_complete":last.details["timing_complete"],"last_finish_reason":last.finish_reason,
             "last_stop_reason":last.stop_reason,"last_response_id":last.response_id,
-            "vram_used_mb":null,"vram_total_mb":null,"gpu_vram_used_mb":null,"gpu_vram_total_mb":null,
-            "gpu_name":"","gpu_util_pct":null,"gpu_temp_c":null,"memory_type":""});
+            "vram_used_mb":gpu.used,"vram_total_mb":total,"gpu_vram_used_mb":gpu.used,"gpu_vram_total_mb":total,
+            "gpu_name":gpu.name,"gpu_util_pct":gpu.util,"gpu_temp_c":gpu.temperature,"memory_type":gpu.memory});
         for (k, n) in [
             ("last_prefill_tps", last.prefill),
             ("last_decode_tps", last.decode),
@@ -186,7 +198,7 @@ impl Server {
                 .into_response();
         }
         let mut caps = vec!["completion", "tools", "thinking"];
-        if self.args.mmproj.is_some() {
+        if self.launch.vision {
             caps.push("vision");
         }
         Json(json!({"parameters":format!("num_ctx {}",self.launch.max_seq),"details":self.details(),
@@ -194,10 +206,10 @@ impl Server {
             "capabilities":caps})).into_response()
     }
 
-    pub fn get(&self, path: &str) -> Response {
+    pub async fn get(&self, path: &str) -> Response {
         let model = &self.args.model_id;
         let max = self.launch.max_seq;
-        let vision = self.args.mmproj.is_some();
+        let vision = self.launch.vision;
         let ids = self.models();
         let value = match path {
             "/version" | "/api/version" => json!({"version":self.version}),
@@ -218,7 +230,7 @@ impl Server {
             | "/api/inference/status"
             | "/api/usage/token"
             | "/server_info"
-            | "/get_server_info" => self.telemetry(),
+            | "/get_server_info" => self.telemetry().await,
             "/props" | "/v1/props" => {
                 json!({"default_generation_settings":{"n_ctx":max},"model_alias":model,
                 "modalities":{"vision":vision},"build_info":self.version})

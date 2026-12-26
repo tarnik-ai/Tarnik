@@ -1,9 +1,9 @@
 //! Resolve one worker command for preview and startup.
+use crate::device::{self, Device};
 use clap::Parser;
 use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 #[derive(Parser)]
 #[command(version, about = "Tarnik HTTP server for a persistent native worker")]
@@ -103,6 +103,7 @@ pub struct Launch {
     pub tokenizer: PathBuf,
     pub max_seq: usize,
     pub sampling: bool,
+    pub vision: bool,
     pub slots: usize,
     pub device: Option<String>,
     pub models: PathBuf,
@@ -147,77 +148,10 @@ fn split(command: &str) -> Option<Vec<String>> {
     }
 }
 
-#[derive(Default)]
-struct Device {
-    index: Option<String>,
-    mib: u32,
-    compute: u32,
-}
-
-fn select_gpu(csv: &str, visible: &str) -> Device {
-    let rows: Vec<_> = csv
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(',').map(str::trim);
-            Some((
-                fields.next()?,
-                fields.next()?.parse().ok()?,
-                fields.next()?.split('.').next()?.parse().ok()?,
-            ))
-        })
-        .collect();
-    let first = visible.split(',').next().unwrap_or("").trim();
-    match rows
-        .iter()
-        .find(|r| r.0 == first)
-        .or_else(|| rows.iter().max_by_key(|r| (r.1, r.2)))
-    {
-        Some(&(id, mib, compute)) => Device {
-            index: (visible.is_empty() && rows.len() > 1 && id != "0").then(|| id.into()),
-            mib,
-            compute,
-        },
-        None => Device::default(),
-    }
-}
-
-fn detect_device(metal: bool) -> Device {
-    if metal {
-        let bytes = Command::new("sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(0);
-        return Device {
-            mib: (bytes >> 20) as u32,
-            ..Device::default()
-        };
-    }
-    let mut probe = Command::new("nvidia-smi");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        probe.creation_flags(0x08000000);
-    }
-    let output = probe
-        .args([
-            "--query-gpu=index,memory.total,compute_cap",
-            "--format=csv,noheader,nounits",
-        ])
-        .env_remove("QWEN4_API_KEY")
-        .output();
-    let Ok(output) = output else {
-        return Device::default();
-    };
-    select_gpu(
-        &String::from_utf8_lossy(&output.stdout),
-        &std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_default(),
-    )
-}
-
 fn capabilities(path: &Path) -> io::Result<(bool, bool)> {
+    if !path.is_file() {
+        return Ok((false, false));
+    }
     let mut file = std::fs::File::open(path)?;
     let mut buf = vec![0; 256 * 1024];
     let (mut sampling, mut slots, mut tail) = (false, false, 0);
@@ -245,12 +179,12 @@ fn exe(root: &Path, name: &str) -> PathBuf {
 }
 
 impl Args {
-    pub fn resolve(&self) -> Result<Launch, String> {
+    pub async fn resolve(&self) -> Result<Launch, String> {
         let metal = self.track == "metal" || cfg!(target_os = "macos");
         let gpu = if self.engine_cmd.is_some() {
             Device::default()
         } else {
-            detect_device(metal)
+            device::probe(metal, None).await
         };
         self.resolve_for(gpu)
     }
@@ -522,6 +456,7 @@ impl Args {
             .and_then(|n| n.parse().ok())
             .unwrap_or(0);
         Ok(Launch {
+            vision: argv.iter().any(|arg| arg == "--mmproj"),
             argv,
             track: track.into(),
             tokenizer,
@@ -537,17 +472,6 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn visibility_and_worker_selection() {
-        let devices = "0, 11000, 8.6\n1, 32000, 12.0";
-        let selected = select_gpu(devices, "0");
-        assert_eq!(
-            (selected.index, selected.mib, selected.compute),
-            (None, 11000, 8)
-        );
-        assert_eq!(select_gpu(devices, "").index.as_deref(), Some("1"));
-    }
 
     #[test]
     fn opaque_preview_and_iq_options() {

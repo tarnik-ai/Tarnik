@@ -19,6 +19,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use tarnik_server::{
+    device::Device,
     engine::{EngineError, Worker},
     generate::{Input, Runtime, Sender, Tokens},
     launch::{Args, Launch},
@@ -42,6 +43,7 @@ struct Server {
     worker: AsyncMutex<Worker>,
     version: String,
     stats: Mutex<info::Stats>,
+    device: AsyncMutex<Option<(Instant, Device)>>,
     started: Instant,
     modified: String,
     shutdown: CancellationToken,
@@ -220,7 +222,7 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
         );
     }
     if method == Method::GET {
-        return app.get(path);
+        return app.get(path).await;
     }
     if method != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
@@ -358,7 +360,7 @@ impl Server {
                 tools,
             });
         }
-        let media = media::prepare(&mut msgs, self.args.mmproj.is_some())?;
+        let media = media::prepare(&mut msgs, self.launch.vision)?;
         let msgs = messages::normalize(msgs)?;
         let prompt = self.tokenizer.render(
             &msgs,
@@ -513,7 +515,7 @@ async fn serve(args: Args) -> Result<(), String> {
     if !ip.to_canonical().is_loopback() && args.api_key.trim().is_empty() {
         return Err("non-loopback binding requires --api-key or QWEN4_API_KEY".into());
     }
-    let mut launch = args.resolve()?;
+    let mut launch = args.resolve().await?;
     if args.dry_run {
         let plan = launch.preview(args.engine_cmd.is_some());
         println!(
@@ -561,6 +563,7 @@ async fn serve(args: Args) -> Result<(), String> {
         worker: AsyncMutex::new(worker),
         version,
         stats: Mutex::default(),
+        device: AsyncMutex::default(),
         started: Instant::now(),
         modified: time::OffsetDateTime::now_utc()
             .replace_nanosecond(0)

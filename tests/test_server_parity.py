@@ -151,6 +151,7 @@ def chat(text, **kwargs):
 
 class _ServerCase(unittest.TestCase):
     options = ()
+    worker_args = ()
 
     @classmethod
     def setUpClass(cls):
@@ -164,7 +165,7 @@ class _ServerCase(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             cls.port = sock.getsockname()[1]
         module = [sys.executable, "-u", "-m", "tests.test_server_parity"]
-        native = module + ["--serve-stdin", str(cls.trace)]
+        native = module + ["--serve-stdin", str(cls.trace), *cls.worker_args]
         binary = os.environ.get("TARNIK_TEST_SERVER")
         cmd = [binary] if binary else module + ["--reference", "--models-dir", str(root), "--no-log-file"]
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
@@ -173,6 +174,20 @@ class _ServerCase(unittest.TestCase):
                     "--api-key", "parity-fixture", *cls.options])
         env = {k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")}
         env["QWEN4_ENGINE_READ_TIMEOUT"] = "1.5"
+        if sys.platform.startswith("linux"):
+            cls.probes = root / "gpu-queries"
+            smi = root / "nvidia-smi"
+            smi.write_text("""#!/bin/sh
+case "$1" in
+  --query-gpu=index,name,memory.total,*) echo '0, Fixture, 12288, 8.6' ;;
+  --query-gpu=index,name,memory.used,*) echo '0, Fixture, 333, 12288, 42, 58' ;;
+  *) echo '0, 12288, 8.6, Fixture, 333, 42, 58' ;;
+esac
+echo "$1" >> "$TEST_GPU_QUERIES"
+""")
+            smi.chmod(0o700)
+            env.update(PATH=str(root) + os.pathsep + env["PATH"], TEST_GPU_QUERIES=str(cls.probes),
+                       CUDA_VISIBLE_DEVICES="0")
         log = root / "server.log"
         with log.open("wb") as out:
             proc = subprocess.Popen(cmd, cwd=Path(__file__).resolve().parents[1], env=env,
@@ -487,6 +502,25 @@ class ServerParity(_ServerCase):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             self.assertEqual(list(pool.map(echo, range(4))), ["0", "1", "2", "3"])
+
+
+class VisionDiscovery(_ServerCase):
+    worker_args = ("--mmproj", "fixture.gguf")
+
+    def test_worker_vision_flag(self):
+        self.assertTrue(self.request("/health")["vision"])
+        self.assertIn("vision", self.request("/v1/health")["features"])
+        self.assertTrue(self.request("/v1/props")["modalities"]["vision"])
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "mock Linux nvidia-smi")
+    def test_cached_telemetry_aliases(self):
+        for path in ("/v1/status", "/metrics.json", "/v1/telemetry", "/get_server_info"):
+            row = self.request(path)
+            for key, expected in {"gpu_name": "Fixture", "vram_total_mb": 12288, "vram_used_mb": 333,
+                                  "gpu_vram_used_mb": 333, "gpu_vram_total_mb": 12288,
+                                  "gpu_util_pct": 42, "gpu_temp_c": 58, "memory_type": "vram"}.items():
+                self.assertEqual(row[key], expected, (key, path))
+        self.assertEqual(self.probes.read_text().count("memory.used"), 1)
 
 
 class SamplingParity(_ServerCase):
