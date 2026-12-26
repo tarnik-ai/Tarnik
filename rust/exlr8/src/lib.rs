@@ -8,7 +8,7 @@ mod shard;
 mod tile;
 
 pub use manifest::{Expert, Manifest, Matrix, Projection};
-pub use shard::{PackedProjection, Shard};
+pub use shard::{ExpertFiles, PackedProjection, Shard};
 pub use tile::{Codebook, Encoding};
 
 use std::io::{Error, ErrorKind};

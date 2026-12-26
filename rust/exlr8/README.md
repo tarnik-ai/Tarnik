@@ -26,6 +26,7 @@ cargo test --locked --offline --all-targets
 cargo test --locked --offline --release --test projection -- --ignored --skip projection_parity --nocapture
 bash ../../tests/check_exlr8_tiles.sh --cpu-only
 cargo run --locked --offline --example inspect -- /path/to/exlr8-manifest-*.json
+cargo run --locked --offline --example inspect -- --experts /path/to/experts /path/to/exlr8-manifest-*.json
 ```
 
 Tests compare both complete integer tables and three tile hash prefixes with the [published vectors](https://github.com/kindlingai/exlr8/blob/cac5cff57d3967e3367728e60ed5b463bc9cdfee/FORMAT.md#L341-L359). Additional full hashes come from a separate bitstring implementation with the same synthetic byte sequence. A direct f64 matrix product over decoded tiles and explicit Sylvester entries checks five projection cases. The optional timer reports nine warm single-threaded in-memory multiplies after one warmup. It includes integrity checks and scale transforms and excludes shard opening, disk I/O and model inference.
@@ -34,6 +35,12 @@ The shell test sends Rust-validated projections to a C++17 CPU probe. With
 no flags it also compiles CUDA objects for SM 80, 86, 89, 90, 100 and 120.
 Only `--gpu` runs on a device. Successful compilation alone establishes
 neither device correctness nor performance.
+
+`inspect --experts DIR` calls `Manifest::open_experts` for each layer. It
+requires the selected index and widths under the standard
+`exlr8-layer-LLL.TAG.safetensors` names and checks every selected projection
+shape and encoding against the local headers. No tensor bytes are read.
+Validate a release's file hashes separately before using the payloads.
 
 ## Qwen4-35B-A3B CPU expert block
 

@@ -1,7 +1,9 @@
-use crate::{invalid, unique_map, Encoding, Expert, Matrix, Projection};
+use crate::{invalid, unique_map, Encoding, Expert, Manifest, Matrix, Projection};
 use serde::Deserialize;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Result, Seek, SeekFrom};
+use std::path::Path;
 use xxhash_rust::xxh64::Xxh64;
 
 const ALIGN: usize = 65536;
@@ -113,6 +115,11 @@ impl Header {
         Ok(self.data_start + t.data_offsets[0])
     }
 
+    // Offsets refer to a single row of a shape-checked tensor.
+    fn row(&self, name: &str, dtype: &str, shape: &[usize], row: usize, len: usize) -> Result<u64> {
+        Ok(self.start(name, dtype, shape)? + (row * len) as u64)
+    }
+
     fn check_layer(&self, matrix: &Matrix<'_>, role: &str) -> Result<()> {
         if self.field("layer")?.parse::<u32>().ok() != Some(matrix.layer)
             || self.meta.get("contents").is_some_and(|s| s != role)
@@ -208,19 +215,9 @@ impl<R: Read + Seek> Shard<R> {
         Ok(Self { source, header })
     }
 
-    // All callers select a row of a previously shape-checked tensor.
-    fn row(
-        &mut self,
-        name: &str,
-        dtype: &str,
-        shape: &[usize],
-        row: usize,
-        len: usize,
-    ) -> Result<Vec<u8>> {
-        let base = self.header.start(name, dtype, shape)?;
+    fn read_at(&mut self, at: u64, len: usize) -> Result<Vec<u8>> {
         let mut bytes = vec![0; len];
-        self.source
-            .seek(SeekFrom::Start(base + (row * len) as u64))?;
+        self.source.seek(SeekFrom::Start(at))?;
         self.source.read_exact(&mut bytes)?;
         Ok(bytes)
     }
@@ -312,21 +309,27 @@ impl Prepared {
     }
 }
 
+struct Offsets {
+    locations: u64,
+    sums: u64,
+    channels: u64,
+    blocks: u64,
+    signs: u64,
+    start: u64,
+    stride: usize,
+    name: String,
+}
+
 impl Matrix<'_> {
-    fn prepare<I: Read + Seek, C>(
-        &self,
-        index: &mut Shard<I>,
-        codes: &Shard<C>,
-    ) -> Result<Prepared> {
-        index.header.check_layer(self, "index")?;
-        codes.header.check_layer(self, "trellis")?;
-        if index.header.field("scheme")? != codes.header.field("scheme")?
-            || index.header.meta.get("weights_id") != codes.header.meta.get("weights_id")
+    fn offsets(&self, index: &Header, codes: &Header) -> Result<Offsets> {
+        index.check_layer(self, "index")?;
+        codes.check_layer(self, "trellis")?;
+        if index.field("scheme")? != codes.field("scheme")?
+            || index.meta.get("weights_id") != codes.meta.get("weights_id")
             || index
-                .header
                 .meta
                 .get("pad_halves")
-                .is_some_and(|v| Some(v) != codes.header.meta.get("pad_halves"))
+                .is_some_and(|v| Some(v) != codes.meta.get("pad_halves"))
         {
             return Err(invalid("mismatched index and width shard"));
         }
@@ -334,7 +337,7 @@ impl Matrix<'_> {
             Expert::Routed(e) => ("", e),
             Expert::Shared => ("shared.", 0),
         };
-        let (start, stride) = codes.header.codes(self, prefix)?;
+        let (start, stride) = codes.codes(self, prefix)?;
         let tag = format!("{prefix}{}", self.encoding.tag());
         let p = self.projection.name();
         let down = self.projection == Projection::Down;
@@ -371,10 +374,36 @@ impl Matrix<'_> {
             h / 64,
         )?;
         let mut sign_key = format!("{prefix}signs.{sign}");
-        if !index.header.tensors.contains_key(&sign_key) {
+        if !index.tensors.contains_key(&sign_key) {
             sign_key = format!("signs.{sign}");
         }
         let signs = index.row(&sign_key, "I8", &[h], 0, h)?;
+        Ok(Offsets {
+            locations,
+            sums,
+            channels,
+            blocks,
+            signs,
+            start: start + (expert * units * stride) as u64,
+            stride,
+            name: format!("{tag}.{p}"),
+        })
+    }
+
+    fn prepare<I: Read + Seek, C>(
+        &self,
+        index: &mut Shard<I>,
+        codes: &Shard<C>,
+    ) -> Result<Prepared> {
+        let pos = self.offsets(&index.header, &codes.header)?;
+        let (h, i) = (self.hidden, self.intermediate);
+        let units = i / 128;
+        let down = self.projection == Projection::Down;
+        let locations = index.read_at(pos.locations, units * 16)?;
+        let sums = index.read_at(pos.sums, units * 8)?;
+        let channels = index.read_at(pos.channels, i * 2)?;
+        let blocks = index.read_at(pos.blocks, h / 64)?;
+        let signs = index.read_at(pos.signs, h)?;
         let scales = halves(&blocks)?;
         let mut hidden = Vec::with_capacity(h);
         for (j, b) in signs.into_iter().enumerate() {
@@ -391,7 +420,7 @@ impl Matrix<'_> {
         } else {
             (hidden, inner)
         };
-        let start = start + (expert * units * stride) as u64;
+        let (start, stride) = (pos.start, pos.stride);
         let locations = locations.as_chunks::<8>().0;
         for u in 0..units {
             let off = u64::from_le_bytes(locations[2 * u]);
@@ -400,7 +429,10 @@ impl Matrix<'_> {
                 || len != self.unit_bytes() as u64
                 || off > i64::MAX as u64
             {
-                return Err(invalid(format!("bad index range for {tag}.{p}, unit {u}")));
+                return Err(invalid(format!(
+                    "bad index range for {}, unit {u}",
+                    pos.name
+                )));
             }
         }
         Ok(Prepared {
@@ -411,7 +443,7 @@ impl Matrix<'_> {
             channels,
             blocks,
             sums,
-            name: format!("{tag}.{p}"),
+            name: pos.name,
         })
     }
 
@@ -488,6 +520,52 @@ impl Matrix<'_> {
         }
         output.copy_from_slice(&y);
         Ok(())
+    }
+}
+
+/// Index and required width shards for one layer in a local experts directory.
+/// Only headers are read. Offsets inside index rows and payload checksums are
+/// verified on demand by Matrix::matvec or Matrix::pack.
+pub struct ExpertFiles {
+    pub index: Shard<File>,
+    pub codes: BTreeMap<Encoding, Shard<File>>,
+}
+
+impl Manifest {
+    /// Open every width needed by this layer, checking each projection layout.
+    pub fn open_experts(&self, dir: &Path, layer: u32) -> Result<ExpertFiles> {
+        use std::collections::btree_map::Entry;
+        let open = |tag: &str| {
+            let path = dir.join(format!("exlr8-layer-{layer:03}.{tag}.safetensors"));
+            File::open(&path)
+                .and_then(Shard::open)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        };
+        let index = open("index")?;
+        let mut codes = BTreeMap::new();
+        let experts = (0..self.num_experts())
+            .map(Expert::Routed)
+            .chain(self.has_shared().then_some(Expert::Shared));
+        let mut checked = std::collections::BTreeSet::new();
+        for id in experts {
+            let up = self.matrix(layer, id, Projection::Up)?;
+            for p in [Projection::Up, Projection::Down, Projection::Gate] {
+                if p == Projection::Gate && !up.gated {
+                    continue;
+                }
+                let m = self.matrix(layer, id, p)?;
+                // The tensor shape covers all routed experts at this width.
+                if !checked.insert((id == Expert::Shared, p as u8, m.encoding)) {
+                    continue;
+                }
+                let shard = match codes.entry(m.encoding) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(open(&m.encoding.tag())?),
+                };
+                m.offsets(&index.header, &shard.header)?;
+            }
+        }
+        Ok(ExpertFiles { index, codes })
     }
 }
 

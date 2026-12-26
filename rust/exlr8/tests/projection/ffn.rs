@@ -28,7 +28,7 @@ const INTEGER: &[[f64; 3]] = &[
 
 struct Layer {
     manifest: Manifest,
-    index: Shard<Cursor<Vec<u8>>>,
+    index: Shard<fs::File>,
     codes: BTreeMap<Encoding, Shard<fs::File>>,
 }
 
@@ -89,16 +89,12 @@ fn layer(plan: &[[f64; 3]]) -> Result<Layer> {
     }
     let channels = 0x3000u16.to_le_bytes().repeat(N * I); // 1/8
     let blocks = 0x3400u16.to_le_bytes().repeat(N * H / 128); // 1/4
-    let mut codes = BTreeMap::new();
+    let dir = tempfile::tempdir()?;
     for e in manifest.routed_counts().into_keys() {
-        let path = std::env::temp_dir().join(format!(
-            "tarnik-ffn-{}-{:?}-{}",
-            std::process::id(),
-            std::thread::current().id(),
-            e.tag()
-        ));
-        let mut file = fs::File::create_new(&path)?;
-        fs::remove_file(path)?;
+        let path = dir
+            .path()
+            .join(format!("exlr8-layer-005.{}.safetensors", e.tag()));
+        let mut file = fs::File::create_new(path)?;
         let mut header = File::new();
         let meta = &mut header.header["__metadata__"];
         meta["k"] = json!((f32::from(e.twice_k()) / 2.).to_string());
@@ -157,12 +153,16 @@ fn layer(plan: &[[f64; 3]]) -> Result<Layer> {
         file.set_len((ALIGN + start) as u64)?;
         index.add(&format!("{tag}.index"), "I64", &[N, 3, U, 2], &offsets);
         index.add(&format!("{tag}.checksum"), "U64", &[N, 3, U], &checksums);
-        codes.insert(e, Shard::open(file)?);
     }
+    fs::write(
+        dir.path().join("exlr8-layer-005.index.safetensors"),
+        index.bytes(),
+    )?;
+    let files = manifest.open_experts(dir.path(), 5)?;
     Ok(Layer {
         manifest,
-        index: Shard::open(Cursor::new(index.bytes()))?,
-        codes,
+        index: files.index,
+        codes: files.codes,
     })
 }
 
