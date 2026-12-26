@@ -124,7 +124,7 @@ impl Server {
         let vision = plan.vision;
         let precision =
             (!custom && plan.track == "nvfp4").then_some(if arg.fp4 { "fp4" } else { "fp6" });
-        json!({"status":"ok","service":service,"model":arg.model_id,"max_seq":plan.max_seq,
+        json!({"status":"ok","service":service,"server":"rust","model":arg.model_id,"max_seq":plan.max_seq,
             "track":plan.track,"backend":backend,"models_dir":(!custom).then_some(&plan.models),
             "precision":precision,"host":self.address.ip().to_string(),"api_key_valid":valid_key,
             "mode":arg.mode,"sampling_enabled":plan.sampling,"vision":vision,

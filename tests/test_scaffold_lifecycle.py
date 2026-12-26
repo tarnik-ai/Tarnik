@@ -1,4 +1,4 @@
-# Tarnik modifications: check Python and Rust foreground serving, Windows JSON, consoles and shim paths.
+# Tarnik modifications: check Python and Rust serving, Windows JSON, consoles and shim paths.
 """Verify launcher state and ownership with mocked daemon I/O."""
 import contextlib
 import io
@@ -16,6 +16,16 @@ from tools import scaffold
 
 
 class ForegroundTests(unittest.TestCase):
+    def test_unmarked_rust_health_is_not_treated_as_legacy_python(self):
+        for header, expected in (("BaseHTTP/0.6 Python/3.12", "python"), ("", "unknown")):
+            with self.subTest(header=header), patch.object(scaffold.urllib.request, "urlopen") as request:
+                response = request.return_value.__enter__.return_value
+                response.status = 200
+                response.read.return_value = b'{"service":"qwen4_fast","pid":42}'
+                response.headers = {"Server": header}
+                _, data = scaffold.probe_qwen4_health("127.0.0.1", 8080)
+                self.assertEqual(data.get("server", "python"), expected)
+
     def test_serve_delegates_help_and_errors_to_the_server(self):
         tools = Path(scaffold.__file__).parent
         for args, code in ((["--help"], 0), (["--port", "bad value"], 2), (["--dry-run", "--rust"], 2)):
@@ -150,6 +160,41 @@ class LauncherTests(unittest.TestCase):
             self.start()
         self.spawn.assert_not_called()
         self.assertFalse(self.server.exists())
+
+    def test_daemon_reuse_requires_the_requested_server(self):
+        rust = self.root / "tarnik-server"
+        for requested, live in ((rust, self.health), (None, {**self.health, "server": "rust"})):
+            self.probe.return_value = ("qwen4_fast", live)
+            with self.assertRaisesRegex(SystemExit, "server implementation"):
+                self.start(rust_server=requested)
+        self.probe.return_value = ("qwen4_fast", {**self.health, "server": "rust"})
+        self.assertFalse(self.start(rust_server=rust)[2])
+        self.spawn.assert_not_called()
+        self.assertFalse(self.server.exists())
+
+    def test_rust_api_daemon_uses_the_release_and_existing_process_record(self):
+        root = Path(scaffold.__file__).resolve().parents[1]
+        server = self.root / "tarnik-server"
+        server.touch(mode=0o700)
+        self.probe.side_effect = [("free", {}), ("qwen4_fast", {**self.health, "server": "rust"})]
+        with patch.object(scaffold, "_rust_server", return_value=server), \
+             patch.object(scaffold, "install_qwen4_cli_shim"), patch.object(scaffold, "launch_harness_session"):
+            self.run_main("api", "--rust", "--host", "localhost", "--models-dir", str(self.models), "--track", "nvfp4")
+        self.assertEqual(self.spawn.call_args.args[0], [str(server), "--engine-dir", str(root),
+                         "--models-dir", str(self.models), "--track", "nvfp4", "--host", "127.0.0.1",
+                         "--port", "8080", "--fp6"])
+        self.assertEqual(json.loads(self.server.read_text())["pid"], self.proc.pid)
+        self.assertNotIn("rust", json.loads(self.state.read_text()))
+
+    def test_unbuilt_rust_does_not_start_setup_or_fall_back(self):
+        with patch.object(sys, "argv", ["qwen4", "opencode", "--rust"]), \
+             patch.object(scaffold, "_rust_server", return_value=self.root / "missing"), \
+             patch.object(scaffold, "collect_choices_interactive") as choices, \
+             self.assertRaisesRegex(scaffold.ConfigError, "cargo build"):
+            scaffold.main()
+        choices.assert_not_called()
+        self.spawn.assert_not_called()
+        self.assertFalse(self.server.exists() or self.state.exists())
 
     def test_iq_precision_irrelevant_and_lan_key_must_match(self):
         health = {**self.health, "track": "iq3_xxs", "precision": None, "host": "0.0.0.0"}

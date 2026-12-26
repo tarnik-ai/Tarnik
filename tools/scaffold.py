@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Tarnik modifications: verified Community updates, portable CLI, Rust preview and Windows process checks.
+# Tarnik modifications: verified Community updates, portable CLI, Rust server selection and Windows process checks.
 """
 Interactive CLI harness launcher, Day-2 daemon manager (`qwen4`), phone QR helper,
 and project scaffolder for qwen4_fast.
@@ -780,6 +780,9 @@ def probe_qwen4_health(host: str, port: int, timeout: float = 1.5, *, api_key: s
                 try:
                     data = json.loads(resp.read().decode("utf-8"))
                     if isinstance(data, dict) and data.get("service") == "qwen4_fast":
+                        # Older Rust previews lacked a marker. Only the Python server sends BaseHTTP.
+                        if "server" not in data and not resp.headers.get("Server", "").startswith("BaseHTTP/"):
+                            data["server"] = "unknown"
                         return "qwen4_fast", data
                 except Exception:
                     pass
@@ -1034,6 +1037,8 @@ def show_daemon_status(port_override: Optional[int] = None) -> None:
         f"  URL      : http://127.0.0.1:{port} (API: /v1, /v1/messages, /v1/responses, /v1/telemetry)",
         f"  Backend  : {backend}",
     ]
+    if data.get("server") == "rust":
+        lines.append("  Server   : Rust")
     vram_str = _format_vram_line(telem)
     if vram_str:
         lines.append(f"  Memory   : {vram_str}")
@@ -1062,9 +1067,11 @@ def show_daemon_status(port_override: Optional[int] = None) -> None:
 
 
 def _check_daemon_identity(data: Dict[str, Any], track: str, prec_flag: str, models_dir: str,
-                           host: str, port: int, api_key: str, *, pid: Optional[int] = None) -> None:
+                           host: str, port: int, api_key: str, *, server: str, pid: Optional[int] = None) -> None:
     live_track = data.get("track")
     mismatches = []
+    if data.get("server", "python") != server:
+        mismatches.append(f"server implementation (expected {server})")
     if live_track not in ("nvfp4", "ud_iq4_xs", "iq3_xxs", "metal") or (track != "auto" and track != live_track):
         mismatches.append("track")
     live_models = data.get("models_dir")
@@ -1128,6 +1135,8 @@ def start_or_reuse_daemon(
     host: str,
     port: int,
     api_key: str,
+    *,
+    rust_server: Optional[Path] = None,
 ) -> Tuple[int, Dict[str, Any], bool]:
     """
     Reuse an already-warm qwen4_fast server if present; otherwise spawn a detached daemon
@@ -1136,9 +1145,10 @@ def start_or_reuse_daemon(
     Returns (active_port, health_data, started_new).
     """
     models_dir = str(Path(models_dir).expanduser().resolve())
+    server = "rust" if rust_server else "python"
     st, data = probe_qwen4_health(host, port, api_key=api_key)
     if st == "qwen4_fast":
-        _check_daemon_identity(data, track, prec_flag, models_dir, host, port, api_key)
+        _check_daemon_identity(data, track, prec_flag, models_dir, host, port, api_key, server=server)
         print(f"  ✓ Reusing warm qwen4_fast server on http://127.0.0.1:{port} ({data.get('backend', 'ready')})", flush=True)
         return port, data, False
 
@@ -1147,14 +1157,17 @@ def start_or_reuse_daemon(
         print(f"  Port {port} is busy (another process) — switching cleanly to port {new_port}.", flush=True)
         port = new_port
 
-    serve_cmd = [
-        sys.executable,
-        str(serve_script),
+    # Rust can resolve localhost to ::1 first. All harness URLs use IPv4 loopback.
+    if rust_server and host.lower() == "localhost":
+        host = "127.0.0.1"
+    serve_cmd = ([str(rust_server), "--engine-dir", str(serve_script.parent.parent)]
+                 if rust_server else [sys.executable, str(serve_script)])
+    serve_cmd.extend([
         "--models-dir", models_dir,
         "--track", track,
         "--host", host,
         "--port", str(port),
-    ]
+    ])
     if prec_flag in ("--fp4", "--fp6"):
         serve_cmd.append(prec_flag)
 
@@ -1171,7 +1184,12 @@ def start_or_reuse_daemon(
 
     print(f"  Starting local Qwen4-35B-A3B engine on http://127.0.0.1:{port} (streaming boot log)...", flush=True)
     with open(SERVER_LOG, "w", encoding="utf-8") as log_f:
-        proc = subprocess.Popen(serve_cmd, stdout=log_f, **popen_kw)
+        try:
+            proc = subprocess.Popen(serve_cmd, stdout=log_f, **popen_kw)
+        except OSError as exc:
+            if not rust_server:
+                raise
+            raise _rust_start_error(rust_server, exc.strerror or str(exc)) from exc
 
     accepted = False
     record = {"pid": proc.pid, "port": port, "host": host, "models_dir": models_dir, "track": track}
@@ -1197,7 +1215,8 @@ def start_or_reuse_daemon(
 
             cur_st, cur_data = probe_qwen4_health(host, port, timeout=1.0, api_key=api_key)
             if cur_st == "qwen4_fast":
-                _check_daemon_identity(cur_data, track, prec_flag, models_dir, host, port, api_key, pid=proc.pid)
+                _check_daemon_identity(cur_data, track, prec_flag, models_dir, host, port, api_key,
+                                       server=server, pid=proc.pid)
                 record.update(track=cur_data["track"], precision=cur_data.get("precision"),
                               max_seq=int(cur_data.get("max_seq") or 65536))
                 _save_json(SERVER_FILE, record)
@@ -2441,9 +2460,21 @@ def install_qwen4_cli_shim(repo_root: Path, py_bin: str) -> Path:
     return shim
 
 
+def _rust_server(repo_root: Path) -> Path:
+    return repo_root / "rust/target/release" / ("tarnik-server.exe" if os.name == "nt" else "tarnik-server")
+
+
+def _rust_start_error(server: Path, detail: str) -> ConfigError:
+    return ConfigError(
+        f"Cannot start {server} ({detail}).\n"
+        "From the Tarnik source root, build the executable and place it at the path above.\n"
+        "  cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server\n"
+        "Repeat the command without --rust to use Python."
+    )
+
+
 def _serve_rust(repo_root: Path, argv: List[str]) -> None:
-    rust = repo_root / "rust"
-    server = rust / "target" / "release" / ("tarnik-server.exe" if os.name == "nt" else "tarnik-server")
+    server = _rust_server(repo_root)
     # Match serve.py's checkout-relative default for the engine and profiles.
     if not any(arg == "--engine-dir" or arg.startswith("--engine-dir=") for arg in argv):
         argv = ["--engine-dir", str(repo_root), *argv]
@@ -2453,12 +2484,7 @@ def _serve_rust(repo_root: Path, argv: List[str]) -> None:
             return os.execv(cmd[0], cmd)
         child = subprocess.Popen(cmd)
     except OSError as exc:
-        raise ConfigError(
-            f"Cannot start {server} ({exc.strerror or exc}).\n"
-            "From the Tarnik source root, build the executable and place it at the path above.\n"
-            "  cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server\n"
-            "Run qwen4 serve without --rust to use Python."
-        ) from exc
+        raise _rust_start_error(server, exc.strerror or str(exc)) from exc
     # Windows delivers Ctrl+C to both processes sharing the console. Let Rust drain the worker.
     try:
         sys.exit(child.wait())
@@ -2527,6 +2553,7 @@ def main() -> None:
             "  qwen4                         Launch interactive picker (OpenCode / Browser Chat / API)\n"
             "  qwen4 opencode                Start/reuse daemon and launch OpenCode\n"
             "  qwen4 chat                    Start/reuse daemon and open Browser Chat UI\n"
+            "  qwen4 api --rust              Start/reuse the Rust preview in the background\n"
             "  qwen4 serve [options]         Run Python in the foreground (qwen4 serve --help)\n"
             "  qwen4 serve --rust [options]  Run the local Rust preview (qwen4 serve --rust --help)\n"
             "                                --engine-dir defaults to this launcher's project root\n"
@@ -2546,6 +2573,7 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int)
     ap.add_argument("--harness", choices=sorted(ALL_HARNESSES), default="auto")
+    ap.add_argument("--rust", action="store_true", help="Use the local Rust daemon for this launch (default: Python)")
     ap.add_argument("--project", default="", help="Project folder name or path")
     ap.add_argument("--phone", "--lan", dest="phone", action="store_true", help="Expose on Tailscale/LAN with Bearer token + QR code")
     ap.add_argument("--collect-choices", default="", help="Collect interactive choices up front and write JSON to this path")
@@ -2555,6 +2583,14 @@ def main() -> None:
     ap.add_argument("--stop", action="store_true", help="Stop the daemon or a verified manual Linux server")
     ap.add_argument("--dry-run", action="store_true", help="Scaffold files without booting the GPU server")
     args = ap.parse_args(argv)
+
+    rust_server = None
+    if args.rust:
+        if args.stop or args.status or args.install_shim or args.collect_choices or args.dry_run:
+            ap.error("--rust is only for starting or reusing a daemon")
+        rust_server = _rust_server(repo_root)
+        if not rust_server.is_file() or not os.access(rust_server, os.X_OK):
+            raise _rust_start_error(rust_server, "missing or not executable")
 
     if args.dry_run and (args.stop or args.status or args.install_shim or args.collect_choices):
         ap.error("--dry-run is only for project scaffolding")
@@ -2629,6 +2665,7 @@ def main() -> None:
     serve_script = repo_root / "tools" / "serve.py"
     active_port, health_data, _ = start_or_reuse_daemon(
         serve_script=serve_script,
+        rust_server=rust_server,
         models_dir=str(models_dir),
         track=track,
         prec_flag=prec_flag,

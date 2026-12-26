@@ -1,8 +1,8 @@
 # Tarnik Rust server preview
 
-This opt-in foreground server speaks the [native worker protocol](../docs/native-stdin.md).
+This opt-in server speaks the [native worker protocol](../docs/native-stdin.md).
 By default it reuses one local engine, a local Qwen tokenizer and the bundled chat UI.
-The standard installer and daemon still use the Python reference.
+The standard installer and launcher default to the Python reference.
 The [optional Linux Rust Host](host/README.md) can be tested separately with
 either frontend. The Rust server does not require this engine build.
 Use a separate loopback port for comparisons. The Rust executable needs no Python interpreter.
@@ -57,6 +57,23 @@ Use Ctrl+C to stop. To roll back, start the same native engine through
 `python3 tools/serve.py --models-dir ./models --track iq3_xxs --port 18080`.
 The independent Python/C++ comparison baseline is `9b1a0401c6e5c9824a4a4a1f89df7857c434b733`.
 The two servers use the same local file layout. No model conversion is required.
+
+To run the Rust preview in the background, build the matching executable above
+and use the existing launcher. The API command also sets up the specified project.
+
+```sh
+qwen4 api --rust --models-dir ./models --track iq3_xxs --port 18080 --project ./my-project
+qwen4 status
+qwen4 stop --port 18080
+```
+
+`qwen4 chat --rust` and `qwen4 opencode --rust` use the same daemon. The
+launcher writes `~/.qwen4_fast/server.log` and handles opening the browser for
+`chat`. The foreground options `--open` and `--log-file` are Python-only.
+Full Rust health responses identify the server with `"server":"rust"`.
+Conflicting or unidentified servers are left running. Stop the daemon explicitly
+or use Ctrl+C in its foreground terminal before changing servers. Omit `--rust`
+on the next launch to return to Python.
 
 * The CLI reports the server version. `GET /version` reports the worker's
   version. `/health`, `/v1/models`, `/v1/telemetry` and `/metrics` expose
