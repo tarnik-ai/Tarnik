@@ -42,6 +42,14 @@ impl<'a> DenseLayer<'a> {
             .join(profile)
             .join("exlr8-dense.safetensors");
         let mut shard = DenseShard::open_qwen4(File::open(path)?, profile)?;
+        Self::load(&mut shard, manifest, layer)
+    }
+
+    pub(super) fn load(
+        shard: &mut DenseShard<File>,
+        manifest: &'a Manifest,
+        layer: u32,
+    ) -> Result<Self> {
         let mut read = |name: &str, shape: [usize; 2]| {
             shard.read_f32(
                 &format!("model.language_model.layers.{layer}.mlp.{name}.weight"),

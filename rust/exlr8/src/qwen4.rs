@@ -1,13 +1,18 @@
-//! CPU reference for one Qwen4-35B-A3B MoE block before residual injection.
-//! Accept precomputed branch inputs or read the router and shared FFN for one layer.
+//! Qwen4-35B-A3B CPU reference for EXLR8 text inference and isolated MoE blocks.
 
 use crate::{invalid, Encoding, Expert, Manifest, Matrix, Projection, Shard};
 use std::collections::BTreeMap;
 use std::io::{Read, Result, Seek};
 
+mod attention;
 mod dense;
+mod gdn;
+mod hyper;
+mod ple;
+mod text;
 pub use crate::shard::Vocab;
 pub use dense::DenseLayer;
+pub use text::{Qwen4, MAX_CONTEXT, VOCAB};
 
 fn sigmoid(x: f32) -> f32 {
     let z = (-x.abs()).exp();
@@ -15,6 +20,17 @@ fn sigmoid(x: f32) -> f32 {
         z / (1.0 + z)
     } else {
         1.0 / (1.0 + z)
+    }
+}
+
+// Unpacked Qwen4 RMS gains use 1 + weight, except for the gated DeltaNet norm.
+fn rms(x: &mut [f32], weight: &[f32], offset: f32) {
+    debug_assert_eq!(x.len(), weight.len());
+    let sum = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+    let scale = (sum / x.len() as f64 + 1e-6).sqrt().recip() as f32;
+    for (v, w) in x.iter_mut().zip(weight) {
+        *v *= scale;
+        *v *= offset + w;
     }
 }
 

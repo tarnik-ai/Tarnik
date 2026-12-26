@@ -1,0 +1,92 @@
+//! Offline greedy Qwen4 check. Input is a JSON array of token IDs on stdin.
+mod greedy;
+use clap::Parser;
+use sha2::{Digest, Sha256};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
+use tarnik_exlr8::{
+    qwen4::{Qwen4, MAX_CONTEXT, VOCAB},
+    Manifest,
+};
+
+#[derive(Parser)]
+#[command(about = "Qwen4 v3-32g CPU reference. Read a JSON array of token IDs on stdin.")]
+struct Args {
+    /// Local directory with config.json, manifests/, dense/, ple/ and experts/
+    root: PathBuf,
+    #[command(flatten)]
+    decode: greedy::Decode,
+}
+
+// Pin metadata to the v3-32g files at revision 05f3b69a. The caller verifies
+// the selected model payloads against the same release.
+fn open(root: &Path) -> io::Result<Qwen4> {
+    let checked = |name: &str, size, hash: &str| {
+        let path = root.join(name);
+        let info = fs::metadata(&path)?;
+        if info.is_file() && info.len() == size {
+            let bytes = fs::read(path)?;
+            if format!("{:x}", Sha256::digest(&bytes)) == hash {
+                return Ok(bytes);
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unrecognized Qwen4 {name}"),
+        ))
+    };
+    checked(
+        "config.json",
+        3831,
+        "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+    )?;
+    let bytes = checked(
+        "manifests/exlr8-manifest-v3-32g.json",
+        3321,
+        "0bd67c6855143df495bd896e48fc5eca6b3c086eff442a22bb8ea1a846ae1d81",
+    )?;
+    Qwen4::open(root, Manifest::parse(&bytes)?)
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse();
+    let ids: Vec<u32> = serde_json::from_reader(io::stdin().lock())?;
+    if ids.is_empty()
+        || ids.iter().any(|&id| id as usize >= VOCAB)
+        || ids.len() > MAX_CONTEXT
+        || args.decode.max_new_tokens as usize > MAX_CONTEXT - ids.len()
+    {
+        return Err("invalid Qwen4 prompt or generation limit".into());
+    }
+    let mut model = open(&args.root)?;
+    let logits = model.prefill(&ids)?;
+    let (result, _) = args
+        .decode
+        .run("v3-32g", ids.len(), logits, None, |id| model.step(id))?;
+    println!("{result}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires an explicitly supplied local Qwen4 v3-32g release"]
+    fn incremental_and_batched_prefill_match() -> io::Result<()> {
+        let root =
+            PathBuf::from(std::env::var_os("TARNIK_QWEN4_DIR").expect("set TARNIK_QWEN4_DIR"));
+        let mut model = open(&root)?;
+        let together = model.prefill(&[17, 29, 41, 53])?;
+        model.reset();
+        let first = model.step(17)?;
+        model.step(29)?;
+        model.step(41)?;
+        assert_eq!(model.step(53)?, together);
+        assert!(model.step(VOCAB as u32).is_err());
+        assert_eq!(model.step(17)?, first);
+        Ok(())
+    }
+}

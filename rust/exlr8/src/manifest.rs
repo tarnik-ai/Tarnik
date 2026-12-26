@@ -70,6 +70,8 @@ struct Document {
     name: Value,
     #[serde(default)]
     dense: Value,
+    #[serde(default)]
+    ple: Value,
     hidden_size: usize,
     shared_hidden_size: Option<usize>,
     moe_intermediate_size: usize,
@@ -107,6 +109,7 @@ type Widths = [Vec<Encoding>; 3];
 pub struct Manifest {
     set_id: String,
     pub(crate) qwen_dense: Option<&'static str>,
+    pub(crate) qwen_ple_bf16: bool,
     hidden: usize,
     shared_hidden: Option<usize>,
     intermediate: usize,
@@ -233,6 +236,7 @@ impl Manifest {
         Ok(Self {
             set_id: doc.set_id,
             qwen_dense,
+            qwen_ple_bf16: doc.ple == "bf16",
             hidden: doc.hidden_size,
             shared_hidden: doc.shared_hidden_size,
             intermediate: doc.moe_intermediate_size,

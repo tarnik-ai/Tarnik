@@ -1,8 +1,8 @@
 # Tarnik EXLR8 CPU reference
 
 This Rust 2021 library reads selected EXLR8 v4 projections on CPU. It also
-provides an offline Mistral 5 Nano text reference. No models, weights or
-upstream implementations are included.
+provides offline Qwen4 and Mistral 5 Nano text references. No models,
+weights or upstream implementations are included.
 
 ## Scope
 
@@ -107,6 +107,47 @@ Both methods check [XXH64 over each accessed 128-row block](https://github.com/k
 before decoding. Run `cargo test --locked --offline --release --test qwen_vocab`
 for full-dimensional synthetic coverage. The layout was checked against the
 published JSON header. Validation with actual model payloads remains pending.
+
+## Offline Qwen4 v3-32g text reference
+
+`qwen4::Qwen4::open(root, manifest)` runs one unpadded sequence using the
+[pinned v3-32g profile](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/blob/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac/manifests/exlr8-manifest-v3-32g.json).
+The [40-layer text stack](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L1511-L1592)
+combines four residual streams, [BF16 PLE](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L941-L986)
+at zero-based layer 1, 30 gated DeltaNet layers, ten full attention layers
+and 40 MoE blocks. The shared and routed branches consume the same mixed input.
+A final mixer feeds the INT8 vocabulary head. The 24g profile is limited to
+the isolated MoE and projection APIs above.
+
+The [attention selector](https://github.com/huggingface/transformers/blob/f49b28caecaa62d8ada68f639d06aad8b2aea7b6/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py#L1111-L1201)
+retains up to 512 complete groups of four plus the unfinished tail. It ranks
+real-valued scores, favors earlier groups on ties and accumulates attention
+in sequence order. All older keys and values stay available for later queries.
+The first pruning decision occurs at token 2052. The CPU reference uses f32
+state, unquantized QSA scores and the model's exact-zero PLE gate of 0.5.
+The IQ engine can differ on score quantization, ties and rounding.
+
+Use an authorized local copy of the [same revision](https://huggingface.co/kindlingai/Qwen4-35B-A3B-exlr8-k2-k3-k4/tree/05f3b69a6f4b5f8b6a36c4aa1f6a45463507e9ac).
+Verify the selected payloads against the release hashes and keep them unchanged.
+Set `MODEL` to the directory with `config.json`, `manifests/`, `dense/`,
+`experts/` and `ple/bf16/`. The example checks the exact config and manifest
+digests. Input is a JSON array of text token IDs. In this raw-ID mode greedy
+decoding always emits the requested number of tokens. Use a new output path.
+
+```sh
+cargo build --offline --locked --release --example qwen4_text
+printf '[17,29,41,53]\n' | cargo run --offline --locked --release --example qwen4_text -- \
+    "$MODEL" --max-new-tokens 1 --logits-out next.f32
+TARNIK_QWEN4_DIR="$MODEL" cargo test --offline --locked --release --example qwen4_text -- --ignored
+```
+
+`prefill(&ids)` appends the prompt and returns 248320 next-token logits for its
+final position. `step(id)` advances a single token. A failed call or `reset()`
+clears all sequence state. Replay the full input after correcting an error.
+The example exports the last logits as little-endian f32, reporting their
+SHA256, the selected IDs and scores. It rereads weights for every token.
+Tests use synthetic data. Real weights, quality, vision, speculative decoding
+and accelerator execution remain unverified for this path.
 
 ## Mistral 5 Nano metadata and CPU routing
 
