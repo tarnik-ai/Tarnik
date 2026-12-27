@@ -59,6 +59,10 @@ def generate_placement(tmp):
         section(iq, "static constexpr int PF_STAGE_CAP ", "\n"),
         section(iq, "static inline size_t align256(", "\n"),
     ]))
+    (tmp / "budget.inc").write_text("\n".join([
+        section(iq, "size_t eff_total_b =", "size_t mf_total_bytes ="),
+        section(iq, "size_t avail_for_exp =", "// Check whether all experts fit"),
+    ]))
     (tmp / "placement.inc").write_text("\n".join([
         section(iq, "size_t all_exp_aligned_bytes =", "double te = now_sec();"),
         section(iq, "// Seed initial EMA scores", "if (hybrid_offload)"),

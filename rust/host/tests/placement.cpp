@@ -22,6 +22,12 @@ using Counts = std::array<uint32_t, N>;
 // The startup code only needs this yes/no answer from the CUDA type helpers.
 static bool gtype_supports_hybrid(uint32_t gt) { return gt != 0; }
 
+static size_t budget(size_t total_b, size_t free_b, int force_vram_mb, int vram_reserve_mb) {
+#include "budget.inc"
+    assert(eff_total_b <= total_b && avail_for_exp <= free_b);
+    return avail_for_exp;
+}
+
 struct Trace {
     int vram_experts = 0, exp_vram_slot[N];
     uint8_t h_exp_in_vram[N];
@@ -119,6 +125,15 @@ int main(int argc, char** argv) {
     profile(path, counts, N, 0);
     compare(path, 256);
     assert(chosen[NUM_EXPERTS]);
+
+    constexpr size_t mib = 1u << 20;
+    layers.fill({mib, 1, 1});
+    compare("", budget(8192 * mib, 3072 * mib, 12288, 384));
+    assert(selected.vram_experts == 3072 - 384 - 68); // Two 32-slot stages plus 4 MiB.
+    assert(budget(8192 * mib, 3072 * mib, 0, -1) == (3072 - 224) * mib);
+    assert(budget(24576 * mib, 19456 * mib, 12288, -1) == (7168 - 384) * mib);
+    assert(budget(12288 * mib, 4096 * mib, 8192, 0) == 0);
+    assert(budget(8192 * mib, 256 * mib, 0, 384) == 0);
 
     std::mt19937 rng(42);
     for (int trial = 0; trial < 64; ++trial) {

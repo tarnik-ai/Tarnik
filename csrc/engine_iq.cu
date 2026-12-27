@@ -3,6 +3,7 @@
 // Tarnik modification: optionally plan KV, initial and adaptive expert residency, and load RAM PLE in Rust.
 // Tarnik modification: align decode and prefill positions after a final image or video grid.
 // Tarnik modification: check FP16 Q4LG row counts, writes and final close before reporting success.
+// Tarnik modification: cap simulated VRAM at physical capacity and honor explicit expert reserves.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -20,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <climits>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -1018,7 +1020,7 @@ struct Qwen4IQEngine {
 
         // Decide VRAM tier: 24GB+ gets full s8tc_packed + T=64 hybrid + pf_chunk=1024 + Q4_0 DF2 LM-head;
         // 16GB gets s8tc_packed + T=16 + pf_chunk=512; 12GB keeps exact 11.63 GiB footprint!
-        size_t eff_total_b = (force_vram_mb > 0) ? ((size_t)force_vram_mb << 20) : total_b;
+        const size_t eff_total_b = force_vram_mb > 0 ? std::min(total_b, (size_t)force_vram_mb << 20) : total_b;
         size_t mf_total_bytes = 0;
         for (const auto& kv : mf.map) mf_total_bytes += kv.second.nbytes;
         const auto& emb_ent = mf.entry("embed_tokens");
@@ -1556,15 +1558,15 @@ struct Qwen4IQEngine {
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        size_t avail_for_exp = 0;
-        size_t res_b = (size_t)((eff_total_b < (10ULL << 30) && vram_reserve_mb == 384) ? 224 : vram_reserve_mb) << 20;
+        size_t avail_for_exp = free_b;
         if (force_vram_mb > 0) {
-            size_t used_now = total_b - free_b;
-            size_t cap_b = (size_t)force_vram_mb << 20;
-            avail_for_exp = (cap_b > used_now + res_b) ? (cap_b - used_now - res_b) : 0;
-        } else {
-            avail_for_exp = (free_b > res_b) ? (free_b - res_b) : 0;
+            const size_t used_now = total_b - free_b;
+            const size_t cap_b = std::min(eff_total_b, total_b);
+            avail_for_exp = cap_b > used_now ? cap_b - used_now : 0;
         }
+        if (vram_reserve_mb < 0) vram_reserve_mb = eff_total_b < (10ULL << 30) ? 224 : 384;
+        const size_t res_b = (size_t)vram_reserve_mb << 20;
+        avail_for_exp = avail_for_exp > res_b ? avail_for_exp - res_b : 0;
 
         // Check whether all experts fit in VRAM; if not and all layers support Hybrid CPU+DMA, enable Wave 9 Hybrid Offload!
         auto gtype_supports_hybrid = [](uint32_t gt) -> bool {
@@ -4749,7 +4751,7 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 768, force_vram = 0, df_vocab = 98304;
 #else
-    int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = 384, force_vram = 0, df_vocab = 98304;
+    int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = -1, force_vram = 0, df_vocab = 98304; // automatic
 #endif
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
     std::optional<unsigned int> kv_resident;  // explicit 0 disables the INT8 default
@@ -4869,8 +4871,20 @@ int main(int argc, char** argv) {
         else if (a == "--mmproj")          mmproj_path = next();
         else if (a == "--vision-cpu")      vision_cpu_flag = true;
         else if (a == "--max-new")         max_new      = std::stoi(next());
-        else if (a == "--vram-reserve-mb") vram_res     = std::stoi(next());
-        else if (a == "--force-vram-mb")   force_vram   = std::stoi(next());
+        else if (a == "--vram-reserve-mb" || a == "--force-vram-mb") {
+            const bool reserve = a == "--vram-reserve-mb";
+            const unsigned limit = reserve ? INT_MAX - 256 : INT_MAX;  // WDDM advice adds 256.
+            const std::string value = next();
+            const auto begin = value.data() + (!value.empty() && value.front() == '+');
+            const auto end = value.data() + value.size();
+            unsigned mb = 0;
+            const auto parsed = std::from_chars(begin, end, mb);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || mb > limit) {
+                fprintf(stderr, "ERROR: %s expects an integer in 0..%u\n", a.c_str(), limit);
+                return 1;
+            }
+            (reserve ? vram_res : force_vram) = (int)mb;
+        }
         else if (flag == "--kv") {
             if (!q4_cli::parse_kv(flag_value(), q4_cli::Backend::IQ, kv_mode)) return 1;
         }

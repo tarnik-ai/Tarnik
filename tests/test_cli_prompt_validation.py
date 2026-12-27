@@ -1,6 +1,6 @@
 """Weight-free regression tests for direct-CLI prompt validation.
 
-Tarnik modification. Check that CUDA logits dumps validate prompt lists.
+Tarnik modifications cover CUDA logits dump prompts and IQ VRAM argument bounds.
 
 Direct CLI prompts (--ids / --ids-list / --ids-file / --prompts-file and the
 IQ --dump-logits path) must be rejected with a clear ERROR before engine
@@ -43,7 +43,18 @@ def check_not_validated_out(binary, args, timeout=60):
         assert r.stderr.strip(), (args, "silent failure after validation")
 
 
+def check_iq_budget(binary):
+    # A zero context stops even a valid case before model or device initialization.
+    for flag, upper in (("--vram-reserve-mb", 2**31 - 257), ("--force-vram-mb", 2**31 - 1)):
+        for value in ("-1", "12x", str(upper + 1)):
+            check_rejected(binary, [flag, value, "--max-seq", "0"], f"ERROR: {flag} expects")
+        for value in ("0", "+1", str(upper)):
+            check_rejected(binary, [flag, value, "--max-seq", "0"], "--max-seq must be positive")
+
+
 def check(binary):
+    if "qwen4_fast_iq" in os.path.basename(binary):
+        check_iq_budget(binary)
     if "metal" in os.path.basename(binary):
         # The invalid size keeps these probes pre-init even on a binary ignoring sampling.
         for flags in (["--allow-sampling"], ["--temp", "0.5"], ["--temp=0.5"], ["--temp", "0x"],
