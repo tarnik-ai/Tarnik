@@ -2,7 +2,7 @@
 """
 Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
 Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ settings,
-worker capacity checks and background Windows processes.
+worker capacity checks, native command defaults and background Windows processes.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -4925,6 +4925,40 @@ def make_handler(ctx: ServerContext):
     return OpenAIHandler
 
 
+def _worker_limits(cmd: List[str], custom: bool) -> Tuple[int, int]:
+    """Native commands use separate arguments and keep the last setting."""
+    name = Path(cmd[0]).name.removesuffix(".exe")
+    limits = {"qwen4_fast": (262144, 2**31 - 1), "qwen4_fast_iq": (65536, 32),
+              "qwen4_fast_metal": (16384, 0)}
+    if not custom or name not in limits:
+        def first(key, default):
+            try:
+                return int(cmd[cmd.index(key) + 1])
+            except (IndexError, ValueError):
+                return default
+        return first("--max-seq", 65536), first("--prefix-cache-slots", 0)
+    seq, max_slots = limits[name]
+    slots = 0
+    args = iter(cmd[1:])
+    for flag in args:
+        if flag == "--no-prefix-cache":
+            slots = 0
+        elif flag in ("--max-seq", "--prefix-cache-slots"):
+            value = next(args, "")
+            if flag == "--max-seq" or name != "qwen4_fast_iq":
+                value = value.removeprefix("+")
+            low, high = (17, 2**31 - 1) if flag == "--max-seq" else (0, max_slots)
+            if not value.isascii() or not value.isdecimal() or not low <= int(value) <= high:
+                raise ValueError(f"invalid native {flag}")
+            if flag == "--max-seq":
+                seq = int(value)
+            else:
+                slots = int(value)
+        elif flag.startswith(("--max-seq=", "--prefix-cache-slots=")):
+            raise ValueError("pass --max-seq and --prefix-cache-slots as separate arguments")
+    return seq, slots
+
+
 def main() -> None:
     # Keep the mirrors installed until the worker and its stderr reader finish.
     with ExitStack() as cleanup:
@@ -5111,12 +5145,6 @@ def _main(cleanup: ExitStack) -> None:
         if Path(cmd[0]).name in ("qwen4_fast_iq", "qwen4_fast_iq.exe") and args.prefix_cache_slots > 32:
             ap.error("--prefix-cache-slots accepts at most 32 on CUDA IQ")
 
-    eff_max_seq = 65536
-    if "--max-seq" in cmd:
-        try:
-            eff_max_seq = int(cmd[cmd.index("--max-seq") + 1])
-        except Exception:
-            pass
     eff_track = args.track
     if args.iq_model is not None:
         eff_track = "iq3_xxs" if args.track == "auto" else args.track
@@ -5159,19 +5187,13 @@ def _main(cleanup: ExitStack) -> None:
 
     bin_has_pc = binary_supports_prefix_cache(cmd[0]) if cmd else False
     pc_already_set = ("--prefix-cache-slots" in cmd) or ("--no-prefix-cache" in cmd)
-    eff_pc_slots = 0
-    if not pc_already_set and bin_has_pc:
-        if args.prefix_cache_slots > 0:
-            eff_pc_slots = args.prefix_cache_slots
-            cmd.extend(["--prefix-cache-slots", str(eff_pc_slots)])
-        elif args.prefix_cache_slots < 0:
-            eff_pc_slots = 4
-            cmd.extend(["--prefix-cache-slots", str(eff_pc_slots)])
-    elif "--prefix-cache-slots" in cmd:
-        try:
-            eff_pc_slots = int(cmd[cmd.index("--prefix-cache-slots") + 1])
-        except Exception:
-            eff_pc_slots = 0
+    if not pc_already_set and bin_has_pc and args.prefix_cache_slots:
+        slots = 4 if args.prefix_cache_slots < 0 else args.prefix_cache_slots
+        cmd.extend(["--prefix-cache-slots", str(slots)])
+    try:
+        eff_max_seq, eff_pc_slots = _worker_limits(cmd, bool(args.engine_cmd))
+    except ValueError as e:
+        ap.error(str(e))
 
     if args.dry_run:
         # An opaque custom command may contain credentials, even in argv[0].

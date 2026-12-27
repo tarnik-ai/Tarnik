@@ -216,6 +216,54 @@ fn exe(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
 }
 
+fn worker_limits(argv: &[String], custom: bool) -> Result<(usize, usize), &'static str> {
+    let context = |s: &str| {
+        s.parse::<usize>()
+            .ok()
+            .filter(|n| (17..=i32::MAX as usize).contains(n))
+            .ok_or("invalid native --max-seq")
+    };
+    let name = Path::new(&argv[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let (mut seq, max_slots) = match (custom, name) {
+        (true, "qwen4_fast") => (262144, i32::MAX as usize),
+        (true, "qwen4_fast_iq") => (65536, 32),
+        (true, "qwen4_fast_metal") => (16384, 0),
+        _ => {
+            let seq = context(param(argv, "--max-seq").unwrap_or("65536"))?;
+            let slots = param(argv, "--prefix-cache-slots")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            return Ok((seq, slots));
+        }
+    };
+    // Native workers consume separate values in order. Keep opaque commands private.
+    let mut slots = 0;
+    let mut args = argv.iter().skip(1).map(String::as_str);
+    while let Some(flag) = args.next() {
+        match flag {
+            "--max-seq" => seq = context(args.next().unwrap_or(""))?,
+            "--no-prefix-cache" => slots = 0,
+            "--prefix-cache-slots" => {
+                slots = args
+                    .next()
+                    .filter(|v| name != "qwen4_fast_iq" || !v.starts_with('+'))
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n| *n <= max_slots)
+                    .ok_or("invalid native --prefix-cache-slots")?;
+            }
+            _ if flag.starts_with("--max-seq=") || flag.starts_with("--prefix-cache-slots=") => {
+                return Err("pass --max-seq and --prefix-cache-slots as separate arguments");
+            }
+            _ => {}
+        }
+    }
+    Ok((seq, slots))
+}
+
 impl Args {
     pub async fn resolve(&self) -> Result<Launch, String> {
         let metal = self.track == "metal" || cfg!(target_os = "macos");
@@ -511,12 +559,6 @@ impl Args {
                 models,
             });
         }
-        let max_seq = param(&argv, "--max-seq")
-            .unwrap_or("65536")
-            .parse::<usize>()
-            .ok()
-            .filter(|n| (17..=i32::MAX as usize).contains(n))
-            .ok_or("invalid native --max-seq")?;
         let (gen_s, cache) = capabilities(Path::new(&argv[0])).unwrap_or_default();
         let flags = argv
             .iter()
@@ -550,9 +592,7 @@ impl Args {
             };
             argv.extend(["--prefix-cache-slots".into(), n.to_string()]);
         }
-        let slots = param(&argv, "--prefix-cache-slots")
-            .and_then(|n| n.parse().ok())
-            .unwrap_or(0);
+        let (max_seq, slots) = worker_limits(&argv, custom)?;
         Ok(Launch {
             vision: argv.iter().any(|arg| arg == "--mmproj"),
             argv,

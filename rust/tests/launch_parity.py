@@ -90,6 +90,19 @@ esac
                     flags += ["--kv", "int8", "--max-seq", "65", "--kv-resident", "64"]
                 preview = json.loads(subprocess.check_output([binary, *flags], cwd=root, timeout=10))
                 assert preview == reference(root, flags) and preview["prefix_cache_slots"] == int(slots)
+            # With an exact native command, use its defaults and the last setting.
+            for name, options, seq, slots in (
+                ("qwen4_fast", "", 262144, 0),
+                ("qwen4_fast_metal.exe", "", 16384, 0),
+                ("qwen4_fast_iq", "--max-seq 512 --max-seq 256 --prefix-cache-slots 3 --no-prefix-cache", 256, 0),
+                ("qwen4_fast.exe", "--prefix-cache-slots 3 --prefix-cache-slots 33", 262144, 33),
+                ("other", "--max-seq 512 --max-seq 256", 512, 0),
+            ):
+                command = f'"{root}/private dir/{name}" --serve-stdin {options}'
+                flags = args + ["--engine-cmd", command]
+                preview = json.loads(subprocess.check_output([binary, *flags], cwd=root, timeout=10))
+                assert preview == reference(root, flags) and preview["argv"] is None
+                assert (preview["max_seq"], preview["prefix_cache_slots"]) == (seq, slots)
         for track in ("iq3_xxs", "nvfp4"):
             result = subprocess.run([binary, *args, "--validate-models", "--track", track],
                                     env=env, cwd=root, capture_output=True, text=True, timeout=10)
