@@ -1,24 +1,26 @@
 # Tarnik Community 0.5.0 release candidate
 
-The proposed tag is `v0.5.0-rc.1`. Check [Tarnik Releases](https://github.com/tarnik-ai/Tarnik/releases) for publication. A candidate is eligible for trials only after the corresponding archive and checksums are available. Until then, use the [source build guide](../../../install.md). The commands below that reference a tag require a published release.
+The proposed tag is `v0.5.0-rc.2`. Check [Tarnik Releases](https://github.com/tarnik-ai/Tarnik/releases) for publication. A candidate is eligible for trials only after the corresponding archive and checksums are available. Until then, use the [source build guide](../../../install.md). The commands below that reference a tag require a published release.
 
 ## Candidate evidence
 
-The frozen source is `868934fac2aa5d3b82f55d4181b978b12d5805a3`. Later changes on the 0.5.x line have a separate version. Run the checks below from the frozen source to reproduce this candidate.
+The proposed source is `f75adc0e7a988347a72f8913ba939868c396d8f5`. It supersedes the local `rc.1` trial build at `868934fac2aa5d3b82f55d4181b978b12d5805a3`. A launcher from the earlier build could update the wrong checkout even with `QWEN4_DIR` set. The two candidates have the same engine sources. Run the checks from the proposed commit. The 0.5.x and Rust work has a separate version.
 
 | Check | Result |
 | --- | --- |
-| Linux CPU suite, CPython 3.12, tokenizers 1.0, NumPy and Pillow installed | 460 passed, including offline installer tests |
-| Budget tests from a source export | 33 passed, Git history comparison skipped |
+| Linux CPU suite, CPython 3.12, NumPy and Pillow | 466 passed with each of tokenizers 0.23.3 and 1.0.0 |
+| Thinking budget | 33 passed per environment. One historical comparison skipped because the merge base already had the feature. The pinned Community comparison from `9b1a040` passed separately with both tokenizers. |
 | Linux CUDA 12.8 and 13.5, GCC 13 | Both binaries compiled. IQ includes sm_80/86/89/90/120. The Blackwell build targets sm_120a. Version checks passed. |
-| Local Linux archives | Verified contents, SHA-256, replacement and previous binary pair in an isolated directory |
+| Offline release assembly | Seven expected asset names, five checksums and six manifest entries verified with stand-in archives. |
+| Two isolated checkouts with local Linux archives and a simulated release API | Two runs of 27 steps each. Four conflicting target combinations per run were rejected before any request or replacement. Both versions were restored to their own directories. |
 | Windows and macOS native builds, real-device inference and performance | NOT TESTED |
 | Published tag, hosted artifacts, download, installation and rollback | Pending publication and independent verification |
 
-The local Linux builds used the host toolkits. The release workflow's container and hosted runners still require verification. Retain the matching source alongside each downloaded binary.
+The local Linux builds used host toolkits. The release workflow's container and hosted runners still require verification. Retain the matching source alongside each downloaded binary.
 
 ## Changes
 
+- The updater displays the actual install path. It refuses an explicit `QWEN4_DIR` pointing to a different checkout. The launcher handles Windows console output, PowerShell UTF-8 choices and process liveness checks.
 - Installers, binary updates and reporting links use `tarnik-ai/Tarnik`. The executable names, model cache, `QWEN4_*` variables, `qwen4` command and HTTP model aliases remain compatible.
 - Use `--version` on an engine before loading weights. The first worker line and the HTTP version endpoints report the same build. Source archives without Git report `source` in place of a commit.
 - The lightweight tokenizer supports both the 0.x and 1.x Python APIs. IQ4_NL RAM launchers resolve the optional projector under the configured model directory.
@@ -32,20 +34,20 @@ Use the tagged checkout below for a trial. The website's one-line commands fetch
 Linux or Apple Silicon, from a new parent directory:
 
 ```bash
-export QWEN4_RELEASE_TAG=v0.5.0-rc.1
+export QWEN4_RELEASE_TAG=v0.5.0-rc.2
 git clone --depth 1 --branch "$QWEN4_RELEASE_TAG" https://github.com/tarnik-ai/Tarnik.git Tarnik-rc
 cd Tarnik-rc
-test "$(git rev-parse HEAD)" = 868934fac2aa5d3b82f55d4181b978b12d5805a3 && bash deploy.sh --serve
+test "$(git rev-parse HEAD)" = f75adc0e7a988347a72f8913ba939868c396d8f5 && bash deploy.sh --serve
 ```
 
 Windows x86-64, in PowerShell:
 
 ```powershell
-$env:QWEN4_RELEASE_TAG = "v0.5.0-rc.1"
+$env:QWEN4_RELEASE_TAG = "v0.5.0-rc.2"
 git clone --depth 1 --branch $env:QWEN4_RELEASE_TAG https://github.com/tarnik-ai/Tarnik.git Tarnik-rc
 Set-Location Tarnik-rc
 $env:QWEN4_DIR = (Get-Location).Path
-if ((git rev-parse HEAD) -ne '868934fac2aa5d3b82f55d4181b978b12d5805a3') { throw 'Unexpected checkout' }
+if ((git rev-parse HEAD) -ne 'f75adc0e7a988347a72f8913ba939868c396d8f5') { throw 'Unexpected checkout' }
 .\deploy.ps1
 ```
 
@@ -57,7 +59,7 @@ Match the checkout to `commit` in `release-manifest.json`. The tag must equal `v
 | Windows x86-64 | `qwen4_fast-windows-x86_64.zip` | `qwen4_fast_iq.exe`, `qwen4_fast.exe` and matching CUDA DLLs |
 | macOS arm64 | `qwen4_fast-macos-arm64.tar.gz` | `qwen4_fast_metal` |
 
-Check `GET /version`, `GET /api/version`, `GET /health` and the [chat example](../../../README.md#getting-started). A new binary must report `tarnik-0.5.0-rc.1-` followed by the first seven digits of the frozen commit. Retain the output and any platform errors.
+Check `GET /version`, `GET /api/version`, `GET /health` and the [chat example](../../../README.md#getting-started). A new binary must report `tarnik-0.5.0-rc.2-` followed by the first seven digits of the frozen commit. Retain the output and any platform errors.
 
 ## Upgrade and rollback
 
@@ -83,7 +85,7 @@ git diff --check
 (cd web && npm ci && npm exec --offline -- tsc --noEmit && npm run build)
 ```
 
-Run the Python suite with `tokenizers` and `jinja2` installed to exercise local tokenizer loading. PowerShell tests require `pwsh`. Record skips separately. A Linux CUDA build can check the version, CLI parser and draft vocabulary without weights:
+Run the Python suite with `tokenizers` and `jinja2` installed to exercise local tokenizer loading. PowerShell tests require `pwsh`. Record skips separately. A Linux CUDA build can report its version before loading a device. Run the remaining CLI checks on a provisioned test machine because valid inputs can proceed to device initialization.
 
 ```bash
 tools/build_iq.sh
