@@ -98,7 +98,11 @@ on the next launch to return to Python.
 * The server admits up to 16 requests and serializes generation, including
   continuations. The worker read timeout defaults to 1,800 seconds and can be
   changed via `QWEN4_ENGINE_READ_TIMEOUT`. Disconnects cancel queued work.
-  An unresponsive worker is discarded after a cancellation grace period.
+  After a stop string, loop guard or cancellation, the server waits up to
+  two seconds or the configured read timeout, whichever is shorter, for the
+  worker to finish. If it has to discard the worker after an early stop, it
+  counts accepted tokens without estimating their speed. The next request
+  starts a fresh worker.
   The server tokenizes each rendered Qwen prompt in full. The worker can
   still receive just the changed suffix through the native delta protocol.
 * `--engine-cmd` supplies the worker argv directly. It bypasses built-in model

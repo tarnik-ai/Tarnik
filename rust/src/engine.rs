@@ -530,15 +530,9 @@ impl Worker {
             if self.has("delta_prompt") {
                 self.previous.extend_from_slice(request.prompt);
             }
-            // A missing cancellation acknowledgement must not block the next request
-            // for the full model read timeout, even if tokens keep arriving.
-            let result = tokio::select! {
-                result = self.receive(&mut process, request.max_new, resume, cancel, &mut on_token) => result,
-                _ = async {
-                    cancel.cancelled().await;
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                } => Err(Server("worker failed to stop after cancellation".into())),
-            };
+            let result = self
+                .receive(&mut process, request.max_new, resume, cancel, &mut on_token)
+                .await;
             if result.is_err() {
                 self.previous.clear();
             }
@@ -547,7 +541,7 @@ impl Worker {
                 || (!request.images.is_empty() && matches!(result, Err(InvalidRequest(_))))
             {
                 process.kill().await;
-            } else {
+            } else if process.child.id().is_some() {
                 self.process = Some(process);
             }
             if prefix > 0 && matches!(&result, Err(InvalidRequest(e)) if e == "prefix_mismatch") {
@@ -568,17 +562,31 @@ impl Worker {
         let mut buf = Vec::new();
         let mut count = 0;
         let mut draining = false;
+        // Bound the whole drain, even when an uninterruptible worker keeps
+        // emitting tokens after a stop string, loop guard or disconnect.
+        let grace = self.timeout.min(Duration::from_secs(2));
+        let mut timer = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
         let mut diagnostic = None;
         loop {
             buf.clear();
-            let line = tokio::select! {
-                biased;
-                _ = cancel.cancelled(), if !draining => {
-                    draining = true;
-                    self.signal(process);
-                    process.line(&mut buf, self.timeout).await?
+            let line = loop {
+                tokio::select! {
+                    biased;
+                    _ = &mut timer, if draining => {
+                        if cancel.is_cancelled() {
+                            return Err(Server("worker failed to stop after cancellation".into()));
+                        }
+                        self.previous.clear();
+                        process.kill().await;
+                        return Ok(Stats { completion_tokens: count, ..Stats::default() });
+                    }
+                    _ = cancel.cancelled(), if !draining => {
+                        draining = true;
+                        self.signal(process);
+                        timer.as_mut().reset(tokio::time::Instant::now() + grace);
+                    }
+                    line = process.line(&mut buf, self.timeout) => break line?,
                 }
-                line = process.line(&mut buf, self.timeout) => line?,
             };
             let (kind, rest) = line.split_once(' ').unwrap_or((line, ""));
             if draining {
@@ -656,6 +664,7 @@ impl Worker {
                         if !keep {
                             self.signal(process);
                             draining = true;
+                            timer.as_mut().reset(tokio::time::Instant::now() + grace);
                             break;
                         }
                     }
@@ -825,6 +834,50 @@ assert input() == 'QUIT'
             })
             .await
             .unwrap();
+        worker.stop().await;
+    }
+
+    #[tokio::test]
+    async fn early_stop_bounds_the_whole_drain_and_restarts_without_delta() {
+        let mut worker = fixture(
+            r#"
+import time
+print('CAPS delta_prompt\nREADY')
+cmd = input()
+assert cmd.startswith('GEN nospec ')
+if cmd.endswith(',2'):
+    print('T 9\nDONE 1')
+    assert input() == 'QUIT'
+else:
+    print('T 7,8')
+    for _ in range(6):
+        time.sleep(.08)
+        print('T 42')
+    print('DONE 8 100 10 1')
+"#,
+        )
+        .await;
+        worker.timeout = Duration::from_millis(250);
+        let mut prompt = [1; 65];
+        let token = CancellationToken::new();
+        let stats = worker
+            .generate(request(&prompt), &token, |id, _, _| ready(id != 8))
+            .await
+            .unwrap();
+        assert_eq!(stats.completion_tokens, 2);
+        assert_eq!(stats.native_tokens, None);
+        assert!(worker.previous.is_empty());
+        assert!(worker.process.is_none());
+        worker.timeout = Duration::from_secs(3);
+        prompt[64] = 2;
+        let next = worker
+            .generate(request(&prompt), &token, |id, _, _| {
+                assert_eq!(id, 9);
+                ready(true)
+            })
+            .await
+            .unwrap();
+        assert_eq!(next.completion_tokens, 1);
         worker.stop().await;
     }
 
