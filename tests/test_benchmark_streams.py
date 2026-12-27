@@ -1,4 +1,7 @@
-"""A benchmark must not count a broken stream as completed work."""
+"""A benchmark must not count a broken stream as completed work.
+
+Tarnik tests also cover observable deltas and partially timed completions.
+"""
 import io
 import json
 import unittest
@@ -59,7 +62,48 @@ class BenchmarkStreams(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'usage'):
                         self.run_client(module, [self.delta, self.final, '[DONE]'])
 
+    def test_token_usage_without_an_observable_delta_is_not_throughput(self):
+        role = {'choices': [{'delta': {'role': 'assistant', 'tool_calls': []}}]}
+        for n in (0, 1, 2):
+            usage = {'choices': [], 'usage': {'prompt_tokens': 3, 'completion_tokens': n}}
+            chunks = [role, self.final, usage, '[DONE]']
+            with self.subTest(tokens=n):
+                rec = self.run_client(standard, chunks)
+                self.assertEqual(rec['status'], 'failed')
+                self.assertIsNone(rec['ttft_s'])
+                self.assertIsNone(rec['first_answer_s'])
+                self.assertIsNone(rec['client_decode_tps'])
+            with self.subTest(tokens=n), self.assertRaisesRegex(ValueError, 'observable'):
+                self.run_client(long_tasks, chunks)
+
+    def test_tool_output_is_observable_without_text(self):
+        for empty in ([""], [{}], [{"index": 0, "function": {"arguments": ""}}]):
+            role = {"choices": [{"delta": {"tool_calls": empty}}]}
+            rec = self.run_client(standard, [role, self.final, self.usage, "[DONE]"])
+            self.assertEqual(rec["status"], "failed", empty)
+        call = {'index': 0, 'function': {'name': 'lookup', 'arguments': '{}'}}
+        final = {'choices': [{'delta': {'tool_calls': [call]}, 'finish_reason': 'tool_calls'}]}
+        rec = self.run_client(standard, [final, self.usage, '[DONE]'])
+        self.assertEqual(rec['status'], 'completed')
+        self.assertIsNotNone(rec['first_answer_s'])
+
+    def test_partial_engine_timing_is_not_a_full_request_rate(self):
+        timing = {'timing_complete': False, 'decode_tokens_per_second': 50.0,
+                  'timed_tokens': 3, 'untimed_tokens': 1, 'injected_tokens': 1}
+        usage = {'choices': [], 'usage': {'prompt_tokens': 3, 'completion_tokens': 5}}
+        rec = self.run_client(standard, [self.delta, dict(self.final, timings=timing), usage, '[DONE]'])
+        self.assertEqual(rec['status'], 'completed')
+        self.assertEqual(rec['server_timings'], timing)
+        self.assertIsNone(rec['engine_decode_tps'])
+        good = dict(self.final, timings={'decode_tokens_per_second': 50.0})
+        self.assertEqual(self.run_client(standard, [self.delta, good, usage, '[DONE]'])['engine_decode_tps'], 50.0)
+
     def test_long_tasks_grade_only_the_visible_answer(self):
         reasoning = {'choices': [{'delta': {'reasoning_content': 'discarded draft'}}]}
-        rec = self.run_client(long_tasks, [reasoning, self.delta, self.final, self.usage, '[DONE]'])
+        with patch.object(long_tasks, 'time') as clock:
+            clock.monotonic.side_effect = [100, 101, 109, 111]
+            rec = self.run_client(long_tasks, [reasoning, self.delta, self.final, self.usage, '[DONE]'])
         self.assertEqual(rec['_full_text'], 'answer')
+        self.assertEqual(rec['events'], [(9, 'answer')])
+        self.assertEqual(rec['ttft_s'], 1)
+        self.assertEqual(rec['decode_tps'], 0.1)

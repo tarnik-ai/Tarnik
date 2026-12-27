@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik times the first reasoning or answer delta and grades visible content only.
 """
 Serious Long-Task Apples-to-Apples Engineering Benchmark (qwen4_fast vs Strata v0.2.29).
 
@@ -960,6 +961,7 @@ def stream_chat_trace(
         req.add_header("Authorization", f"Bearer {api_key}")
 
     t0 = time.monotonic()
+    ttft = None
     events: List[Tuple[float, str]] = []
     usage: Dict[str, Any] = {}
     finish_reason: Optional[str] = None
@@ -971,15 +973,19 @@ def stream_chat_trace(
                 if ch.get("finish_reason"):
                     finish_reason = ch["finish_reason"]
                 d = ch.get("delta") or {}
-                # Only visible output may be graded as a submitted solution.
                 txt = d.get("content") or ""
-                if txt:
-                    events.append((round(time.monotonic() - t0, 5), txt))
+                if txt or d.get("reasoning_content") or d.get("reasoning"):
+                    now = time.monotonic() - t0
+                    if ttft is None:
+                        ttft = now
+                    if txt:  # Only visible output may be graded as a submitted solution.
+                        events.append((round(now, 5), txt))
     if "prompt_tokens" not in usage or "completion_tokens" not in usage:
         raise ValueError("Benchmark stream omitted token usage; throughput cannot be calculated")
-    t_end = round(time.monotonic() - t0, 5)
+    if ttft is None:
+        raise ValueError("Benchmark stream had no observable output for TTFT or throughput")
+    t_end = time.monotonic() - t0
     full_text = "".join(e[1] for e in events)
-    ttft = events[0][0] if events else t_end
     ptok = int(usage.get("prompt_tokens") or 0)
     ctok = int(usage.get("completion_tokens") or 0)
     dec_s = max(t_end - ttft, 1e-6)
@@ -990,8 +996,8 @@ def stream_chat_trace(
         "prompt_chars": len(prompt_text),
         "usage": usage,
         "finish_reason": finish_reason,
-        "ttft_s": ttft,
-        "t_end": t_end,
+        "ttft_s": round(ttft, 5),
+        "t_end": round(t_end, 5),
         "decode_tps": dec_tps,
         "prefill_tps": pp_tps,
         "gpu_mem_mib": get_gpu_mem_mib(),

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik excludes empty streams and partial engine timing from throughput summaries.
 """
 Open, zero-spoofing Apples-to-Apples runner for the frozen `standard-v1` benchmark corpus
 (SHA-256 verified against `MANIFEST.sha256` from Strata's benchmark protocol).
@@ -224,20 +225,17 @@ def run_spec(base_url: str, api_key: str, model_id: str, spec: Dict[str, Any], t
                             t_first = now
                         if t_answer is None:
                             t_answer = now
-                    tcs = delta.get("tool_calls")
-                    if isinstance(tcs, list):
-                        for tc in tcs:
-                            if not isinstance(tc, dict):
-                                continue
-                            idx = int(tc.get("index", len(tool_calls)))
-                            slot = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                            fn = tc.get("function") or {}
-                            if isinstance(tc.get("id"), str) and tc["id"]:
-                                slot["id"] += tc["id"]
-                            if isinstance(fn.get("name"), str) and fn["name"]:
-                                slot["name"] += fn["name"]
-                            if isinstance(fn.get("arguments"), str) and fn["arguments"]:
-                                slot["arguments"] += fn["arguments"]
+                    for tc in delta.get("tool_calls") or []:
+                        fn = tc["function"]  # iter_chat_stream validates the fragment.
+                        call_id = tc.get("id") if isinstance(tc.get("id"), str) else ""
+                        name, args = fn.get("name") or "", fn.get("arguments") or ""
+                        if not (call_id or name or args):
+                            continue
+                        idx = tc.get("index", 0)
+                        slot = tool_calls.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                        slot["id"] += call_id
+                        slot["name"] += name
+                        slot["arguments"] += args
                         if t_first is None:
                             t_first = now
                         if t_answer is None:
@@ -246,6 +244,8 @@ def run_spec(base_url: str, api_key: str, model_id: str, spec: Dict[str, Any], t
                         finish_reason = str(ch["finish_reason"])
         if "prompt_tokens" not in usage or "completion_tokens" not in usage:
             raise ValueError("Benchmark stream omitted token usage; throughput cannot be calculated")
+        if t_first is None:
+            raise ValueError("Benchmark stream had no observable output for TTFT or throughput")
     except Exception as exc:
         error = str(exc)
 
@@ -268,10 +268,11 @@ def run_spec(base_url: str, api_key: str, model_id: str, spec: Dict[str, Any], t
             eng_prompt_tps = float(timings["prefill_tokens_per_second"])
         elif timings.get("prompt_n") and timings.get("prompt_ms"):
             eng_prompt_tps = float(timings["prompt_n"]) / (float(timings["prompt_ms"]) / 1000.0)
-        if "decode_tokens_per_second" in timings:
-            eng_decode_tps = float(timings["decode_tokens_per_second"])
-        elif timings.get("predicted_per_second"):
-            eng_decode_tps = float(timings["predicted_per_second"])
+        if timings.get("timing_complete") is not False:
+            if "decode_tokens_per_second" in timings:
+                eng_decode_tps = float(timings["decode_tokens_per_second"])
+            elif timings.get("predicted_per_second"):
+                eng_decode_tps = float(timings["predicted_per_second"])
 
     if error:
         status = "failed"
@@ -295,11 +296,11 @@ def run_spec(base_url: str, api_key: str, model_id: str, spec: Dict[str, Any], t
         "error": error,
         "prompt_tokens": ptok,
         "completion_tokens": ctok,
-        "ttft_s": round(ttft_s, 4),
+        "ttft_s": round(ttft_s, 4) if t_first is not None else None,
         "first_answer_s": round(first_answer_s, 4) if first_answer_s is not None else None,
         "total_s": round(total_s, 4),
-        "client_prompt_tps": round(client_prompt_tps, 1),
-        "client_decode_tps": round(client_decode_tps, 2),
+        "client_prompt_tps": round(client_prompt_tps, 1) if status != "failed" else None,
+        "client_decode_tps": round(client_decode_tps, 2) if status != "failed" else None,
         "engine_prompt_tps": round(eng_prompt_tps, 1) if eng_prompt_tps is not None else None,
         "engine_decode_tps": round(eng_decode_tps, 2) if eng_decode_tps is not None else None,
         "server_timings": timings,
@@ -332,6 +333,9 @@ def main() -> None:
         for spec in [s for s in specs if s["phase"] == phase]:
             rec = run_spec(args.url, args.api_key, model_id, spec)
             records.append(rec)
+            if rec["status"] == "failed":
+                print(f"  [{phase:11s}] {spec['id']:16s} | failed: {rec['error']}", flush=True)
+                continue
             chk = ""
             if "check" in rec:
                 chk = f" | check={'PASS' if rec['check']['passed'] else 'FAIL(' + rec['check']['reason'] + ')'}"
