@@ -1,3 +1,4 @@
+# Tarnik modification: release loopback sockets after each fixture shuts down.
 """Regression tests for the 2026-12-21 cross-check trust-boundary fixes.
 
 Covers: tool-call nested/unbalanced markers and unparseable container args,
@@ -99,6 +100,7 @@ class HFRedirectTests(unittest.TestCase):
                 pass
 
         ts = http.server.HTTPServer(("127.0.0.1", 0), Target)
+        self.addCleanup(ts.server_close)
         tp = ts.server_address[1]
 
         class Redir(http.server.BaseHTTPRequestHandler):
@@ -111,6 +113,7 @@ class HFRedirectTests(unittest.TestCase):
                 pass
 
         rs = http.server.HTTPServer(("127.0.0.1", 0), Redir)
+        self.addCleanup(rs.server_close)
         rp = rs.server_address[1]
         threading.Thread(target=ts.serve_forever, daemon=True).start()
         threading.Thread(target=rs.serve_forever, daemon=True).start()
@@ -137,6 +140,7 @@ class HFRedirectTests(unittest.TestCase):
                 pass
 
         s = http.server.HTTPServer(("127.0.0.1", 0), H)
+        self.addCleanup(s.server_close)
         port = s.server_address[1]
         threading.Thread(target=s.serve_forever, daemon=True).start()
         try:

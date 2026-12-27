@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modification: close abandoned Q4B files before removing them.
 """
 One-time fast weight packer: converts HuggingFace safetensors
 (RadixArk/Qwen4-35B-A3B-NVFP4 + RadixArk/Qwen4-35B-A3B-Dflash2)
@@ -40,17 +41,21 @@ class Q4BWriter:
     def __init__(self, out_path: str):
         self.out_path = out_path
         self.entries = []
-        self._done = False
         # Write to a sibling temp file and publish atomically on finalize, so a
         # missing tensor / OOM / interrupt never truncates an existing model.
         d = os.path.dirname(os.path.abspath(out_path)) or "."
-        fd, self.tmp_path = tempfile.mkstemp(prefix=".q4b_", suffix=".tmp", dir=d)
-        self.f_out = os.fdopen(fd, "wb")
+        self.f_out = tempfile.NamedTemporaryFile(mode="wb", prefix=".q4b_", suffix=".tmp", dir=d, delete=False)
+        self.tmp_path = self.f_out.name
+        self._done = False
         self.f_out.write(b"\x00" * self.HEADER_RESERVE)
         self.cur_off = 0
 
     def __del__(self):
         if not getattr(self, "_done", True):
+            try:
+                self.f_out.close()
+            except OSError:
+                pass  # A failed flush must not prevent cleanup.
             try:
                 os.unlink(self.tmp_path)
             except OSError:

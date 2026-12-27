@@ -1,3 +1,4 @@
+# Tarnik modification: check the temporary file handle on failed publication.
 """Q4BWriter must publish atomically and never truncate an existing model.
 
 torch/safetensors are offline packing deps not present in the CI interpreter,
@@ -73,7 +74,9 @@ class Q4BWriterAtomicTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 w.finalize()
             self.assertEqual(Path(out).read_bytes(), b"ORIGINAL-MODEL-BYTES")
+            stream = w.f_out
             del w
+            self.assertTrue(stream.closed)
             self.assertFalse(any(name.startswith(".q4b_") for name in os.listdir(td)))
 
 
