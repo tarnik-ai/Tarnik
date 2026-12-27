@@ -77,7 +77,8 @@ class UpdateTests(unittest.TestCase):
         return fake_urlopen
 
     def run_update(self, routes, argv=(), env_extra=None):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("QWEN4_RELEASE_", "QWEN4_REPO_"))}
+        env = {k: v for k, v in os.environ.items()
+               if k != "QWEN4_DIR" and not k.startswith(("QWEN4_RELEASE_", "QWEN4_REPO_"))}
         if env_extra:
             env.update(env_extra)
         out, err = io.StringIO(), io.StringIO()
@@ -135,6 +136,23 @@ class UpdateTests(unittest.TestCase):
                     self.assertEqual(code, 1, output)
                     self.assertEqual(self.calls, [PINNED])
                     self.assertFalse(list(self.repo.iterdir()))
+
+    def test_shim_cannot_update_a_different_install_than_requested(self):
+        other = self.root / "other"
+        other.mkdir()
+        for action in ("--check", "--force"):
+            with self.subTest(action=action):
+                code, output = self.run_update(self.good_routes(LATEST), [action], {"QWEN4_DIR": str(other)})
+                self.assertEqual(code, 1, output)
+                self.assertIn("QWEN4_DIR", output)
+                self.assertIn(str(self.repo), output)
+                self.assertFalse(self.calls)
+                self.assertFalse(list(self.repo.iterdir()))
+                self.assertFalse(list(other.iterdir()))
+        code, output = self.run_update(self.good_routes(LATEST), ["--check"], {"QWEN4_DIR": str(other / ".." / "repo")})
+        self.assertIsNone(code, output)
+        self.assertIn(str(self.repo), output)
+        self.assertEqual(self.calls, [LATEST])
 
     def test_stale_repo_cannot_change_default_and_explicit_repo_overrides_it(self):
         self.state_file.write_text('{"binary_release_repo":"old/fork"}')

@@ -25,7 +25,9 @@ The local Linux builds used the host toolkits. The release workflow's container 
 
 ## Install a published candidate
 
-Keep the working install intact and use a separate directory for the trial. The scripts can download model weights and start a server. Review the selected track, storage space and license first. The user cache and CLI launcher are shared across installations.
+Keep the working install intact. Use a separate directory and preferably a separate user for the trial. The scripts can download model weights and start a server. Review the selected track, storage space and license first. Installations under the same user share the cache, daemon state and CLI launcher.
+
+Use the tagged checkout below for a trial. The website's one-line commands fetch installers from `main`, which can differ from the candidate. Start in a fresh shell without repository or API overrides. Verify the checkout SHA against the frozen source **before** launching the installer.
 
 Linux or Apple Silicon, from a new parent directory:
 
@@ -33,8 +35,7 @@ Linux or Apple Silicon, from a new parent directory:
 export QWEN4_RELEASE_TAG=v0.5.0-rc.1
 git clone --depth 1 --branch "$QWEN4_RELEASE_TAG" https://github.com/tarnik-ai/Tarnik.git Tarnik-rc
 cd Tarnik-rc
-git rev-parse HEAD
-bash deploy.sh --serve
+test "$(git rev-parse HEAD)" = 868934fac2aa5d3b82f55d4181b978b12d5805a3 && bash deploy.sh --serve
 ```
 
 Windows x86-64, in PowerShell:
@@ -44,7 +45,7 @@ $env:QWEN4_RELEASE_TAG = "v0.5.0-rc.1"
 git clone --depth 1 --branch $env:QWEN4_RELEASE_TAG https://github.com/tarnik-ai/Tarnik.git Tarnik-rc
 Set-Location Tarnik-rc
 $env:QWEN4_DIR = (Get-Location).Path
-git rev-parse HEAD
+if ((git rev-parse HEAD) -ne '868934fac2aa5d3b82f55d4181b978b12d5805a3') { throw 'Unexpected checkout' }
 .\deploy.ps1
 ```
 
@@ -60,9 +61,17 @@ Check `GET /version`, `GET /api/version`, `GET /health` and the [chat example](.
 
 ## Upgrade and rollback
 
-With the exact tag set in the environment, run `qwen4 update --check` first. Use `qwen4 update` for a compatible binary-only update. Keep the matching launchers. Without the variable the updater follows stable releases, which may not exist yet.
+The `qwen4` command stores the absolute paths of the interpreter and launcher. Changing directories or setting `QWEN4_DIR` leaves those paths unchanged. Run the following from the **target checkout** with its original Python environment active. Use `python` on Windows. Set `QWEN4_DIR` to this directory if you previously set it for another checkout. Set `QWEN4_RELEASE_TAG` to the matching published tag. Without a pin the updater follows stable releases, which may not exist yet.
 
-For rollback, stop only the trial instance you own, switch to the previous checkout and restart with its original command. For a previous published version, set `QWEN4_RELEASE_TAG` to that tag in the matching checkout and run `qwen4 update --force`. If offline, restore **all** files listed by the updater from their `.prev` copies as a set, including Windows DLLs, before restarting. Manual file restoration leaves the recorded update tag unchanged. Verify `--version` and reapply the intended tag with `--force` when online. Keep the shared model cache.
+```sh
+python3 tools/scaffold.py update --check
+```
+
+For a compatible binary-only update, confirm the reported target and run `python3 tools/scaffold.py update`. Keep the matching launchers.
+
+For rollback, stop only the trial instance you own. Return to the previous checkout and reuse its original binaries. To reinstall a previous published version, pin its tag in that checkout, repeat the check above and run `python3 tools/scaffold.py update --force`. Reinstalling the trial tag restores the same version. A fresh first install may have no previous files or published release.
+
+If offline, restore **all** files listed by the updater from their matching `.prev` copies as a set, including Windows DLLs. Manual restoration leaves the recorded update tag unchanged. Verify the target engine with `--version` and reapply the intended tag with `--force` when online. If the trial replaced your CLI launcher, run `python3 tools/scaffold.py --install-shim` from the restored checkout using its interpreter. Restart with the original command. Keep the shared model cache.
 
 ## Acceptance gates
 
