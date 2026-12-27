@@ -73,8 +73,9 @@ class BenchmarkStreams(unittest.TestCase):
                 self.assertIsNone(rec['ttft_s'])
                 self.assertIsNone(rec['first_answer_s'])
                 self.assertIsNone(rec['client_decode_tps'])
-            with self.subTest(tokens=n), self.assertRaisesRegex(ValueError, 'observable'):
-                self.run_client(long_tasks, chunks)
+            for module in (strata, long_tasks):
+                with self.subTest(tokens=n, module=module.__name__), self.assertRaisesRegex(ValueError, 'observable'):
+                    self.run_client(module, chunks)
 
     def test_tool_output_is_observable_without_text(self):
         for empty in ([""], [{}], [{"index": 0, "function": {"arguments": ""}}]):

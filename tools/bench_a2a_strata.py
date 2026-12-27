@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
 Strict Apples-to-Apples OpenAI-API Benchmark Harness (qwen4_fast vs Strata vs llama.cpp).
+Tarnik requires an observable delta even on a zero- or one-token completion.
 
 Measures identical OpenAI `/v1/chat/completions` streaming requests on identical hardware
 and identical quantization weights across 16 deterministic prompts covering every workload:
@@ -445,18 +446,13 @@ def run_one_request(
         raise ValueError("Benchmark stream omitted token usage; throughput cannot be calculated")
     t_end = time.perf_counter()
     if t_first is None:
-        t_first = t_end
+        raise ValueError("Benchmark stream had no observable output for TTFT or throughput")
 
     ttft_s = t_first - t_start
     total_s = t_end - t_start
     gen_s = max(t_end - t_first, 1e-6)
     prompt_tokens = int(usage.get("prompt_tokens") or 0)
     completion_tokens = int(usage.get("completion_tokens") or 0)
-    # A receipt that claims completion tokens but streamed no observable content
-    # cannot yield a real throughput: gen_s would collapse to the 1e-6 floor and
-    # report absurd tok/s. Reject it instead of fabricating a speed.
-    if completion_tokens > 1 and streamed_chunks == 0:
-        raise ValueError("Benchmark receipt claims completion tokens but streamed no content; throughput is not observable")
     decode_tps = (max(completion_tokens - 1, 1) / gen_s) if completion_tokens > 1 else 0.0
     e2e_tps = (completion_tokens / max(total_s, 1e-6)) if completion_tokens > 0 else 0.0
     prefill_tps = (prompt_tokens / max(ttft_s, 1e-6)) if prompt_tokens > 0 else 0.0

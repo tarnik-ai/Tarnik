@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Tarnik reports usage and forced thinking closure tokens separately.
 # Run with Bash, jq and .venv against an idle Swift service on localhost:8080.
 # A/B replay greedy/sample. C/D/E compare unlimited/default/2048 thinking
 # on the same long prompts. Use fresh nonces when no previous receipts exist.
@@ -45,7 +46,8 @@ for ((i=0; i<${#groups}; i++)); do
         ' > "$out/$group.log"
         grep -E 'think_budget_hit|reused=[1-9]' "$out/$group.log" || true
     fi
-    jq -r '"id\tgenerated_tokens\treasoning_chars\tanswer_chars\tfinish\tseconds",
-        (.results[] | [.id,.completion_tokens,.reasoning_chars,.content_chars,.finish_reason,.total_s] | @tsv)' "$out/$group.json"
+    jq -r '"id\tcompletion_tokens\tinjected_tokens\treasoning_chars\tanswer_chars\tfinish\tseconds",
+        (.results[] | [.id,.completion_tokens,.server_timings.injected_tokens,
+                       .reasoning_chars,.content_chars,.finish_reason,.total_s] | @tsv)' "$out/$group.json"
 done
 echo "Report: $out/report.txt"
