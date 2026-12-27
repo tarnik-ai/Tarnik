@@ -2192,6 +2192,13 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     ap.add_argument("--force", action="store_true", help="Re-download and install even if recorded release tag matches")
     args = ap.parse_args(argv)
 
+    # The per-user shim is bound to one checkout, even after changing directory.
+    install_dir = os.environ.get("QWEN4_DIR")
+    if install_dir and Path(os.path.expanduser(install_dir)).resolve() != repo_root.resolve():
+        print(f"ERROR: This launcher updates {repo_root}, but QWEN4_DIR selects {install_dir}. "
+              "Run tools/scaffold.py update in the intended checkout with its Python interpreter.", file=sys.stderr)
+        sys.exit(1)
+
     asset_name = _platform_release_asset_name()
     owner, name = RELEASE_REPO.split("/")
     release_repo = f"{os.environ.get('QWEN4_REPO_OWNER') or owner}/{os.environ.get('QWEN4_REPO_NAME') or name}"
@@ -2243,6 +2250,7 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     )
 
     print("=== Tarnik Update ===", flush=True)
+    print(f"  Install path    : {repo_root}", flush=True)
     print(f"  Current version : {current_tag or 'untracked (local build or pre-v0.3.0)'}", flush=True)
     print(f"  Target release  : {latest_tag}" + (f" ({published_at})" if published_at else ""), flush=True)
     print(f"  Release URL     : {html_url}", flush=True)
@@ -2264,7 +2272,8 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
         if up_to_date:
             print(f"  Status          : ✓ Up to date ({latest_tag}).", flush=True)
         else:
-            print(f"  Status          : ↑ Update available ({current_tag or 'untracked'} -> {latest_tag}). Run: {_qwen4_hint()} update", flush=True)
+            print(f"  Status          : ↑ Update available ({current_tag or 'untracked'} -> {latest_tag}). "
+                  "Repeat this command without --check to install.", flush=True)
         return
 
     if up_to_date and not args.force:
@@ -2392,7 +2401,8 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
         print(f"    - {p}{cap}", flush=True)
     if backed_up:
         cli = _qwen4_hint()
-        print(f"  For a tracked rollback, set QWEN4_RELEASE_TAG to the previous tag and run {cli} update --force.", flush=True)
+        print("  For a tracked rollback, select the previous checkout and QWEN4_RELEASE_TAG, "
+              "then run tools/scaffold.py update --force with its Python interpreter.", flush=True)
         print(f"  Emergency offline restore after {cli} stop (use --force on the next update):", flush=True)
         for prev_bak, dest in backed_up:
             if os.name == "nt":
