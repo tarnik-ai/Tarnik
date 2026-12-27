@@ -1,5 +1,5 @@
 //! Packed matrices in the two Qwen4 v3 overrides.
-use super::{accumulate, halves, invalid, rotate, BTreeMap, Header, Read, Result, Seek, SeekFrom};
+use super::{halves, invalid, rotate, BTreeMap, Header, Read, Result, Seek, SeekFrom};
 use crate::{unique_map, Codebook, Encoding};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -159,19 +159,18 @@ impl Table {
             return self.trellis(file, x, suh, encoding, down);
         }
         let width = x.len();
-        let mut output = Vec::with_capacity(rows);
+        let mut output = vec![0.; rows];
         let mut buf = vec![0; BLOCK * (width + width / 32 * 2)];
-        for n in 0..rows / BLOCK {
+        for (n, part) in output.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
             self.block(file, n, &mut buf)?;
             let (codes, raw) = buf.split_at(BLOCK * width);
             let scales = halves(raw)?;
             if codes.contains(&128) || scales.iter().any(|&s| s < 0.) {
                 return Err(invalid("invalid INT8 code or scale"));
             }
-            for (row, s) in codes
-                .chunks_exact(width)
-                .zip(scales.chunks_exact(width / 32))
-            {
+            super::rows(part, |(i, out)| {
+                let row = &codes[i * width..(i + 1) * width];
+                let s = &scales[i * (width / 32)..];
                 let y = row
                     .iter()
                     .zip(x)
@@ -181,8 +180,9 @@ impl Table {
                 if !y.is_finite() {
                     return Err(invalid("nonfinite Qwen4 projection"));
                 }
-                output.push(y);
-            }
+                *out = y;
+                Ok(())
+            })?;
         }
         Ok(output)
     }
@@ -212,12 +212,12 @@ impl Table {
         } else {
             (&output, &input)
         };
-        let mut bytes = vec![0; other.len() / 2 * BLOCK / 256 * encoding.tile_bytes()];
         file.seek(SeekFrom::Start(self.codes))?;
-        for (u, sum) in self.checksums.as_chunks::<8>().0.iter().enumerate() {
-            file.read_exact(&mut bytes)?;
+        super::trellis(encoding, down, &x, &mut y, |u, bytes| {
+            let sum = &self.checksums.as_chunks::<8>().0[u];
+            file.read_exact(bytes)?;
             let mut hash = Xxh64::new(0);
-            hash.update(&bytes);
+            hash.update(bytes);
             hash.update(&own[u * BLOCK * 2..(u + 1) * BLOCK * 2]);
             hash.update(other);
             if hash.digest().to_le_bytes() != *sum {
@@ -225,8 +225,8 @@ impl Table {
                     "Qwen4 trellis checksum mismatch at block {u}"
                 )));
             }
-            accumulate(encoding, &bytes, u, down, &x, &mut y)?;
-        }
+            Ok(())
+        })?;
         rotate(&mut y);
         for (v, scale) in y.iter_mut().zip(halves(&output)?) {
             *v *= scale;

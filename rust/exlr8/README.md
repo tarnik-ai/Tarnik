@@ -8,7 +8,7 @@ weights or upstream implementations are included.
 
 * `Manifest::parse` validates the expert subset of v4 JSON releases with `uniform`, `per_projection` or `per_expert` mixing. It accepts scalar widths and flat arrays of one width per expert. Gate, up and down are selected independently, including nonconsecutive layer IDs and a separate shared hidden dimension.
 * `Encoding::new(book, twice_k)` uses integer half-bit units. For example, K1.5 is 3. It supports `mul1-f16` at integer K1 through K6 and `pmul1x-f16` at half steps from K0.5 through K6. `decode_tile` returns an unrotated 16 × 16 f32 tile in input-by-output order.
-* `Shard::open` checks the header and declared tensor extents for `exlr8-v4`. Width files require a 64 KiB header. An `exlr8-trellis-v4` index may use a shorter header with contiguous side data. `Matrix::matvec` reads the selected metadata rows and a single 128-channel compressed unit at a time. It checks the projection, codebook suffix and declared multipliers, absolute offsets, lengths and per-unit XXH64, then applies both diagonal scales and both normalized 128-point Hadamard transforms. The caller's output changes only after a successful multiply.
+* `Shard::open` checks the header and declared tensor extents for `exlr8-v4`. Width files require a 64 KiB header. An `exlr8-trellis-v4` index may use a shorter header with contiguous side data. By default, `Matrix::matvec` reads the selected metadata rows and a single 128-channel compressed unit at a time. It checks the projection, codebook suffix and declared multipliers, absolute offsets, lengths and per-unit XXH64, then applies both diagonal scales and both normalized 128-point Hadamard transforms. The caller's output changes only after a successful multiply.
 
 Use `manifest.matrix(layer, Expert::Routed(id), Projection::Up)?` or select `Expert::Shared`. Its `encoding().tag()` identifies the required width shard. Pass the two opened shards, an input slice and a mutable output slice to `matrix.matvec`. Their lengths must match `matrix.shape()`. Supply files from one verified release. The reader compares a shard's set ID when present. Per-unit checksums do not authenticate a release or cover all metadata.
 
@@ -18,6 +18,29 @@ Use `manifest.matrix(layer, Expert::Routed(id), Projection::Up)?` or select `Exp
 padding and discards all output on a checksum or range error. Keep buffers
 alive until any asynchronous copy and kernel finish. The streaming CPU
 multiply uses the same validation and does not allocate a packed projection.
+
+## Optional CPU parallelism
+
+From this crate, build a second binary to compare against the default
+single-threaded math on the same files and token IDs.
+
+```sh
+cargo build --release --locked --features parallel --target-dir ../target/parallel \
+  --example qwen4_text --example nano_text
+printf '[17,29]' | RAYON_NUM_THREADS=4 ../target/parallel/release/examples/qwen4_text \
+  "$MODEL" --profile v3-32g --logits-out parallel.f32
+```
+
+The optional feature splits dense rows and 128-channel trellis outputs among
+Rayon workers. Reads and checksums stay on the calling thread. Each output
+keeps the original input order. Compare the complete logit files with `cmp`.
+The Rust expert operator reports `rust-cpu-parallel` with this feature.
+The native expert option still selects its own operator.
+
+The default reads one trellis unit at a time. Parallel builds batch up to
+2 MiB of trellis codes or 1 MiB of floating-point rows per projection, with
+a minimum of one unit or row. Choose the thread count for the local machine.
+More threads can increase total CPU time and memory traffic.
 
 ## Reproduction
 

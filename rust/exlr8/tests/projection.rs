@@ -394,7 +394,14 @@ fn streamed_matches_dense_with_distinct_signs_scales_and_multiple_units() {
         (Up, true, false),
         (Down, true, true),
     ] {
-        let fixture = fixture(p, shared, padded, 384, 256);
+        // A 1536 x 2048 K6 projection crosses the parallel buffer boundary
+        // with two final units after the first fourteen.
+        let (h, i) = if shared && cfg!(feature = "parallel") {
+            (1536, 2048)
+        } else {
+            (384, 256)
+        };
+        let fixture = fixture(p, shared, padded, h, i);
         let matrix = fixture.manifest.matrix(5, fixture.expert, p).unwrap();
         let reference = dense(matrix, p == Down, shared);
         let mut output = vec![0.; reference.len()];

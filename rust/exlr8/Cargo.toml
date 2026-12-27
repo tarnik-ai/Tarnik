@@ -8,11 +8,13 @@ description = "CPU reference for selected EXLR8 v4 expert projections"
 
 [features]
 native-projection = ["dep:cc"]
+parallel = ["dep:rayon"]
 
 [build-dependencies]
 cc = { version = "1", optional = true }
 
 [dependencies]
+rayon = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tarnik-hostio = { path = "../hostio" }

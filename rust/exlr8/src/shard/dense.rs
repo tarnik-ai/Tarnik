@@ -182,13 +182,19 @@ impl<R: Read + Seek> DenseShard<R> {
         }
         let (size, _) = self.seek_rows(name, &[rows, x.len()], &(0..rows))?;
         let stride = x.len() * size;
-        let batch = (128 * 1024 / stride).clamp(1, rows);
+        let budget = if cfg!(feature = "parallel") {
+            1024 * 1024
+        } else {
+            128 * 1024
+        };
+        let batch = (budget / stride).clamp(1, rows);
         let mut buffer = vec![0; batch * stride];
         let mut y = vec![0.; rows];
         for part in y.chunks_mut(batch) {
             let bytes = &mut buffer[..part.len() * stride];
             self.source.read_exact(bytes)?;
-            for (out, row) in part.iter_mut().zip(bytes.chunks_exact(stride)) {
+            super::rows(part, |(i, out)| {
+                let row = &bytes[i * stride..(i + 1) * stride];
                 let mut acc = initial;
                 let mut add = |v: f32, w: f32| -> Result<()> {
                     if !w.is_finite() {
@@ -210,7 +216,8 @@ impl<R: Read + Seek> DenseShard<R> {
                 if !out.is_finite() {
                     return Err(invalid(format!("nonfinite projection from {name}")));
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(y)
     }

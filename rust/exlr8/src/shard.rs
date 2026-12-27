@@ -283,21 +283,72 @@ fn rotate(vector: &mut [f32]) {
     }
 }
 
-// EXLR8 dense and expert trellis entries share the same 128-channel tile order.
-fn accumulate(
+// Each output has exactly one writer. Keep the input reduction order unchanged.
+fn rows<T: Send>(
+    part: &mut [T],
+    project: impl Fn((usize, &mut T)) -> Result<()> + Send + Sync,
+) -> Result<()> {
+    #[cfg(feature = "parallel")]
+    {
+        use rayon::prelude::*;
+        part.par_iter_mut().enumerate().try_for_each(project)
+    }
+    #[cfg(not(feature = "parallel"))]
+    part.iter_mut().enumerate().try_for_each(project)
+}
+
+// Trellis projections have one 128-channel segment on the sharded side of
+// each unit. Bound buffering even on the vocabulary head.
+fn trellis(
     encoding: Encoding,
-    bytes: &[u8],
-    u: usize,
     down: bool,
     x: &[f32],
     y: &mut [f32],
+    mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
 ) -> Result<()> {
+    let x = x.as_chunks::<128>().0;
+    let y = y.as_chunks_mut::<128>().0;
+    let (units, width) = if down {
+        (x.len(), y.len())
+    } else {
+        (y.len(), x.len())
+    };
+    let block = 64 * encoding.tile_bytes();
+    let stride = width * block;
+    let batch = if cfg!(feature = "parallel") {
+        (2 * 1024 * 1024 / stride).clamp(1, units)
+    } else {
+        1
+    };
+    let mut bytes = vec![0; batch * stride];
+    for base in (0..units).step_by(batch) {
+        let n = batch.min(units - base);
+        let buf = &mut bytes[..n * stride];
+        for (i, unit) in buf.chunks_exact_mut(stride).enumerate() {
+            read(base + i, unit)?;
+        }
+        // Units partition inputs for down and outputs for gate/up.
+        let (inputs, outputs, input_stride, output_stride) = if down {
+            (&x[base..base + n], &mut y[..], stride, block)
+        } else {
+            (x, &mut y[base..base + n], block, stride)
+        };
+        rows(outputs, |(i, out)| {
+            for (j, input) in inputs.iter().enumerate() {
+                let start = i * output_stride + j * input_stride;
+                accumulate(encoding, &buf[start..start + block], input, out)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn accumulate(encoding: Encoding, bytes: &[u8], x: &[f32; 128], y: &mut [f32; 128]) -> Result<()> {
     for (t, raw) in bytes.chunks_exact(encoding.tile_bytes()).enumerate() {
         let tile = encoding.decode_tile(raw)?;
-        let (b, r, c) = (t / 64, t / 8 % 8, t % 8);
-        let (a, z) = if down { (u, b) } else { (b, u) };
-        let src = 128 * a + 16 * r;
-        let dst = 128 * z + 16 * c;
+        let src = 16 * (t / 8);
+        let dst = 16 * (t % 8);
         for (v, row) in x[src..src + 16].iter().zip(tile.as_chunks::<16>().0) {
             for (out, weight) in y[dst..dst + 16].iter_mut().zip(row) {
                 *out += v * weight;
@@ -522,8 +573,8 @@ impl Matrix<'_> {
         })
     }
 
-    /// Compute x W. The default streams one compressed unit at a time. A
-    /// custom projector gets one checked matrix. On error output is unchanged.
+    /// Compute x W in verified units, batched for parallel CPU projection.
+    /// A custom projector gets one checked matrix. On error output is unchanged.
     pub fn matvec<I: Read + Seek, C: Read + Seek>(
         &self,
         index: &mut Shard<I>,
@@ -555,11 +606,9 @@ impl Matrix<'_> {
         rotate(&mut x);
         let down = self.projection == Projection::Down;
         let mut y = vec![0.; output.len()];
-        let mut bytes = vec![0; self.unit_bytes()];
-        for u in 0..self.intermediate / 128 {
-            data.read_unit(codes, u, &mut bytes)?;
-            accumulate(self.encoding, &bytes, u, down, &x, &mut y)?;
-        }
+        trellis(self.encoding, down, &x, &mut y, |u, unit| {
+            data.read_unit(codes, u, unit)
+        })?;
         rotate(&mut y);
         for (v, scale) in y.iter_mut().zip(data.output_scale) {
             *v *= scale;

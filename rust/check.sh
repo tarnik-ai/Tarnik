@@ -20,6 +20,7 @@ export TARNIK_SAMPLE_WORKER="$fixture/sampler"
     cargo fmt --all --check
     cargo clippy --locked --workspace --all-targets -- -D warnings
     cargo test --locked --workspace --all-targets
+    RAYON_NUM_THREADS=4 cargo test --locked -p tarnik-exlr8 --features parallel --all-targets
     filters=()
     if [[ -z ${TARNIK_TOKENIZER_DIR:-} ]]; then
         echo 'SKIP real tokenizer and media checks (set TARNIK_TOKENIZER_DIR)'

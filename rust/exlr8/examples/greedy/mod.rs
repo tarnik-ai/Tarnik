@@ -90,7 +90,11 @@ impl Decode {
         if self.native_projection {
             return env!("TARNIK_EXLR8_OPERATOR");
         }
-        "rust-cpu"
+        if cfg!(feature = "parallel") {
+            "rust-cpu-parallel"
+        } else {
+            "rust-cpu"
+        }
     }
 
     pub fn run(
