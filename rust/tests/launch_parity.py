@@ -66,6 +66,30 @@ esac
                     checked += 1
         print(f"{checked} launch previews matched")
         env.update(CUDA_VISIBLE_DEVICES="")
+        # Capacity errors should precede model I/O, including with header validation.
+        with patch.dict(os.environ, env, clear=True):
+            for flag, value in (("--kv-resident", "2"), ("--kv-resident", "68"),
+                                ("--prefix-cache-slots", "33"), ("--prefix-cache-slots", "-2"),
+                                ("--max-seq", "0"), ("--max-seq", "2147483648")):
+                flags = args + ["--track", "iq3_xxs", "--kv", "int8", flag, value]
+                if flag == "--kv-resident":
+                    flags += ["--max-seq", "65"]
+                result = subprocess.run([binary, *flags, "--validate-models"], cwd=root,
+                                        capture_output=True, text=True, timeout=10)
+                assert result.returncode and not result.stdout and flag in result.stderr, result
+                with contextlib.redirect_stderr(io.StringIO()):
+                    try:
+                        reference(root, flags)
+                    except SystemExit as e:
+                        assert e.code == 2
+                    else:
+                        raise AssertionError(flags)
+            for track, slots in (("ud_iq4_xs", "32"), ("nvfp4", "33")):
+                flags = args + ["--track", track, "--prefix-cache-slots", slots]
+                if track != "nvfp4":
+                    flags += ["--kv", "int8", "--max-seq", "65", "--kv-resident", "64"]
+                preview = json.loads(subprocess.check_output([binary, *flags], cwd=root, timeout=10))
+                assert preview == reference(root, flags) and preview["prefix_cache_slots"] == int(slots)
         for track in ("iq3_xxs", "nvfp4"):
             result = subprocess.run([binary, *args, "--validate-models", "--track", track],
                                     env=env, cwd=root, capture_output=True, text=True, timeout=10)

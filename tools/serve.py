@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
-Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ settings and background Windows processes.
+Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ settings,
+worker capacity checks and background Windows processes.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -616,6 +617,8 @@ def build_default_engine_cmd(
     vram_reserve_mb: Optional[int] = None,
 ) -> Tuple[List[str], str]:
     """Auto-detect binary, weights, KV precision, and 12 GB / 16 GB expert profile."""
+    if max_seq is not None and not CONTEXT_MARGIN_TOKENS < max_seq <= 2**31 - 1:
+        raise ValueError("--max-seq must be between 17 and 2147483647")
     iq_model_path: Optional[Path] = validate_iq_model(iq_model, track) if iq_model is not None else None
     iq_only = pf_chunk is not None or vram_reserve_mb is not None
     if iq_model_path is None and (sys.platform == "darwin" or track == "metal"):
@@ -722,7 +725,8 @@ def build_default_engine_cmd(
     else:
         kv = "int8"
 
-    # --kv-resident is IQ-only; range vs --max-seq is native-validated.
+    if kv_resident is not None and (not 0 <= kv_resident <= seq or kv_resident % 4):
+        raise ValueError(f"--kv-resident expects a multiple of 4 between 0 and --max-seq={seq}")
     if kv_resident and kv != "int8":
         raise ValueError(f"--kv-resident requires INT8 KV (pass --kv int8; resolved kv={kv})")
 
@@ -4962,7 +4966,7 @@ def _main(cleanup: ExitStack) -> None:
     ap.add_argument("--thinking-answer-reserve", type=int, default=512, help="Tokens reserved for the visible final answer when thinking is active without an explicit thinking_budget (prevents empty answers under tight max_tokens; 0 = off, default: 512)")
     ap.add_argument("--thinking-budget-note", default=DEFAULT_THINK_BUDGET_NOTE, help="Sentence written at the end of thinking that the budget cuts short ('' = none)")
     ap.add_argument("--no-thinking-loop-guard", action="store_true", help="Disable automatic detection/closure of degenerate repeating loops inside <think>")
-    ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off)")
+    ap.add_argument("--prefix-cache-slots", type=int, default=-1, help="Hybrid prefix-cache checkpoint slots in pinned RAM (~72 MiB/slot; default: -1 = auto 4 slots when engine supports it, 0 = off, up to 32 on CUDA IQ)")
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     ap.add_argument("--kv-stream", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--kv-stream-slots", type=int, default=None, help=argparse.SUPPRESS)
@@ -4977,6 +4981,8 @@ def _main(cleanup: ExitStack) -> None:
     args = ap.parse_args()
     if args.json and not args.dry_run:
         ap.error("--json requires --dry-run")
+    if not args.engine_cmd and not -1 <= args.prefix_cache_slots <= 2**31 - 1:
+        ap.error("--prefix-cache-slots expects -1 for auto or a nonnegative signed 32-bit integer")
     # The native IQ worker also adds 256 MiB to this signed int for a diagnostic.
     if args.vram_reserve_mb is not None and not 0 <= args.vram_reserve_mb <= 2**31 - 257:
         ap.error("--vram-reserve-mb must be a nonnegative integer at most 2147483391")
@@ -5102,6 +5108,8 @@ def _main(cleanup: ExitStack) -> None:
             )
         except (ValueError, FileNotFoundError) as e:
             ap.error(str(e))
+        if Path(cmd[0]).name in ("qwen4_fast_iq", "qwen4_fast_iq.exe") and args.prefix_cache_slots > 32:
+            ap.error("--prefix-cache-slots accepts at most 32 on CUDA IQ")
 
     eff_max_seq = 65536
     if "--max-seq" in cmd:

@@ -79,6 +79,7 @@ pub struct Args {
     pub pf_chunk: Option<String>,
     #[arg(long,value_parser=clap::value_parser!(u32).range(..=2147483391))]
     pub vram_reserve_mb: Option<u32>,
+    /// Prefix cache slots (-1 for auto, 0 for off, up to 32 on CUDA IQ)
     #[arg(long,default_value_t=-1,allow_hyphen_values=true)]
     pub prefix_cache_slots: i32,
     #[arg(long,default_value="hybrid",default_value_if("mistral_nano","true","nospec"),value_parser=["hybrid","dflash2","nospec"])]
@@ -297,6 +298,11 @@ impl Args {
             }
             argv
         } else {
+            if self.prefix_cache_slots < -1 {
+                return Err(
+                    "--prefix-cache-slots expects -1 for auto or a nonnegative integer".into(),
+                );
+            }
             let ud = models.join("ud_iq4_xs/qwen4_ud_iq4xs.q4iq");
             let folder = models.join("iq3_xxs");
             let base = folder.join("qwen4_iq.q4iq");
@@ -426,7 +432,15 @@ impl Args {
             ]);
             if !black {
                 if !metal {
+                    if self.prefix_cache_slots > 32 {
+                        return Err("--prefix-cache-slots accepts at most 32 on CUDA IQ".into());
+                    }
                     if let Some(n) = self.kv_resident {
+                        if n > seq || n % 4 != 0 {
+                            return Err(format!(
+                                "--kv-resident expects a multiple of 4 between 0 and --max-seq={seq}"
+                            ));
+                        }
                         cmd.extend(["--kv-resident".into(), n.to_string()]);
                     }
                     if let Some(n) = &self.pf_chunk {
