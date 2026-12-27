@@ -190,6 +190,7 @@ impl Process {
 pub struct Worker {
     cmd: Vec<String>,
     device: Option<String>,
+    mistral_nano: bool,
     process: Option<Process>,
     caps: String,
     previous: Vec<u32>,
@@ -204,13 +205,14 @@ impl Worker {
     }
 
     pub async fn spawn_on(cmd: Vec<String>, device: Option<String>) -> Result<Self, EngineError> {
-        Self::spawn_until(cmd, device, std::future::pending()).await
+        Self::spawn_until(cmd, device, false, std::future::pending()).await
     }
 
     /// Stop and reap the child if shutdown is requested before READY.
     pub async fn spawn_until(
         cmd: Vec<String>,
         device: Option<String>,
+        mistral_nano: bool,
         shutdown: impl Future<Output = ()>,
     ) -> Result<Self, EngineError> {
         if cmd.first().is_none_or(String::is_empty) {
@@ -228,6 +230,7 @@ impl Worker {
         let mut worker = Self {
             cmd,
             device,
+            mistral_nano,
             process: None,
             timeout,
             request_id: 0,
@@ -295,6 +298,19 @@ impl Worker {
             buf.clear();
             let line = process.line(&mut buf, self.timeout).await?;
             if line == "READY" {
+                // Only our EXLR8 workers identify their tokenizer in the version banner.
+                if let Some((_, model)) = self
+                    .version
+                    .strip_prefix("tarnik-exlr8 ")
+                    .and_then(|v| v.split_once(' '))
+                {
+                    if self.mistral_nano && model.starts_with("Qwen4 ") {
+                        return Err(Server("remove --mistral-nano for a Qwen4 worker".into()));
+                    }
+                    if !self.mistral_nano && model.starts_with("Mistral 5 Nano ") {
+                        return Err(Server("use --mistral-nano and the matching Tekken tokenizer for a Mistral 5 Nano worker".into()));
+                    }
+                }
                 return Ok(());
             }
             if let Some(version) = line.strip_prefix("version:") {
@@ -679,6 +695,21 @@ mod tests {
         .unwrap();
         worker.timeout = Duration::from_secs(3);
         worker
+    }
+
+    #[tokio::test]
+    async fn exlr8_worker_must_match_the_selected_tokenizer() {
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        for (name, nano) in [("Qwen4 v3-32g", false), ("Mistral 5 Nano k1p5", true)] {
+            let script =
+                format!("print('version: tarnik-exlr8 0.1.0 {name} CPU\\nREADY'); input()");
+            let cmd: Vec<_> = [python, "-I", "-S", "-u", "-c", &script]
+                .map(str::to_owned)
+                .into();
+            let start = |mode| Worker::spawn_until(cmd.clone(), None, mode, std::future::pending());
+            assert!(matches!(start(!nano).await, Err(Server(e)) if e.contains("--mistral-nano")));
+            start(nano).await.unwrap().stop().await;
+        }
     }
 
     #[tokio::test]

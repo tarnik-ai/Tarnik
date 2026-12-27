@@ -674,11 +674,12 @@ async fn serve(args: Args) -> Result<(), String> {
     };
     let cmd = std::mem::take(&mut launch.argv);
     let mut stop = Box::pin(signal());
-    let worker = match Worker::spawn_until(cmd, launch.device.clone(), &mut stop).await {
-        Ok(worker) => worker,
-        Err(EngineError::Cancelled) => return Ok(()),
-        Err(e) => return Err(e.to_string()),
-    };
+    let worker =
+        match Worker::spawn_until(cmd, launch.device.clone(), args.mistral_nano, &mut stop).await {
+            Ok(worker) => worker,
+            Err(EngineError::Cancelled) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
     let version = if worker.version.is_empty() {
         if args.mistral_nano {
             "mistral-nano (unversioned)"

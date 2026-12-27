@@ -239,7 +239,11 @@ greedy, text-only `GEN nospec` and `QUIT` on stdin. By default each generation
 starts with an empty prefix. The worker uses the same 16-token context reserve
 as the CUDA worker. Sampling, draft decoding, media and in-flight cancel
 acknowledgements are unavailable. The server may recycle the child on an
-interrupted request. A single request can take minutes on CPU.
+interrupted request. A single request can take minutes on CPU. Set the Qwen
+context limit with `--max-seq` **inside** the `--engine-cmd` string. A server
+`--max-seq` does not override this custom Qwen command. The server checks
+the EXLR8 model family at worker startup and on restart. For a Nano worker
+use [Nano text chat](../README.md#mistral-5-nano-text-chat).
 
 For one trusted conversation, either CPU worker accepts `--reuse-prefix`
 inside the `--engine-cmd` string, alongside `--serve-stdin`. The worker
