@@ -1,4 +1,7 @@
-"""Offline regression tests. Never launch an engine or execute HumanEval answers."""
+"""Offline regression tests. Never launch an engine or execute HumanEval answers.
+
+Tarnik also verifies long-context receipts against the native parity contract.
+"""
 import io
 import json
 import os
@@ -12,6 +15,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from tools import bench_iq_3090_4070 as bench, eval_accuracy as accuracy, eval_engine as engine
+from tools import eval_longctx
 
 
 class Tokenizer:
@@ -108,6 +112,27 @@ class ParityTests(unittest.TestCase):
         self.assertIn("NEEDLE_RESULT: PASS", log)
         for bad in (NS + DF, good.replace(ids, ids + ",48"), good.replace(ids, "49", 1), ""):
             self.assertNotEqual(self.check_bench(bad, "both", "--needle-len", "64")[0], 0)
+
+    def test_longctx_requires_complete_native_output_even_if_needle_matches(self):
+        def run(record, mode="both"):
+            ids = ",".join(map(str, Tokenizer().encode("7319402")))
+            data = record.replace("49,50", ids).replace("2 tokens", "7 tokens")
+            with patch.object(eval_longctx, "load_tokenizer", return_value=Tokenizer()), \
+                 patch.object(subprocess, "Popen") as proc:
+                proc.return_value.stdout = io.StringIO(data)
+                proc.return_value.wait.return_value = 0
+                return invoke(eval_longctx, "--lengths", "4096", "--mode", mode)
+
+        for mode, record in (("both", NS + DF), ("hybrid-both", batch(NS + IQ_HY)), ("all", NS + DF + HY)):
+            with self.subTest(mode=mode):
+                code, log = run(record, mode)
+                self.assertEqual(code, 0, log)
+        for record in (NS_IDS + DF_IDS, (NS + DF).replace("2 tokens", "256 tokens"),
+                       NS + DF + DF, NS + DF + "[PARITY] 0/7 exact match (DIFF)\n"):
+            with self.subTest(record=record):
+                code, log = run(record)
+                self.assertNotEqual(code, 0, log)
+                self.assertNotIn("RESULT: PASS", log)
 
 
 def gsm_output(answer):
