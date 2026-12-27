@@ -1,6 +1,7 @@
 //! Synchronous host operations called by the optional Rust-linked native engine.
 #[cfg(target_os = "linux")]
 mod adapt;
+mod history;
 mod kv;
 mod placement;
 #[cfg(target_os = "linux")]

@@ -66,6 +66,12 @@ All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
 * Both engines validate delta-prompt CRCs in Rust. Native checkpoints on one
   live KV chain share token storage. Rust compares complete 64-token blocks.
   Native code still verifies image identities, draft eligibility and eviction.
+* For sampling penalties, Rust updates two bits per token ID in caller-owned
+  memory. Repetition includes the entire prompt. Presence and frequency
+  count the generated suffix and subsequent emissions. A count is readable
+  only after the first emission. The tables need 62,080 bytes for repetition
+  and up to 993,280 additional bytes for counts. With penalties disabled a
+  new tracker allocates neither table. Native code still samples the logits.
 * IQ borrows open descriptors for positional Q4IQ and GGUF reads. Rust scatters
   packed rows into the existing expert slots. The RAM PLE path revalidates
   the table on its own descriptor before filling the caller's host buffer.

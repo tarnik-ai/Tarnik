@@ -122,6 +122,14 @@ size_t tarnik_checkpoint_limit(const int64_t* saved, const int64_t* next, size_t
 // Borrow only for this call. CRC32 covers the first prefix IDs as little-endian i64s.
 bool tarnik_host_prefix_matches(const int64_t* ids, size_t count, size_t prefix, uint32_t crc);
 
+// Append n IDs. Only the last suffix tokens contribute to counts. Each of
+// ceil(vocab/32) zeroed history words holds 32 two-bit tags, low bits first.
+// Supply vocab counts or NULL to disable counting. Read counts only when the
+// TARNIK_EMITTED bit is set. Arrays must not overlap. Discard on failure.
+enum { TARNIK_EMITTED = 2 };
+bool tarnik_update_history(const int64_t* ids, size_t n, size_t suffix, bool repetition,
+                           uint64_t* history, uint32_t* counts, size_t vocab);
+
 #ifdef __cplusplus
 }
 #endif

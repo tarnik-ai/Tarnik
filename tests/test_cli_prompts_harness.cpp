@@ -1,5 +1,5 @@
 // CPU harness for native CLI validation, generation commands and penalty history.
-// Tarnik modification: verify the native FP16 Q4LG output contract.
+// Tarnik modification: verify FP16 Q4LG and both token-history implementations.
 // Build in a private temp dir, e.g.:
 //   g++ -std=c++17 -Icsrc tests/test_cli_prompts_harness.cpp -o "$TMPDIR/harness"
 // Run with a caller-supplied fixture path inside a private temp folder:
@@ -92,8 +92,11 @@ static void check_generation() {
     original.generated_suffix = 0;
     emitted.init({7,8}, original);
     for (int tok : {7,7,11}) emitted.on_emit(tok); // 11 represents an injected closing token.
-    CHECK(tracker.gen_counts == emitted.gen_counts && tracker.seen_all == emitted.seen_all &&
-          tracker.gen_count(7) == 2 && tracker.gen_count(8) == 0 && tracker.gen_count(11) == 1, "same as sequential output");
+    for (int id = 0; id < q4iq::VOCAB_SIZE; ++id) {
+        CHECK(tracker.gen_count(id) == emitted.gen_count(id) &&
+              tracker.seen_in_all(id) == emitted.seen_in_all(id), "same as sequential output");
+    }
+    CHECK(tracker.gen_count(7) == 2 && tracker.gen_count(8) == 0 && tracker.gen_count(11) == 1, "suffix counts");
     CHECK(parse("GEN_DSPC" + args + "3 - 3 eb0f6b01 7,11").empty() && req.default_stops &&
           req.prompt == std::vector<int64_t>({7,8,7,7,11}), "history spans prefix and suffix");
     tracker.init(req.prompt, req.sample);
@@ -109,7 +112,17 @@ static void check_generation() {
     CHECK(parse("GEN_SPC" + args + "1 - 7", true, false) == "sampling_disabled", "history requires enabled sampler");
     CHECK(parse("GEN_SPC nospec 1 0 1 0 42 0 0 1.1 0 1 - 7,8").empty(), "repetition only");
     tracker.init(req.prompt, req.sample);
-    CHECK(tracker.gen_counts.empty() && tracker.seen_in_all(7) && tracker.seen_in_all(8), "repetition uses full prompt");
+    CHECK(tracker.gen_count(7) == 0 && tracker.gen_count(8) == 0 &&
+          tracker.seen_in_all(7) && tracker.seen_in_all(8), "repetition uses full prompt");
+    original.repetition_penalty = 1.0f;
+    original.generated_suffix = 4;
+    tracker.init({7, 0, 31, 32, q4iq::VOCAB_SIZE - 1}, original);
+    tracker.on_emit(31);
+    CHECK(tracker.gen_count(7) == 0 && tracker.gen_count(0) == 1 && tracker.gen_count(31) == 2 &&
+          tracker.gen_count(32) == 1 && tracker.gen_count(q4iq::VOCAB_SIZE - 1) == 1 &&
+          !tracker.seen_in_all(31) && !tracker.seen_in_all(7), "counts alone across word boundaries");
+    tracker.init({}, {});
+    CHECK(!tracker.gen_count(0) && !tracker.seen_in_all(0), "disabled history resets counts");
     for (const char* line : {"GEN nospec 4 - 7,8,7", "GEN_D nospec 4 - 3 eb0f6b01 -",
                              "GEN_S dflash2 4 0 1 0 123 - 7,8,7", "GEN_DS hybrid 4 0 1 0 123 - 3 eb0f6b01 -",
                              "GEN_SP hybrid 4 0 1 0 123 1 1 1 0 - 7,8,7", "GEN_DSP hybrid 4 0 1 0 123 1 1 1 0 - 3 eb0f6b01 -"}) {

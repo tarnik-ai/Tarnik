@@ -1,4 +1,5 @@
 #pragma once
+// Tarnik modification: optional Rust Host tracks sampling history in vocabulary-indexed tables.
 
 #include <algorithm>
 #include <cstddef>
@@ -9,6 +10,12 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifdef TARNIK_RUST_HOST
+#include "model_format_iq.hpp"
+#include "tarnik_host.h"
+#include <memory>
+#include <stdexcept>
+#endif
 
 namespace q4_sample {
 
@@ -93,6 +100,39 @@ inline int64_t sample_from_dist(const SampleDist& dist, SamplingRng& rng) {
 // Lightweight per-request token occurrence tracker for exact penalty sampling.
 // Allocates zero memory when !cfg.has_penalties().
 struct TokenTracker {
+#ifdef TARNIK_RUST_HOST
+    bool track_all = false;
+    std::vector<uint64_t> history;
+    std::unique_ptr<uint32_t[]> counts;
+
+    void append(const int64_t* ids, size_t n, size_t suffix) {
+        if (history.empty()) return;
+        if (!tarnik_update_history(ids, n, suffix, track_all, history.data(), counts.get(), q4iq::VOCAB_SIZE)) {
+            throw std::invalid_argument("invalid sampling history");
+        }
+    }
+
+    void init(const std::vector<int64_t>& prompt_ids, const SampleConfig& cfg) {
+        track_all = cfg.repetition_penalty != 1.0f;
+        const bool generated = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f;
+        history.assign(track_all || generated ? (q4iq::VOCAB_SIZE + 31) / 32 : 0, 0);
+        // Rust initializes each count on its first emission in this request.
+        counts.reset(generated ? new uint32_t[q4iq::VOCAB_SIZE] : nullptr);
+        append(prompt_ids.data(), prompt_ids.size(), cfg.generated_suffix);
+    }
+
+    void on_emit(int64_t tok) { append(&tok, 1, 1); }
+    unsigned tag(unsigned tok) const {
+        if (history.empty() || tok >= q4iq::VOCAB_SIZE) return 0;
+        return (history[tok / 32] >> (2 * (tok % 32))) & 3;
+    }
+    int gen_count(int tok) const {
+        return tag(tok) & TARNIK_EMITTED ? (int)counts[tok] : 0;
+    }
+    bool seen_in_all(int tok) const {
+        return track_all && tag(tok);
+    }
+#else
     bool track_gen = false;
     bool track_all = false;
     std::unordered_map<int, int> gen_counts;
@@ -128,6 +168,7 @@ struct TokenTracker {
     inline bool seen_in_all(int tok) const {
         return track_all && (seen_all.find(tok) != seen_all.end());
     }
+#endif
 };
 
 } // namespace q4_sample
