@@ -1,5 +1,6 @@
 // qwen4_fast_metal: Zero-Python, Single-Binary Objective-C++ / Metal 3.1 Inference Engine
 // for Qwen4-35B-A3B (GSQ-RCO-IQ3_XXS) + DFlash2 on Apple Silicon (M1 / M2 / M3 / M4, 16 GB - 512 GB).
+// Tarnik modification: limit manual memory tiers and expert budgets to known physical RAM.
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -463,6 +464,7 @@ struct Qwen4MetalEngine {
 
             // Auto-configure RAM tier
             uint64_t eff_mem = (force_budget_mb > 0) ? ((uint64_t)force_budget_mb << 20) : hw_mem_bytes;
+            if (hw_mem_bytes) eff_mem = std::min(eff_mem, hw_mem_bytes);
             bool ple_resident   = (eff_mem >= (48ULL << 30));
             bool embed_resident = (eff_mem >= (24ULL << 30));
             bool df_cb_resident = (eff_mem >= (24ULL << 30));
@@ -693,7 +695,7 @@ struct Qwen4MetalEngine {
             }
             uint64_t target_budget = 0;
             if (force_budget_mb > 0) {
-                target_budget = (uint64_t)force_budget_mb << 20;
+                target_budget = eff_mem;
             } else {
                 uint64_t res_b = (uint64_t)std::max(reserve_mb, 768) << 20;
                 uint64_t ws_cap = (rec_ws_bytes > res_b) ? (rec_ws_bytes - res_b) : (rec_ws_bytes * 8 / 10);
