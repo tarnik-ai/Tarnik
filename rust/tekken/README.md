@@ -29,7 +29,8 @@ against your chosen release separately.
 
 ## CPU checks
 
-Run `cargo test -p tarnik-tekken` for synthetic tests. To compare one
+Run these commands from the `rust/` workspace. Use
+`cargo test --locked -p tarnik-tekken` for synthetic tests. To compare one
 input against the [official tokenizer](https://github.com/mistralai/mistral-common/blob/v1.13.1/src/mistral_common/tokens/tokenizers/tekken.py),
 set `TEKKEN` to your authorized local JSON path. These commands use
 `mistral-common==1.13.1` and `tiktoken==0.14.0` for the optional Python

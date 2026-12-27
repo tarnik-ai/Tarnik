@@ -22,10 +22,20 @@ after a successful fetch to prohibit Cargo network access.
 cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server
 server=rust/target/release/tarnik-server
 "$server" --version
+```
+
+Cargo builds the server only. For [CPU checks without a device or weights](#reproduce-on-linux-without-a-gpu), run `bash rust/check.sh` on Linux.
+
+The following CUDA IQ preview needs a native `qwen4_fast_iq` executable
+(`.exe` on Windows) in the repository root and the `models/tokenizer-compat/`
+directory. On Apple Silicon use the Metal executable and `--track metal`.
+Built-in launch plans can query device information.
+
+```sh
 "$server" --engine-dir . --models-dir ./models --track iq3_xxs --dry-run --json
 ```
 
-The preview needs a tokenizer directory. It resolves the command without
+The preview resolves the command without
 starting a worker. It cannot establish model or device compatibility.
 Add `--validate-models` to inspect [model headers and tensor ranges](hostio/README.md)
 before a preview or launch. This optional check applies only to built-in

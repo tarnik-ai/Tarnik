@@ -2,7 +2,7 @@
 
 请帮我安装并验证 [Tarnik](https://github.com/tarnik-ai/Tarnik)（独立公开项目，源自 qwen4_fast）。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
 
-Tarnik 灰度版请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
+本文使用 Tarnik 主线源码和 Python 服务端。[可选 Rust 服务端](rust/README.md)可复用同一套引擎和模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
 
 ## 1. 先问我
 
@@ -61,7 +61,7 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch="$GPU_ARCH" \
 ./qwen4_fast_iq --version
 ```
 
-交付时记录 CPU 型号、检测到的指令集、GPU 型号、目标架构、CUDA 版本和实际编译命令。确认启动脚本调用本次构建的 `./qwen4_fast_iq`。更新后重启已获准管理的服务。用 `qwen4 stop --port 8080` 停止托管服务或同一源码目录下手动启动的 Linux 服务，端口按实际配置替换。若 PID 与健康接口不符或无法确认身份，先核对端口和进程，勿强制终止。
+交付时记录 CPU 型号、检测到的指令集、GPU 型号、目标架构、CUDA 版本和实际编译命令。确认启动脚本调用本次构建的 `./qwen4_fast_iq`。更新后只重启已获准管理的服务。前台服务用 Ctrl+C 停止。源码安装不会自动注册全局 `qwen4` 命令。需要从另一终端停止已确认的本机实例时，在目标目录执行 `"${QWEN4_PYTHON:-./.venv/bin/python}" tools/scaffold.py stop --port 8080`，端口按实际配置替换。若 PID 与健康接口不符或无法确认身份，先核对端口和进程，勿强制终止。
 
 ## 4. 复用或下载模型
 
@@ -100,12 +100,12 @@ export QWEN4_PORT=8080
 
 `sk_example` 只是占位符。外部监听时使用真实的随机密钥，限制访问来源，不要把密钥写入仓库、命令行参数、日志或交付报告。普通 HTTP 不加密，不要直接暴露到公网。
 
-优先使用 RAM 示例。内存不足且文件系统支持 O_DIRECT 时改用同名 Direct 示例。显存不足时试 64K 示例。根目录 10 个 IQ 脚本均设置 `--prefix-cache-slots 4`，配合 DFlash2 约需 292 MiB 锁页主存。直接调用 IQ 引擎时仍默认关闭前缀缓存。保留选定的启动命令和非敏感配置，确保我能再次启动。
+优先使用 RAM 示例。内存不足且文件系统支持 O_DIRECT 时改用同名 Direct 示例。显存不足时试 64K 示例。根目录的 IQ 示例均设置 `--prefix-cache-slots 4`，配合 DFlash2 约需 292 MiB 锁页主存。直接调用 IQ 引擎时仍默认关闭前缀缓存。保留选定的启动命令和非敏感配置，确保我能再次启动。
 
 Direct 默认开启预取和 262144 行 FIFO 缓存。完整单块输入从 512 tokens 起可重叠读取。重复长代码较多时，可在脚本副本的 `--engine-cmd` 内试 `--ple-direct-cache 524288`。每个参数只写一次。不要默认启用 `--debug=true`，诊断时只分享脱敏的统计行。
 
 - 等待 `=== Tarnik fastcache ready ===`，核对实际端口、上下文、分块大小和缓存槽位。确认 `GET /health` 的 `max_seq` 与启动日志相符。Direct 模式核对启动日志中的行数和预取状态。
-- 用本机地址访问 `GET /v1/models`，用返回的模型 ID 向 `POST /v1/chat/completions` 发送一条短消息，确认得到有效响应。启用密钥时，通过请求头传入 Bearer 密钥，并验证无密钥请求被拒绝。
+- 用本机地址访问 `GET /v1/models`，用返回的模型 ID 向 `POST /v1/chat/completions` 发送一条短消息，确认得到有效响应。回环连接且 Host 和端口匹配时可免密访问。仅在已选择对外监听时，从获准的远程客户端验证受保护的接口拒绝无密钥请求，并接受有效的 Bearer 密钥。
 - 启用前缀缓存时，在同一进程中重复发送一个超过一块的相同提示，检查第二次日志的 `[prefix-cache] reused` 是否大于 0。固定温度为 0，确认两次回复一致。
 - 报告仓库路径、提交号、模型位置、启动脚本、网页和 API 地址、测试结果及停止方法。前台服务用 Ctrl+C 停止。不要把 `0.0.0.0` 当作客户端访问地址。
 

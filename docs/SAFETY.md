@@ -1,6 +1,6 @@
 # Tarnik safety, privacy and reporting
 
-`qwen4_fast` is designed to run **100% locally** on hardware you control, with zero cloud model calls and zero telemetry. This document details its network boundaries, config hygiene, weight provenance, and safe practices for agentic coding.
+Tarnik runs inference on your local engine. The Python server and the optional [Rust server](../rust/README.md) expose local health and performance metrics. Downloads, updates and optional web searches can contact external services.
 
 ---
 
@@ -8,12 +8,16 @@
 
 | Mode | Bind Address | Authentication | Intended Use |
 |---|---|---|---|
-| **Default (`qwen4`, `deploy.sh --serve`)** | `127.0.0.1:8080` *(loopback only)* | None required on loopback | Local OpenCode, Claude Code, Codex, Cline, Browser UI |
-| **Phone / LAN (`qwen4 --phone` / `--lan`)** | `0.0.0.0:8080` *(opt-in only)* | **Persistent per-machine Bearer token** enforced on every non-loopback request (`401` without `Authorization: Bearer <token>` or `x-api-key`) | Private Tailscale mesh or trusted home LAN |
+| **Default local launcher** | `127.0.0.1:8080` | A loopback peer with a matching local Host and port may access the API without a key. Browser origin checks still apply. | Local clients and browser UI |
+| **Phone / LAN (`qwen4 --phone` / `--lan`)** | `0.0.0.0:8080` | Remote clients need `Authorization: Bearer <token>` or `x-api-key` for protected routes. | Private Tailscale mesh or trusted home LAN |
+
+Use a protected endpoint such as `/v1/models` when checking remote access. `/health` can return a minimal liveness response without a key.
+
+The standalone [IQ RAM example](../run-iq3-xxs-gsq-rco-128k-pf4096-ngram-iq4nl-ram.sh) can bind to all IPv4 interfaces when it finds a key in `QWEN4_API_KEY` or `~/.qwen4_fast/launcher-key`. Set `QWEN4_HOST=127.0.0.1` explicitly for a local run.
 
 **Operational recommendations:**
 - **Prefer Tailscale over raw LAN or port-forwarding.** When Tailscale is installed, `qwen4 --phone` automatically detects your `100.x.y.z` Tailscale IP so traffic stays end-to-end WireGuard-encrypted.
-- **Do not expose port `8080` directly to the public internet.** `tools/serve.py` is a lightweight local stdlib HTTP server without TLS termination or multi-tenant rate limiting. If remote access beyond Tailscale is required, place it behind a TLS reverse proxy (Caddy/Nginx) with strict access controls.
+- **Do not expose port `8080` directly to the public internet.** Both servers use plain HTTP. For remote clients behind a reverse proxy, [terminate TLS and enforce access control](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html#https) at the proxy. Check its [upstream Host header](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header). The server may treat the proxy as a local client when it connects over loopback.
 - **Optional web search.** Inference runs locally. When you enable Web Search, the chat UI sends a search query through `/v1/search` to DuckDuckGo. The query can include the first 300 characters of your message. Leave search off for private prompts. Downloads, updates and installation can also contact external services.
 
 ---

@@ -4,7 +4,7 @@
 
 ### 为你的机器原生编译的 Qwen4-35B-A3B。
 
-Tarnik 保留了 qwen4_fast 的命令和缓存路径。下方性能数据来自原项目的历史测试。当前版本的验证范围、灰度安装和回退步骤见 [0.5.0 验收说明](../releases/0.5.0/RELEASE-READINESS.md)。
+Tarnik 保留了 qwen4_fast 的命令和缓存路径。默认使用 Python 服务端与 CUDA 或 Metal 原生引擎。下方性能数据来自原项目的历史测试。
 
 [![Release](https://img.shields.io/github/v/release/tarnik-ai/Tarnik?include_prereleases&label=release&color=0ea5e9)](https://github.com/tarnik-ai/Tarnik/releases)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](../../LICENSE)
@@ -20,7 +20,10 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。下方性能数据来自�
 
 ## 快速开始
 
-请先查看 [Tarnik 发布页](https://github.com/tarnik-ai/Tarnik/releases)。以下命令供稳定版发布后使用，会下载模型并启动服务。仅有预发布版时请按[灰度说明](../releases/0.5.0/RELEASE-READINESS.md)指定标签。未发布时请[从源码构建](../../install.md)。
+- **主线源码 [0.5.1-rc.1](../../VERSION)** 可[从源码构建](../../install.md)。[更新记录](../../CHANGELOG.md)列出本次验收范围和用于对照的提交。Rust 服务端和 Linux Rust Host 都需要单独构建，可分别启用。
+- **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
+
+以下一键命令供稳定版发布后使用，会下载模型并启动服务。未固定标签时，Unix 安装器从默认分支取得脚本，预编译引擎默认查找稳定版。已有安装请先确认目录，灰度试用请使用独立目录。
 
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash
@@ -42,6 +45,19 @@ irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex
 | `qwen4 chat` / `qwen4 --phone` | 打开本地浏览器聊天界面，或开启 Tailscale/局域网手机端（Bearer 令牌 + 二维码） |
 | `qwen4 connect <tool>` / `qwen4 doctor` | 一键接入 Claude Code、Codex、Pi、Hermes、Cline（`--write` / `--check`）；环境自检 |
 | `qwen4 update` / `qwen4 stop` | 更新预编译引擎，服务脚本需另行匹配版本；停止后台守护进程并释放显存 |
+
+### 可选的 Rust 服务端
+
+从主线源码根目录构建服务端。以下命令只编译服务端并打印版本，无需模型或 GPU。
+
+```bash
+cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server
+rust/target/release/tarnik-server --version
+```
+
+已有匹配的原生引擎、权重和分词器时，先停止自己启动的实例。若 `qwen4` 绑定当前目录，使用 `qwen4 serve --rust` 在前台启动，`--rust` 紧跟 `serve`。按 Ctrl+C 退出，省略 `--rust` 即可切回 Python。手动安装可按 [Rust 服务端说明](../../rust/README.md#build-and-preview)直接运行可执行文件。
+
+暂无 GPU 时可做 [Linux CPU 验证](../../rust/README.md#reproduce-on-linux-without-a-gpu)。[EXLR8 文本示例](../../rust/exlr8/README.md)覆盖 Qwen4 和 Mistral 5 Nano 的实验路径。验证使用合成张量，真实权重的生成质量与 GPU 性能仍待测试。
 
 ---
 
@@ -156,6 +172,7 @@ IQ3 等低比特模型在部分任务中可能反复思考并耗尽输出额度�
 
 ## 文档
 
+- **[原生引擎与格式兼容表](../native-compatibility.md)** · **[可选 Linux Rust Host](../../rust/host/README.md)** · **[Tekken 文本分词](../../rust/tekken/README.md)**
 - **[完整性能与精度评测 (`docs/BENCHMARKS.md`)](../BENCHMARKS.md)**
 - **[第三方 UI 接入指南 (`docs/THIRD_PARTY_UIS.md`)](../THIRD_PARTY_UIS.md)**
 - **[常见问题排查 (`docs/TROUBLESHOOTING.md`)](../TROUBLESHOOTING.md)**

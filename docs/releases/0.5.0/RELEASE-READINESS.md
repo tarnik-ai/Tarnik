@@ -4,7 +4,15 @@ The proposed tag is `v0.5.0-rc.2`. Check [Tarnik Releases](https://github.com/ta
 
 ## Candidate evidence
 
-The proposed source is `f75adc0e7a988347a72f8913ba939868c396d8f5`. It supersedes the local `rc.1` trial build at `868934fac2aa5d3b82f55d4181b978b12d5805a3`. A launcher from the earlier build could update the wrong checkout even with `QWEN4_DIR` set. The two candidates have the same engine sources. Run the checks from the proposed commit. The 0.5.x and Rust work has a separate version.
+The proposed source is [`f75adc0e7a988347a72f8913ba939868c396d8f5`](https://github.com/tarnik-ai/Tarnik/commit/f75adc0e7a988347a72f8913ba939868c396d8f5). It supersedes the `rc.1` trial build at `868934fac2aa5d3b82f55d4181b978b12d5805a3`. A launcher from the earlier build could update the wrong checkout even with `QWEN4_DIR` set. The two candidates have the same engine sources. Run the checks from the proposed commit.
+
+This checklist applies to `0.5.0-rc.2`. The [`0.5.1-rc.1` source preview](../../../CHANGELOG.md) on `main` adds `qwen4 serve` and optional Rust components. To inspect the trial source before a release, run the following from a full clone in a directory with space for a second checkout. This leaves the current installation untouched.
+
+```sh
+git worktree add --detach ../Tarnik-rc-source f75adc0e7a988347a72f8913ba939868c396d8f5
+cd ../Tarnik-rc-source
+cat VERSION
+```
 
 | Check | Result |
 | --- | --- |
@@ -69,7 +77,7 @@ The `qwen4` command stores the absolute paths of the interpreter and launcher. C
 python3 tools/scaffold.py update --check
 ```
 
-For a compatible binary-only update, confirm the reported target and run `python3 tools/scaffold.py update`. Keep the matching launchers.
+For a compatible binary-only update, confirm the reported target and run `python3 tools/scaffold.py update`. The updater replaces native runtime files only. It leaves Python scripts, Rust binaries and the checkout's `VERSION` unchanged. To switch from `main` to the trial, start in the matching source checkout and use that checkout's launcher before updating any binaries.
 
 For rollback, stop only the trial instance you own. Return to the previous checkout and reuse its original binaries. To reinstall a previous published version, pin its tag in that checkout, repeat the check above and run `python3 tools/scaffold.py update --force`. Reinstalling the trial tag restores the same version. A fresh first install may have no previous files or published release.
 

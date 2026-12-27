@@ -1,15 +1,27 @@
 # FastCache 更新记录 / Changelog
 
-## Tarnik Community 0.5.1-rc.1 · candidate
+## Tarnik Community 0.5.1-rc.1 · source preview
 
-The [0.5.0 candidate](docs/releases/0.5.0/RELEASE-READINESS.md) moved distribution to Tarnik, added a common version stamp and supported both tokenizer APIs. The following changes retain the Python launcher, model paths, native names and default inference settings.
+The [0.5.0-rc.2 trial](docs/releases/0.5.0/RELEASE-READINESS.md) moved distribution to Tarnik, added a common version stamp and supported both tokenizer APIs. Both lines refuse an update if an explicit `QWEN4_DIR` disagrees with the launcher's checkout. The changes below are available from `main` and retain the Python server, model paths, native names and default inference settings.
 
 - Preview the resolved command with `qwen4 serve --dry-run --json` or run `qwen4 serve` in the foreground. Preview requires the installed executable and tokenizer directory. It can query device information. It neither binds a port nor loads weights. The argument list is hidden for custom commands.
 - For CUDA IQ, use `--pf-chunk 4096` or `--pf-chunk 8192` and optionally `--vram-reserve-mb N` (`QWEN4_VRAM_RESERVE_MB`). Omit both for native sizing. Custom commands specify their own flags. Check memory use on the target device before reducing the reserve.
 - Windows probes use a wait handle, background processes avoid new consoles and the CLI accepts BOM-prefixed JSON. Startup hints account for the installed launcher path. Chat shows measured decode rates and no longer treats SSE events as tokens.
 - Compare both server implementations using `python3 -m unittest tests.test_server_parity` and the same command with `TARNIK_TEST_SERVER` pointing to the candidate executable. Its scripted worker validates protocol behavior only.
 
-These changes follow the public upstream [launch discussion](https://github.com/chenwainuo/qwen4_fast/issues/37), [preview](https://github.com/chenwainuo/qwen4_fast/pull/40), [prefill](https://github.com/chenwainuo/qwen4_fast/pull/41), [serve](https://github.com/chenwainuo/qwen4_fast/pull/42) and [memory reserve](https://github.com/chenwainuo/qwen4_fast/pull/102) proposals. No new GPU performance or hardware support is claimed.
+The launcher and CUDA IQ options follow the public upstream [launch discussion](https://github.com/chenwainuo/qwen4_fast/issues/37), [preview](https://github.com/chenwainuo/qwen4_fast/pull/40), [prefill](https://github.com/chenwainuo/qwen4_fast/pull/41), [serve](https://github.com/chenwainuo/qwen4_fast/pull/42) and [memory reserve](https://github.com/chenwainuo/qwen4_fast/pull/102) proposals.
+
+### Optional Rust components
+
+- The [Rust server](rust/README.md) reuses a persistent `--serve-stdin` worker for Chat, Responses and Messages, including streaming, tool calls, cancellation and per-request thinking budgets. After building it, use `qwen4 serve --rust` with a launcher from this checkout. Omit `--rust` to return to Python.
+- The [Linux Rust Host](rust/host/README.md) can be selected separately at build time. It handles parts of KV planning, expert placement, prefix checks, sampling history and model I/O. The native engine retains GPU allocation, transfers and kernels.
+- [EXLR8 v4](rust/exlr8/README.md) adds experimental CPU text paths for Qwen4 v3-24g, v3-32g and Mistral 5 Nano, plus [Tekken v15](rust/tekken/README.md) text encoding and [full-vocabulary comparisons](rust/exlr8/README.md#full-vocabulary-comparisons). Nano chat is text-only and greedy. Model data and vocabularies are supplied separately.
+
+### What was checked
+
+The [Python and C++ baseline](https://github.com/tarnik-ai/Tarnik/commit/9b1a0401c6e5c9824a4a4a1f89df7857c434b733) and [integrated preview](https://github.com/tarnik-ai/Tarnik/commit/a0437b23ced48fc659d5b96e5f8611d61ea3344c) share the same version string. Record the Git commit when comparing them.
+
+On Linux, the integrated preview passed 523 CPU regression tests and 34 thinking-budget tests with each of Python `tokenizers` 0.23.3 and 1.0.0. Run `bash tests/run_dev_regression.sh cpu`, `python3 tools/test_thinking_budget.py` and [the Rust checks](rust/README.md#reproduce-on-linux-without-a-gpu) from a checkout with history. The HTTP comparisons use scripted workers. The EXLR8 model checks used synthetic tensors. CUDA 12.8 and 13.5 builds were checked offline. Real weights, GPU inference and native Windows and macOS execution remain unverified for this preview.
 
 ## 交叉核对整改 · 2026-12-21
 

@@ -336,6 +336,7 @@ The example additionally matches the exact parameter and profile bytes to
 [six published JSON profiles](https://huggingface.co/kindlingai/mistral-5-nano-95b-exlr8/blob/413fc8f7e2d50b6a7f0bf452a5687b2116e28690/SHA256SUMS).
 It rejects unrecognized files, including reformatted copies. Provide local
 metadata only. An optional third file supplies one token's routing input.
+Run the example below from `rust/exlr8` with the dependencies cached.
 
 ```sh
 route=$(mktemp)

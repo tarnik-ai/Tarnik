@@ -4,11 +4,11 @@
 
 已有原版 GGUF 的用户可参考 [CUDA IQ 直接加载指南](docs/gguf-live.md)，省去主干 Q4IQ 转换。
 
-## Gray M 灰度测试
+## Gray M 历史灰度测试
 
 [Gray M](CHANGELOG.md) 修复投机解码在上下文尾端提前结束、截断工具调用、守卫中断后的计量和日志记录完整启动命令等问题。请同时更新 IQ 引擎与同一标签的服务代码，保留现有模型及 tokenizer。根目录的 IQ 示例沿用 4 个前缀槽和 16384 思考预算。
 
-升级前保留旧二进制和服务源码。根据本机 cuBLAS 主版本选择 cu12 或 cu13，校验发布页的 `SHA256SUMS.txt` 和包内 `binary.sha256`。更新后核对首行版本、`/health` 和 `/v1/telemetry`。若需回退，恢复两者并按旧参数重新启动。详见[本轮验收](benchmarks/gray-m/checks.txt)。
+旧版 cu12 和 cu13 选包方法仅适用于 [Gray M 历史验收](benchmarks/gray-m/checks.txt)。[Tarnik 0.5.0 灰度说明](docs/releases/0.5.0/RELEASE-READINESS.md)列出的 Linux 归档为 `qwen4_fast-linux-x86_64.tar.gz`。发布后按完整文件名核对同一标签的 `SHA256SUMS.txt`。升级前保留旧引擎和服务源码，更新后核对版本、`/health` 和 `/v1/telemetry`。回退时成套恢复源码和引擎。
 
 CUDA IQ 的 INT8 窗口达到 65536 token 时，KV Streaming 默认每层在显存中驻留 65536 token，主存保存完整历史。长窗口可为专家腾出显存，恰好 64K 时反而增加开销。用 `--kv-resident 0` 关闭并重启。见[验证和回退步骤](docs/kv-gray-i.md)与[本版验证](benchmarks/kv-gray-k/checks.txt)。
 
@@ -30,10 +30,10 @@ PLE 是模型用到的 n-gram 查找表。本分支支持 IQ4_NL、Q8_0 和 BF16
 
 ## 构建版本标识
 
-引擎二进制启动时第一行会打印自己的构建标识：
+引擎二进制启动时第一行会打印构建标识。例如，从 `0.5.0-rc.2` 候选提交构建的原生引擎会显示以下版本。
 
 ```text
-version: tarnik-0.5.0-rc.1-2fe42de-dirty
+version: tarnik-0.5.0-rc.2-f75adc0
 ```
 
 构建标识由 `VERSION` 和提交号前七位组成。无 Git 信息的源码包使用 `source`，已跟踪的引擎源码或版本文件有改动时追加 `-dirty`。通过 `./qwen4_fast_iq --version` 或运行中服务的 `GET /version` 查验引擎。未传入 `QWEN4_BUILD_VERSION` 的手动编译显示 `unknown`。
@@ -68,21 +68,22 @@ IQ3 等低比特模型在部分任务中可能反复推敲，耗尽整次生成�
 
 ### 启动示例
 
-以 RTX 3080 Ti 12 GB 为例，内存充足时先用 RAM、4096 分块、4 个槽位。内存紧张且模型位于支持 O_DIRECT 的本地 NVMe 时可试 Direct。显存不足先试 64K。以下命令在克隆目录运行，服务默认仅供本机访问。
+以 RTX 3080 Ti 12 GB 为例，内存充足时先用 RAM、4096 分块、4 个槽位。内存紧张且模型位于支持 O_DIRECT 的本地 NVMe 时可试 Direct。显存不足先试 64K。以下命令在克隆目录运行，显式限制为本机访问。省略 `QWEN4_HOST` 时，此 RAM 脚本检测到 `QWEN4_API_KEY` 或读到非空的 `~/.qwen4_fast/launcher-key` 后会监听 `0.0.0.0`。
 
 ```bash
-QWEN4_PORT=8080 ./run-iq3-xxs-gsq-rco-128k-pf4096-ngram-iq4nl-ram.sh
+QWEN4_HOST=127.0.0.1 QWEN4_PORT=8080 ./run-iq3-xxs-gsq-rco-128k-pf4096-ngram-iq4nl-ram.sh
 ```
 
 脚本默认从 `./.venv` 和 `./models` 加载环境及模型。若已安装在用户主目录，可以直接复用。下面的命令与上例二选一。
 
 ```bash
+QWEN4_HOST=127.0.0.1 QWEN4_PORT=8080 \
 QWEN4_PYTHON="$HOME/.qwen4_fast/venv/bin/python" \
 QWEN4_MODELS_DIR="$HOME/.qwen4_fast/models" \
 ./run-iq3-xxs-gsq-rco-128k-pf4096-ngram-iq4nl-ram.sh
 ```
 
-打开 <http://127.0.0.1:8080/>，客户端 API 地址为 `http://127.0.0.1:8080/v1`。根目录的 10 个 `run-*.sh` 示例均以脚本所在目录为工作目录。下表列出其中 6 个。
+打开 <http://127.0.0.1:8080/>，客户端 API 地址为 `http://127.0.0.1:8080/v1`。根目录的 `run-*.sh` 示例均以脚本所在目录为工作目录。下表列出其中 6 个。
 
 | 上下文与分块 | RAM | Direct |
 |---|---|---|
