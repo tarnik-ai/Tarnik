@@ -289,6 +289,22 @@ fn resample(pixels: Vec<u8>, w: usize, h: usize, x: usize, y: usize) -> Vec<u8> 
     }
 }
 
+// Skip length-prefixed headers up to the first Start of Scan. Metadata can
+// contain an entire thumbnail JPEG with its own End of Image marker.
+fn jpeg_scan(mut bytes: &[u8]) -> Option<&[u8]> {
+    while let [0xff, marker, rest @ ..] = bytes {
+        bytes = match marker {
+            0xff => &bytes[1..],        // fill byte
+            0x01 | 0xd0..=0xd8 => rest, // standalone markers
+            _ => rest.get(u16::from_be_bytes(*rest.first_chunk()?) as usize..)?,
+        };
+        if *marker == 0xda {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
 fn image(bytes: &[u8], input_left: &mut usize) -> Option<Grid> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
@@ -299,6 +315,16 @@ fn image(bytes: &[u8], input_left: &mut usize) -> Option<Grid> {
     limits.max_image_height = Some(65536);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
+    let format = reader.format()?;
+    // The JPEG decoder tolerates missing scan data. Require EOI, allowing trailers.
+    if format == image::ImageFormat::Jpeg && !bytes.ends_with(b"\xff\xd9") {
+        memchr::memmem::rfind(jpeg_scan(bytes)?, b"\xff\xd9")?;
+    }
+    if format == image::ImageFormat::WebP {
+        // The little-endian RIFF size counts the bytes following the size field.
+        let (size, body) = bytes.get(4..)?.split_first_chunk()?;
+        body.get(..u32::from_le_bytes(*size) as usize)?;
+    }
     let decoder = reader.into_decoder().ok()?;
     let (w, h) = decoder.dimensions();
     if w == 0 || h == 0 || decoder.total_bytes() > 256 * 1024 * 1024 {
@@ -313,7 +339,13 @@ fn image(bytes: &[u8], input_left: &mut usize) -> Option<Grid> {
         DynamicImage::ImageLuma16(im) => {
             im.pixels().flat_map(|p| [p[0].min(255) as u8; 3]).collect()
         }
-        DynamicImage::ImageLumaA16(im) => im.pixels().flat_map(|p| [high(p[0]); 3]).collect(),
+        DynamicImage::ImageLumaA16(im) => {
+            // The PNG decoder expands tRNS into an alpha channel. IHDR color
+            // type 0 (byte 25) still denotes grayscale, which Pillow clips.
+            let gray = format == image::ImageFormat::Png && bytes.get(25) == Some(&0);
+            let luma = |v: u16| if gray { v.min(255) as u8 } else { high(v) };
+            im.pixels().flat_map(|p| [luma(p[0]); 3]).collect()
+        }
         DynamicImage::ImageRgb16(im) => im.into_raw().into_iter().map(high).collect(),
         DynamicImage::ImageRgba16(im) => im
             .pixels()
@@ -543,6 +575,33 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_requires_eoi_after_metadata_and_allows_trailing_bytes() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[11, 22, 33], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        // A marker inside APP1 (e.g. an EXIF thumbnail) belongs to the metadata.
+        let mut with_app = b"\xff\xd8\xff\xe1\0\x04\xff\xd9".to_vec();
+        with_app.extend_from_slice(&jpeg[2..]);
+        let mut budget = 2;
+        assert!(image(&jpeg[..jpeg.len() - 2], &mut budget).is_none());
+        assert!(image(&with_app[..with_app.len() - 2], &mut budget).is_none());
+        with_app.extend_from_slice(b"tail");
+        assert!(image(&with_app, &mut budget).is_some());
+    }
+
+    #[test]
+    fn webp_requires_declared_riff_bytes_and_allows_trailers() {
+        let mut webp = STANDARD
+            .decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQvXLWuv+BiOh/AAA=")
+            .unwrap();
+        let mut budget = 2;
+        assert!(image(&webp[..webp.len() - 1], &mut budget).is_none());
+        webp.extend_from_slice(b"tail");
+        assert!(image(&webp, &mut budget).is_some());
+    }
+
+    #[test]
     fn image_limits_and_rounding() {
         assert_eq!(resize(144, 96, MAX_IMAGE_PIXELS), (128, 96));
         assert_eq!(resize(60000, 1, MAX_IMAGE_PIXELS), (32768, 32));
@@ -560,11 +619,20 @@ mod tests {
 
     #[test]
     fn png16_grayscale_clips_and_rgba_uses_high_bytes() {
-        let mut budget = 2;
+        let mut budget = 4;
         for (payload, expected) in [
             (
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAAAAABq7kcWAAAAC0lEQVR4nGNgZAAAAAUAAtFmM3gAAAAASUVORK5CYII=",
                 [255, 255, 255],
+            ),
+            // Gray 511 with tRNS=511, then gray 511 with an explicit zero alpha.
+            (
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAAAAABq7kcWAAAAAnRSTlMB/0KKE/QAAAALSURBVHicY2D8DwABBAEBxXvUXwAAAABJRU5ErkJggg==",
+                [255, 255, 255],
+            ),
+            (
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAQAAADljNBBAAAADUlEQVR4nGNg/M/AAAADBgEBtHny0gAAAABJRU5ErkJggg==",
+                [1, 1, 1],
             ),
             (
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAYAAABPhRjKAAAAEUlEQVR4nGP4f6fhBcN/BgYAGIoEQ8WTLwwAAAAASUVORK5CYII=",
