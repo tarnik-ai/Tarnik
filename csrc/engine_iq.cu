@@ -4,6 +4,7 @@
 // Tarnik modification: align decode and prefill positions after a final image or video grid.
 // Tarnik modification: check FP16 Q4LG row counts, writes and final close before reporting success.
 // Tarnik modification: cap simulated VRAM at physical capacity and honor explicit expert reserves.
+// Tarnik modification: announce effective IQ settings once in the worker handshake.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -362,6 +363,8 @@ struct Qwen4IQEngine {
     bool gdn_defer_round = false;
     bool qsa_packed_i8_prefill = false;
     int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
+    uint32_t gguf_file_type = UINT32_MAX;
+    cudaDeviceProp gpu{};
 #ifdef TARNIK_RUST_HOST
     TarnikKvPlan kv_plan{};
 #endif
@@ -1004,7 +1007,7 @@ struct Qwen4IQEngine {
         CUBLAS_CHECK(cublasSetWorkspace(cublas_h, d_cublas_ws, 4ULL << 20));
         cvec_scale_mult = cvec_scale;
 
-        cudaDeviceProp prop{};
+        auto& prop = gpu;
         CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
         num_sms = std::max(1, prop.multiProcessorCount);
         gdn_defer_round = prop.major == 8 && prop.minor == 6;
@@ -1017,6 +1020,7 @@ struct Qwen4IQEngine {
 
         TrunkView mf;
         mf.open(model_path);
+        if (mf.is_gguf) gguf_file_type = mf.gguf.file_type;
 
         // Decide VRAM tier: 24GB+ gets full s8tc_packed + T=64 hybrid + pf_chunk=1024 + Q4_0 DF2 LM-head;
         // 16GB gets s8tc_packed + T=16 + pf_chunk=512; 12GB keeps exact 11.63 GiB footprint!
@@ -5024,7 +5028,27 @@ int main(int argc, char** argv) {
         printf("CAPS delta_prompt sample_penalties%s\n", eng.enable_sampling ? " sample_history sample_rng_resume" : "");
         fflush(stdout);
 #endif
-        printf("READY\n");
+        // Only fixed tokens and numbers. The CUDA UUID is private to the server's GPU lookup.
+#ifdef TARNIK_RUST_HOST
+        const char* host_runtime = "rust";
+#else
+        const char* host_runtime = "cpp";
+#endif
+#ifndef TARNIK_GIT_COMMIT
+#define TARNIK_GIT_COMMIT "-"
+#endif
+#ifndef TARNIK_GIT_DIRTY
+#define TARNIK_GIT_DIRTY "-"
+#endif
+        const char* quant = eng.gguf_file_type == 23 ? "IQ3_XXS" : eng.gguf_file_type == 30 ? "IQ4_XS" : "-";
+        printf("TARNIK_IQ_V1 %s %s %s %s %s %d %d %zu %s %d %d.%d ",
+               host_runtime, TARNIK_GIT_COMMIT, TARNIK_GIT_DIRTY, quant,
+               eng.kv_mode == 0 ? "bf16" : eng.kv_mode == 1 ? "int8" : "int4",
+               eng.kv_resident_tokens, eng.pf_chunk, eng.prefix_cache.slots.size(),
+               !eng.vt ? "off" : eng.vision_cpu ? "cpu" : "cuda", int(eng.has_dflash),
+               eng.gpu.major, eng.gpu.minor);
+        for (unsigned char byte : eng.gpu.uuid.bytes) printf("%02x", unsigned(byte));
+        printf("\nREADY\n");
         fflush(stdout);
         std::ios::sync_with_stdio(false);
         std::cin.tie(nullptr);

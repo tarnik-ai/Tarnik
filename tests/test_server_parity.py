@@ -4,6 +4,7 @@
     TARNIK_TEST_SERVER=/path/to/binary python3 -m unittest tests.test_server_parity
 
 The worker returns scripted token records, never model predictions or benchmarks.
+Tarnik modification: exercise IQ worker telemetry and legacy discovery on both servers.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -75,6 +76,12 @@ def reference():
 def worker(trace):
     fd = os.environ.get("QWEN4_CANCEL_FD")
     print("version: parity-worker")
+    if "--mmproj" in sys.argv:
+        print("TARNIK_IQ_V1 rust", "a" * 40, "true IQ3_XXS int8 65536 8192 2 cpu 1 8.6", "b" * 32)
+    elif "--bad-runtime" in sys.argv:
+        print("TARNIK_IQ_V1 cpp - - - int4 0 512 99 off 0 8.6", "b" * 32, "/private/file")
+    elif "--no-prefix-cache" in sys.argv:
+        print("TARNIK_IQ_V1 cpp - - - int4 0 512 0 off 0 8.6", "c" * 32)
     caps = ["cancel_id"] if fd else []
     if "--allow-sampling" in sys.argv:
         caps.extend(["sample_penalties", "sample_history", "sample_rng_resume"])
@@ -201,7 +208,8 @@ class _ServerCase(unittest.TestCase):
 case "$1" in
   --query-gpu=index,name,memory.total,*) echo '0, Fixture, 12288, 8.6' ;;
   --query-gpu=index,name,memory.used,*) echo '0, Fixture, 333, 12288, 42, 58' ;;
-  *) echo '0, 12288, 8.6, Fixture, 333, 42, 58' ;;
+  *) echo '0, 32768, 12.0, Other, 1, 2, 3, 32767, N/A, N/A, 600.0, GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+     echo '1, 12288, 8.6, Fixture, 333, 42, 58.75, 11955, 42.25, N/A, 600.0, GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' ;;
 esac
 echo "$1" >> "$TEST_GPU_QUERIES"
 """)
@@ -270,6 +278,15 @@ echo "$1" >> "$TEST_GPU_QUERIES"
 class ServerParity(_ServerCase):
     def test_discovery(self):
         self.assertEqual(self.request("/version")["version"], "parity-worker")
+        row = self.request("/v1/telemetry")
+        self.assertEqual(row["model_id"], "parity")
+        self.assertEqual(row["model_aliases"], [serve.LEGACY_MODEL_ID])
+        self.assertEqual(row["build_info"], self.request("/props")["build_info"])
+        self.assertNotIn("prefix_cache_enabled", row)
+        self.assertNotIn("host_runtime", row)
+        self.assertNotIn("binary_sha256", row)
+        self.request("/v1/telemetry", status=401, headers={"Host": "external.invalid"})
+        self.request("/v1/telemetry", status=403, headers={"Origin": "https://external.invalid"})
         for path in ("/v1/models", "/models"):
             ids = [item["id"] for item in self.request(path)["data"]]
             self.assertEqual(ids, ["parity", serve.LEGACY_MODEL_ID])
@@ -686,8 +703,47 @@ class ToolDiagnostics(_ServerCase):
                         self.assertNotIn(CALL, "".join(lines))
 
 
+class UnknownRuntime(_ServerCase):
+    worker_args = ("--bad-runtime",)
+
+    def test_invalid_record_is_not_forwarded(self):
+        row = self.request("/v1/telemetry")
+        self.assertNotIn("vision_enabled", row)
+        self.assertNotIn("/private/file", json.dumps(row))
+
+
+class DisabledRuntime(_ServerCase):
+    worker_args = ("--no-prefix-cache",)
+
+    def test_disabled_and_unmatched(self):
+        row = self.request("/v1/telemetry")
+        self.assertIs(row["prefix_cache_enabled"], False)
+        self.assertEqual(row["prefix_cache_slots"], 0)
+        self.assertIs(row["vision_enabled"], False)
+        self.assertIsNone(row["vision_device"])
+        self.assertIsNone(row["git_dirty"])
+        self.assertIsNone(row["quantization"])
+        self.assertIsNone(row["engine_build"])
+        if sys.platform.startswith("linux"):
+            self.assertIsNone(row["gpu_vram_total_mb"])
+
+
 class VisionDiscovery(_ServerCase):
-    worker_args = ("--mmproj", "fixture.gguf")
+    worker_args = ("--mmproj", "fixture.gguf", "--prefix-cache-slots", "4")
+
+    def test_effective_settings(self):
+        row = self.request("/v1/telemetry")
+        expected = {"server_runtime": "rust" if os.getenv("TARNIK_TEST_SERVER") else "python",
+                    "engine_name": "Tarnik", "host_runtime": "rust", "engine_build": "a" * 40,
+                    "git_commit": "a" * 40, "git_dirty": True, "quantization": "IQ3_XXS",
+                    "kv_type": "int8", "kv_resident_tokens": 65536, "prefill_chunk_size": 8192,
+                    "dflash_enabled": True, "speculative_mode": "nospec", "vision_enabled": True,
+                    "vision_device": "cpu", "prefix_cache_slots": 2, "prefix_cache_enabled": True}
+        for key, value in expected.items():
+            self.assertEqual(row[key], value, key)
+            self.assertIs(type(row[key]), type(value), key)
+        for private in ("fixture.gguf", "GPU-bbbbbbbb", "b" * 32, sys.executable):
+            self.assertNotIn(private, json.dumps(row))
 
     def test_worker_vision_flag(self):
         self.assertTrue(self.request("/health")["vision"])
@@ -696,12 +752,16 @@ class VisionDiscovery(_ServerCase):
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "mock Linux nvidia-smi")
     def test_cached_telemetry_aliases(self):
-        for path in ("/v1/status", "/metrics.json", "/v1/telemetry", "/get_server_info"):
+        for path in ("/v1/status", "/metrics.json", "/v1/telemetry", "/get_server_info",
+                     "/telemetry", "/api/inference/status", "/api/usage/token", "/server_info"):
             row = self.request(path)
             for key, expected in {"gpu_name": "Fixture", "vram_total_mb": 12288, "vram_used_mb": 333,
                                   "gpu_vram_used_mb": 333, "gpu_vram_total_mb": 12288,
+                                  "gpu_index": 1, "gpu_compute_capability": "8.6", "gpu_vram_free_mb": 11955,
+                                  "gpu_power_w": 42.25, "gpu_power_limit_w": None, "gpu_driver_version": "600.0",
                                   "gpu_util_pct": 42, "gpu_temp_c": 58, "memory_type": "vram"}.items():
                 self.assertEqual(row[key], expected, (key, path))
+                self.assertIs(type(row[key]), type(expected), (key, path))
         self.assertEqual(self.probes.read_text().count("memory.used"), 1)
 
 

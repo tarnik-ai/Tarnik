@@ -69,6 +69,21 @@ if (( rust_host )); then
 fi
 [ -n "$out" ] || out="$name"
 
+# Tarnik modification: report the full revision separately from the legacy banner.
+if [[ $engine == iq ]]; then
+    if [[ -e .git ]]; then
+        revision=$(git rev-parse HEAD)
+        dirty=false
+        [[ $version != *-dirty* ]] || dirty=true
+        extra+=("-DTARNIK_GIT_DIRTY=\"$dirty\"")
+    else
+        revision=${GITHUB_SHA:-}
+    fi
+    if [[ $revision =~ ^[a-f0-9]{40}$ && $version == *-"${revision:0:7}"* ]]; then
+        extra+=("-DTARNIK_GIT_COMMIT=\"$revision\"")
+    fi
+fi
+
 echo "[build] $src -> $out (arch=$arch)"
 echo "[build] version=$version"
 "$NVCC" -ccbin "$CCBIN" -O3 -std=c++17 --use_fast_math -Icsrc \

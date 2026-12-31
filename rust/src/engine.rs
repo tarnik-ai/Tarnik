@@ -1,4 +1,5 @@
 //! One persistent native --serve-stdin process. See docs/native-stdin.md.
+use serde_json::{Value, json};
 use std::fmt::{self, Write as _};
 use std::io;
 use std::process::Stdio;
@@ -109,7 +110,56 @@ fn csv(line: &mut String, ids: &[u32]) {
     line.pop();
 }
 
+/// Published only after READY. The device UUID never goes into the HTTP response.
+#[derive(Clone, Default)]
+pub struct WorkerInfo {
+    pub version: String,
+    pub gpu_uuid: Option<String>,
+    pub fields: Value,
+}
+
+impl WorkerInfo {
+    fn iq(record: &str) -> Option<Self> {
+        let pattern = regex::Regex::new(concat!(
+            r"^(rust|cpp) ([a-f0-9]{40}|-) (true|false|-) (IQ3_XXS|IQ4_XS|-) ",
+            r"(bf16|int8|int4) ([0-9]{1,9}) ([1-9][0-9]{0,8}) ([0-9]{1,2}) ",
+            r"(off|cpu|cuda) ([01]) ([0-9]{1,2}\.[0-9]) ([0-9a-f]{32})$"
+        ))
+        .unwrap();
+        let c = pattern.captures(record)?;
+        let slots = c[8].parse::<u8>().ok()?;
+        if slots > 32 {
+            return None;
+        }
+        let commit = (&c[2] != "-").then_some(&c[2]);
+        Some(Self {
+            gpu_uuid: Some(c[12].to_owned()),
+            fields: json!({
+                "engine_name":"Tarnik", "host_runtime":&c[1], "engine_build":commit,
+                "git_commit":commit, "git_dirty":c[3].parse::<bool>().ok(),
+                "quantization":(&c[4] != "-").then_some(&c[4]), "kv_type":&c[5],
+                "kv_resident_tokens":c[6].parse::<u32>().ok()?,
+                "prefill_chunk_size":c[7].parse::<u32>().ok()?,
+                "prefix_cache_enabled":slots > 0, "prefix_cache_slots":slots,
+                "vision_enabled":&c[9] != "off", "vision_device":(&c[9] != "off").then_some(&c[9]),
+                "dflash_enabled":&c[10] == "1", "gpu_compute_capability":&c[11],
+            }),
+            ..Self::default()
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn executable_digest(pid: u32) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(format!("/proc/{pid}/exe")).ok()?;
+    let mut hash = Sha256::new();
+    io::copy(&mut file, &mut hash).ok()?;
+    Some(format!("{:x}", hash.finalize()))
+}
+
 struct Process {
+    info: tokio::sync::watch::Sender<WorkerInfo>,
     child: Child,
     stdout: BufReader<ChildStdout>,
     stderr: Option<tokio::task::JoinHandle<()>>,
@@ -138,6 +188,12 @@ fn cancel_pipe(cmd: &mut Command) -> io::Result<io::PipeWriter> {
         });
     }
     Ok(writer)
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.info.send_replace(WorkerInfo::default());
+    }
 }
 
 impl Process {
@@ -196,10 +252,15 @@ pub struct Worker {
     previous: Vec<u32>,
     request_id: u64,
     timeout: Duration,
+    info: tokio::sync::watch::Sender<WorkerInfo>,
     pub version: String,
 }
 
 impl Worker {
+    pub fn info(&self) -> tokio::sync::watch::Receiver<WorkerInfo> {
+        self.info.subscribe()
+    }
+
     pub async fn spawn(cmd: Vec<String>) -> Result<Self, EngineError> {
         Self::spawn_on(cmd, None).await
     }
@@ -235,6 +296,7 @@ impl Worker {
             timeout,
             request_id: 0,
             caps: String::new(),
+            info: tokio::sync::watch::Sender::new(WorkerInfo::default()),
             version: String::new(),
             previous: Vec::new(),
         };
@@ -266,6 +328,7 @@ impl Worker {
         let mut child = cmd.spawn()?;
         drop(cmd);
         let mut process = Process {
+            info: self.info.clone(),
             stdout: BufReader::new(child.stdout.take().expect("piped stdout")),
             stderr: child.stderr.take().map(|mut stream| {
                 tokio::spawn(async move {
@@ -293,6 +356,7 @@ impl Worker {
     }
 
     async fn wait_ready(&mut self, process: &mut Process) -> Result<(), EngineError> {
+        let mut info = WorkerInfo::default();
         let mut buf = Vec::new();
         loop {
             buf.clear();
@@ -311,9 +375,25 @@ impl Worker {
                         return Err(Server("use --mistral-nano and the matching Tekken tokenizer for a Mistral 5 Nano worker".into()));
                     }
                 }
+                info.version = self.version.clone();
+                if self.version.starts_with("tarnik-") {
+                    info.fields["engine_name"] = json!("Tarnik");
+                }
+                #[cfg(target_os = "linux")]
+                if info.fields["engine_name"] == "Tarnik"
+                    && let Some(pid) = process.child.id()
+                    && let Ok(Some(hash)) =
+                        tokio::task::spawn_blocking(move || executable_digest(pid)).await
+                {
+                    info.fields["binary_sha256"] = json!(hash);
+                    info.fields["engine_binary_sha256"] = json!(hash);
+                }
+                self.info.send_replace(info);
                 return Ok(());
             }
-            if let Some(version) = line.strip_prefix("version:") {
+            if let Some(record) = line.strip_prefix("TARNIK_IQ_V1 ") {
+                info = WorkerInfo::iq(record).unwrap_or_default();
+            } else if let Some(version) = line.strip_prefix("version:") {
                 self.version = version.trim().to_owned();
             } else if let Some(caps) = line.strip_prefix("CAPS ") {
                 self.caps = caps.to_owned();
@@ -704,6 +784,21 @@ mod tests {
         .unwrap();
         worker.timeout = Duration::from_secs(3);
         worker
+    }
+
+    #[tokio::test]
+    async fn worker_snapshot_tracks_restarts() {
+        let mut worker = fixture("print('version: first\\nTARNIK_IQ_V1 cpp - - - int8 0 256 3 cpu 1 8.6 ' + 'a'*32 + '\\nREADY'); input()").await;
+        let info = worker.info();
+        assert_eq!(info.borrow().fields["prefix_cache_slots"], 3);
+        worker.stop().await;
+        assert!(info.borrow().fields.is_null());
+        *worker.cmd.last_mut().unwrap() = "print('version: second\\nREADY'); input()".into();
+        worker.start(std::future::pending()).await.unwrap();
+        assert_eq!(info.borrow().version, "second");
+        assert!(info.borrow().gpu_uuid.is_none());
+        assert!(info.borrow().fields.is_null());
+        worker.stop().await;
     }
 
     #[tokio::test]

@@ -131,16 +131,33 @@ impl Server {
             "features":if arg.mistral_nano {vec!["chat"]} else if vision{vec!["search","vision"]}else{vec!["search"]},"pid":std::process::id()})
     }
 
+    pub fn version(&self) -> String {
+        let current = self.info.borrow();
+        if !current.version.is_empty() {
+            current.version.clone()
+        } else if self.args.mistral_nano {
+            "mistral-nano (unversioned)".into()
+        } else {
+            "qwen4_fast (unversioned)".into()
+        }
+    }
+
     async fn telemetry(&self) -> Value {
         let mut cache = self.device.lock().await;
+        let worker = self.info.borrow().clone();
         if !self.args.mistral_nano
-            && cache
-                .as_ref()
-                .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(2))
+            && cache.as_ref().is_none_or(|(at, id, _)| {
+                *id != worker.gpu_uuid || at.elapsed() >= Duration::from_secs(2)
+            })
         {
             let metal = self.launch.track == "metal" || cfg!(target_os = "macos");
-            let gpu = device::probe(metal, self.launch.device.as_deref()).await;
-            *cache = Some((Instant::now(), gpu));
+            let gpu = device::telemetry(
+                metal,
+                self.launch.device.as_deref(),
+                worker.gpu_uuid.as_deref(),
+            )
+            .await;
+            *cache = Some((Instant::now(), worker.gpu_uuid, gpu));
         }
         let stats = self.stats.lock().unwrap();
         let last = &stats.last;
@@ -158,7 +175,24 @@ impl Server {
             "last_prompt_tokens":last.prompt,"last_completion_tokens":last.completion,
             "last_timing_complete":last.details["timing_complete"],"last_finish_reason":last.finish_reason,
             "last_stop_reason":last.stop_reason,"last_response_id":last.response_id});
-        if let Some((_, gpu)) = cache.as_ref() {
+        v["server_runtime"] = json!("rust");
+        v["model_id"] = json!(self.args.model_id);
+        v["model_aliases"] = json!(&self.models()[1..]);
+        if !worker.version.is_empty()
+            && worker.version != "unknown"
+            && worker.version.len() <= 160
+            && worker
+                .version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_+".contains(&b))
+        {
+            v["build_info"] = json!(worker.version);
+            v["engine_version"] = json!(worker.version);
+        }
+        if let Some((_, _, gpu)) = cache.as_ref() {
+            if let Some(live) = gpu.live.as_object() {
+                v.as_object_mut().unwrap().extend(live.clone());
+            }
             let total = (gpu.mib > 0).then_some(gpu.mib);
             v["vram_used_mb"] = json!(gpu.used);
             v["vram_total_mb"] = json!(total);
@@ -168,6 +202,12 @@ impl Server {
             v["gpu_util_pct"] = json!(gpu.util);
             v["gpu_temp_c"] = json!(gpu.temperature);
             v["memory_type"] = json!(gpu.memory);
+        }
+        if let Value::Object(fields) = worker.fields {
+            if fields.contains_key("dflash_enabled") {
+                v["speculative_mode"] = json!(self.args.mode);
+            }
+            v.as_object_mut().unwrap().extend(fields);
         }
         for (k, n) in [
             ("last_prefill_tps", last.prefill),
@@ -231,7 +271,7 @@ impl Server {
         let vision = self.launch.vision;
         let ids = self.models();
         let value = match path {
-            "/version" | "/api/version" => json!({"version":self.version}),
+            "/version" | "/api/version" => json!({"version":self.version()}),
             "/metrics" => {
                 return (
                     [(
@@ -252,7 +292,7 @@ impl Server {
             | "/get_server_info" => self.telemetry().await,
             "/props" | "/v1/props" => {
                 json!({"default_generation_settings":{"n_ctx":max},"model_alias":model,
-                "modalities":{"vision":vision},"build_info":self.version})
+                "modalities":{"vision":vision},"build_info":self.version()})
             }
             "/api/ps" => json!({"models":[{"name":model,"model":model,"details":self.details()}]}),
             "/api/tags" => json!({"models":ids.iter().map(|id|json!({"name":id,"model":id,

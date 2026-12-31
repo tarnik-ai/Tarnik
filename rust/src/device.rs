@@ -1,4 +1,5 @@
 //! Device selection and optional live telemetry. Missing probes never block startup.
+use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{process::Command, time::timeout};
 
@@ -12,6 +13,7 @@ pub struct Device {
     pub util: Option<u32>,
     pub temperature: Option<i32>,
     pub memory: &'static str,
+    pub live: Value,
 }
 
 async fn output(cmd: &str, flags: &[&str]) -> String {
@@ -44,8 +46,14 @@ fn select_gpu(csv: &str, visible: &str) -> Device {
                 name: fields.next().unwrap_or_default().into(),
                 used: fields.next().and_then(|s| s.parse().ok()),
                 util: fields.next().and_then(|s| s.parse().ok()),
-                temperature: fields.next().and_then(|s| s.parse().ok()),
+                // Newer drivers return fractional degrees even with nounits.
+                temperature: fields
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .map(|n| n as i32),
                 memory: "vram",
+                live: Value::Null,
             };
             Some((id, gpu))
         })
@@ -118,6 +126,51 @@ pub async fn probe(metal: bool, selected: Option<&str>) -> Device {
         "--format=csv,noheader,nounits",
     ]).await;
     select_gpu(&report, visible.unwrap_or_default())
+}
+
+// Keep the launcher's VRAM-based selection policy out of runtime measurements.
+fn measured_gpu(csv: &str, uuid: Option<&str>, visible: Option<&str>) -> Device {
+    let single = csv.lines().count() == 1;
+    let first = visible.and_then(|v| v.split(',').next()).map(str::trim);
+    let mut rows = csv.lines().filter_map(|line| {
+        let f: Vec<_> = line.split(',').map(str::trim).collect();
+        let index = f.first()?.parse::<u32>().ok()?;
+        let id = f.get(11).copied().unwrap_or("");
+        let matches = match (uuid, first) {
+            (Some(worker), _) => id.strip_prefix("GPU-")?.replace('-', "").eq_ignore_ascii_case(worker),
+            (_, Some(v)) if v.starts_with("GPU-") => id.starts_with(v),
+            (_, None | Some("all")) => single,
+            (_, Some(v)) => single && f[0] == v,
+        };
+        if !matches || f.len() < 4 { return None; }
+        let watts = |i: usize| f.get(i)?.parse::<f64>().ok().filter(|w| w.is_finite() && *w >= 0.);
+        let mut gpu = select_gpu(line, f[0]);
+        if gpu.mib == 0 { return None; }
+        gpu.live = json!({
+            "gpu_index":index, "gpu_compute_capability":f[2],
+            "gpu_vram_free_mb":f.get(7).and_then(|v| v.parse::<u32>().ok()),
+            "gpu_power_w":watts(8), "gpu_power_limit_w":watts(9),
+            "gpu_driver_version":f.get(10).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')),
+        });
+        Some(gpu)
+    });
+    match (rows.next(), rows.next()) {
+        (Some(gpu), None) => gpu,
+        _ => Device::default(),
+    }
+}
+
+pub async fn telemetry(metal: bool, selected: Option<&str>, uuid: Option<&str>) -> Device {
+    if metal {
+        return probe(true, selected).await;
+    }
+    let env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    let visible = selected.or(env.as_deref());
+    let report = output("nvidia-smi", &[
+        "--query-gpu=index,memory.total,compute_cap,name,memory.used,utilization.gpu,temperature.gpu,memory.free,power.draw,power.limit,driver_version,uuid",
+        "--format=csv,noheader,nounits",
+    ]).await;
+    measured_gpu(&report, uuid, visible)
 }
 
 #[cfg(test)]

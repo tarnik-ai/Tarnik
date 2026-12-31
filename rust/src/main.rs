@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 use tarnik_server::{
     device::Device,
     diagnostics,
-    engine::{EngineError, Worker},
+    engine::{EngineError, Worker, WorkerInfo},
     generate::{Input, Runtime, Sender, Tokens, nano::Nano},
     launch::{Args, Launch},
     media, messages,
@@ -46,9 +46,9 @@ struct Server {
     address: SocketAddr,
     text: Text,
     worker: AsyncMutex<Worker>,
-    version: String,
+    info: tokio::sync::watch::Receiver<WorkerInfo>,
     stats: Mutex<info::Stats>,
-    device: AsyncMutex<Option<(Instant, Device)>>,
+    device: AsyncMutex<Option<(Instant, Option<String>, Device)>>,
     started: Instant,
     modified: String,
     shutdown: CancellationToken,
@@ -680,16 +680,7 @@ async fn serve(args: Args) -> Result<(), String> {
             Err(EngineError::Cancelled) => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
-    let version = if worker.version.is_empty() {
-        if args.mistral_nano {
-            "mistral-nano (unversioned)"
-        } else {
-            "qwen4_fast (unversioned)"
-        }
-        .into()
-    } else {
-        worker.version.clone()
-    };
+    let info = worker.info();
     let shutdown = CancellationToken::new();
     let app = Arc::new(Server {
         args,
@@ -697,7 +688,7 @@ async fn serve(args: Args) -> Result<(), String> {
         address,
         text,
         worker: AsyncMutex::new(worker),
-        version,
+        info,
         stats: Mutex::default(),
         device: AsyncMutex::default(),
         started: Instant::now(),
@@ -716,7 +707,7 @@ async fn serve(args: Args) -> Result<(), String> {
     }
     diagnostics::line(format_args!(
         "[serve] Tarnik listening on http://{address} ({})",
-        app.version
+        app.version()
     ));
     let server = axum::serve(
         listener,

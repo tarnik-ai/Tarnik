@@ -2,7 +2,7 @@
 """
 Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
 Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ settings,
-worker capacity checks, native command defaults and background Windows processes.
+worker capacity checks, native command defaults, runtime telemetry and background Windows processes.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -425,7 +426,28 @@ def _lcp_and_crc32(prev: array.array, cur: array.array) -> Tuple[int, int]:
     return lo, zlib.crc32(mc[:lo]) & 0xFFFFFFFF
 
 
-def probe_gpu_memory() -> Dict[str, Any]:
+def _iq_worker_info(record: str) -> Tuple[Optional[str], Dict[str, Any]]:
+    # Accept only the versioned native record, never arbitrary worker keys or paths.
+    match = re.fullmatch(
+        r"(rust|cpp) ([a-f0-9]{40}|-) (true|false|-) (IQ3_XXS|IQ4_XS|-) "
+        r"(bf16|int8|int4) ([0-9]{1,9}) ([1-9][0-9]{0,8}) ([0-9]{1,2}) "
+        r"(off|cpu|cuda) ([01]) ([0-9]{1,2}\.[0-9]) ([0-9a-f]{32})", record)
+    if not match or int(match[8]) > 32:
+        return None, {}
+    host, revision, dirty, quant, kv, resident, chunk, slots, vision, dflash, cc, gpu_uuid = match.groups()
+    commit = revision if revision != "-" else None
+    return gpu_uuid, {
+        "engine_name": "Tarnik", "host_runtime": host, "engine_build": commit,
+        "git_commit": commit, "git_dirty": None if dirty == "-" else dirty == "true",
+        "quantization": quant if quant != "-" else None, "kv_type": kv,
+        "kv_resident_tokens": int(resident), "prefill_chunk_size": int(chunk),
+        "prefix_cache_enabled": int(slots) > 0, "prefix_cache_slots": int(slots),
+        "vision_enabled": vision != "off", "vision_device": vision if vision != "off" else None,
+        "dflash_enabled": dflash == "1", "gpu_compute_capability": cc,
+    }
+
+
+def probe_gpu_memory(gpu_uuid: Optional[str] = None) -> Dict[str, Any]:
     """Query live GPU VRAM (CUDA via nvidia-smi) or Unified Memory (macOS via vm_stat/sysctl)."""
     if sys.platform == "darwin":
         try:
@@ -458,7 +480,8 @@ def probe_gpu_memory() -> Dict[str, Any]:
         lines = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--query-gpu=index,memory.total,compute_cap,name,memory.used,utilization.gpu,temperature.gpu,"
+                "memory.free,power.draw,power.limit,driver_version,uuid",
                 "--format=csv,noheader,nounits",
             ],
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -466,39 +489,39 @@ def probe_gpu_memory() -> Dict[str, Any]:
             stderr=subprocess.DEVNULL,
             timeout=2,
         ).strip().splitlines()
-        gpus = []
-        for ln in lines:
-            parts = [p.strip() for p in ln.split(",")]
-            if len(parts) >= 4:
-                def _opt_int(val: str) -> Optional[int]:
-                    try:
-                        return int(float(val))
-                    except Exception:
-                        return None
-                gpus.append((
-                    parts[0],
-                    parts[1],
-                    _opt_int(parts[2]),
-                    _opt_int(parts[3]),
-                    _opt_int(parts[4]) if len(parts) > 4 else None,
-                    _opt_int(parts[5]) if len(parts) > 5 else None,
-                ))
-        if not gpus:
+        first = os.environ.get("CUDA_VISIBLE_DEVICES", "all").split(",")[0].strip()
+        matches = []
+        for line in lines:
+            row = [part.strip() for part in line.split(",")]
+            if len(row) < 4 or not row[0].isdigit():
+                continue
+            row += [""] * (12 - len(row))
+            if gpu_uuid:
+                selected = row[11].startswith("GPU-") and row[11][4:].replace("-", "").lower() == gpu_uuid
+            elif first.startswith("GPU-"):
+                selected = row[11].startswith(first)
+            else:
+                selected = len(lines) == 1 and first in ("all", row[0])
+            if selected:
+                matches.append(row)
+        if len(matches) != 1:
             return {}
-        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-        pick = None
-        if cvd and cvd not in ("all", "-1"):
-            first_id = cvd.split(",")[0].strip()
-            pick = next((g for g in gpus if g[0] == first_id), None)
-        if pick is None:
-            pick = max(gpus, key=lambda g: (g[3] or 0))
+        gpu = matches[0]
+
+        def number(i: int, cast=int):
+            try:
+                n = float(gpu[i])
+                return cast(n) if math.isfinite(n) and n >= 0 else None
+            except (ValueError, OverflowError):
+                return None
+
         return {
-            "gpu_name": pick[1],
-            "gpu_vram_used_mb": pick[2],
-            "gpu_vram_total_mb": pick[3],
-            "gpu_util_pct": pick[4],
-            "gpu_temp_c": pick[5],
-            "memory_type": "vram",
+            "gpu_index": int(gpu[0]), "gpu_name": gpu[3], "memory_type": "vram",
+            "gpu_compute_capability": gpu[2] if re.fullmatch(r"[0-9]+\.[0-9]+", gpu[2]) else None,
+            "gpu_vram_total_mb": number(1), "gpu_vram_used_mb": number(4),
+            "gpu_util_pct": number(5), "gpu_temp_c": number(6), "gpu_vram_free_mb": number(7),
+            "gpu_power_w": number(8, float), "gpu_power_limit_w": number(9, float),
+            "gpu_driver_version": gpu[10] if re.fullmatch(r"[0-9.]+", gpu[10]) else None,
         }
     except Exception:
         return {}
@@ -1455,6 +1478,8 @@ class EngineWorker:
             raise
 
     def _wait_for_ready(self) -> None:
+        gpu_uuid, fields = None, {}
+        version = ""
         self.cancel_id_supported = False
         self.cancel_supported = False
         self.delta_prompt_supported = False
@@ -1467,7 +1492,25 @@ class EngineWorker:
                 rc = self.proc.wait()
                 raise RuntimeError(f"Engine exited before READY (rc={rc})")
             s = line.strip()
+            if s.startswith("TARNIK_IQ_V1 "):
+                gpu_uuid, fields = _iq_worker_info(s.split(" ", 1)[1])
+                continue
             if s == "READY":
+                self.engine_version = version
+                if version != "unknown" and re.fullmatch(r"[a-zA-Z0-9._+-]{1,160}", version):
+                    fields.update(build_info=version, engine_version=version)
+                if version.startswith("tarnik-"):
+                    fields["engine_name"] = "Tarnik"
+                if "dflash_enabled" in fields:
+                    fields["speculative_mode"] = self.default_mode
+                if fields.get("engine_name") == "Tarnik" and sys.platform.startswith("linux"):
+                    with suppress(OSError):
+                        digest = hashlib.sha256()
+                        with open(f"/proc/{self.proc.pid}/exe", "rb") as exe:
+                            for block in iter(lambda: exe.read(1024 * 1024), b""):
+                                digest.update(block)
+                        fields["binary_sha256"] = fields["engine_binary_sha256"] = digest.hexdigest()
+                self.runtime_info = gpu_uuid, fields
                 print("[serve] Engine READY (weights resident in VRAM).", flush=True)
                 return
             if s.startswith("CAPS"):
@@ -1489,7 +1532,7 @@ class EngineWorker:
                 )
                 continue
             if s.startswith("version:"):
-                self.engine_version = s[len("version:"):].strip()
+                version = s[len("version:"):].strip()
             if s:
                 print(f"[engine] {s}", flush=True)
 
@@ -1551,6 +1594,8 @@ class EngineWorker:
             thread.join(timeout=2)
             self._stderr_thread = None
         self.proc = None
+        self.engine_version = ""
+        self.runtime_info = None, {}
         self._last_prompt_arr = None
 
     def stream_tokens(
@@ -2144,6 +2189,7 @@ class ServerContext:
         self.prompt_seconds_total: float = 0.0
         self.completion_seconds_total: float = 0.0
         self.decode_total: int = 0
+        self._mem_gpu_uuid: Optional[str] = None
         self._mem_cache_ts: float = 0.0
         self._mem_cache: Dict[str, Any] = {}
 
@@ -2212,19 +2258,21 @@ class ServerContext:
                 if finish_reason:
                     self.last_finish_reason = finish_reason
 
-    def _get_gpu_memory_cached(self) -> Dict[str, Any]:
+    def _get_gpu_memory_cached(self, gpu_uuid: Optional[str]) -> Dict[str, Any]:
         now = time.monotonic()
         with self._stats_lock:
-            if self._mem_cache_ts > 0.0 and (now - self._mem_cache_ts) < 2.0:
+            if self._mem_gpu_uuid == gpu_uuid and self._mem_cache_ts > 0.0 and (now - self._mem_cache_ts) < 2.0:
                 return dict(self._mem_cache)
-        mem = probe_gpu_memory()
+        mem = probe_gpu_memory(gpu_uuid)
         with self._stats_lock:
+            self._mem_gpu_uuid = gpu_uuid
             self._mem_cache = mem
             self._mem_cache_ts = time.monotonic()
             return dict(self._mem_cache)
 
     def get_telemetry(self) -> Dict[str, Any]:
-        mem = self._get_gpu_memory_cached()
+        gpu_uuid, fields = getattr(self.worker, "runtime_info", (None, {}))
+        mem = self._get_gpu_memory_cached(gpu_uuid)
         with self._stats_lock:
             snap = {
                 "requests_total": self.requests_total,
@@ -2244,7 +2292,10 @@ class ServerContext:
             "status": "ok",
             "service": "qwen4_fast",
             "model": self.model_id,
-            "backend": self.backend_desc,
+            "server_runtime": "python",
+            "model_id": self.model_id,
+            "model_aliases": [] if self.model_id == LEGACY_MODEL_ID else [LEGACY_MODEL_ID],
+            "backend": "custom" if self.backend_desc.startswith("custom (") else self.backend_desc,
             "track": self.track,
             "max_seq": self.max_seq,
             "mode": getattr(self.worker, "default_mode", "hybrid"),
@@ -2257,6 +2308,8 @@ class ServerContext:
             "pid": os.getpid(),
             "uptime_sec": round(time.monotonic() - self.start_time, 1),
             **snap,
+            **mem,
+            **fields,
             "vram_used_mb": mem.get("gpu_vram_used_mb"),
             "vram_total_mb": mem.get("gpu_vram_total_mb"),
             "gpu_vram_used_mb": mem.get("gpu_vram_used_mb"),

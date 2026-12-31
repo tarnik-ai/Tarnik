@@ -200,8 +200,10 @@ static bool write_gguf(const std::string& path, uint32_t version,
     w.raw((const uint8_t*)"GGUF", 4);
     w.u32(version);
     w.u64(tensors.size());
-    const int n_kv = 7;
+    // Tarnik modification: verify the file type is read from GGUF metadata.
+    const int n_kv = 8;
     w.u64(n_kv);
+    w.str("general.file_type"); w.u32(4); w.u32(23);
     w.str("general.alignment"); w.u32(4); w.u32(32);
     w.str("tokenizer.chat_template"); w.u32(8); w.str("{{template}}");  // skipped KV
     w.str("qwen4exp.ple.layer_multipliers"); w.u32(9); w.u32(11); w.u64(3);
@@ -359,6 +361,7 @@ static int synthetic_main() {
     if (!r.open_with_spec(tiny_spec(), path, err)) {
         std::fprintf(stderr, "FAIL: open_with_spec: %s\n", err.c_str()); return 1;
     }
+    CHECK(r.file_type == 23, "declared GGUF file type");
     auto rd = [&](const std::string& name) {
         const Entry* e = r.find(name);
         if (!e) { CHECK(false, ("missing entry " + name).c_str()); return std::vector<uint8_t>(); }

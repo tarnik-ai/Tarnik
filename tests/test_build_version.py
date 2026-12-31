@@ -47,6 +47,12 @@ class BuildVersionTest(unittest.TestCase):
                 self.assertIn("-DTARNIK_RUST_HOST", out)
                 self.assertIn(f"-o custom target/release/{name} ", out)
                 self.assertIn("custom target/release/libtarnik_host.a", out)
+            # Tarnik modification: source archives have no verified dirty state.
+            revision = "abcd1234" * 5
+            out = subprocess.check_output(["bash", "tools/build_iq.sh"], cwd=tree,
+                                          env=dict(env, GITHUB_SHA=revision), text=True)
+            self.assertIn(f'-DTARNIK_GIT_COMMIT="{revision}"', out)
+            self.assertNotIn("TARNIK_GIT_DIRTY", out)
             (tree / "VERSION").write_text("")
             result = subprocess.run(["bash", "tools/build_iq.sh"], cwd=tree, env=env,
                                     capture_output=True)

@@ -1,6 +1,7 @@
 #pragma once
 // Direct GGUF v3 trunk reader for engine_iq (Qwen4-35B-A3B).
 // Tarnik modification: optional Rust reads directly into native expert slots on Linux.
+// Tarnik modification: retain the declared GGUF file type for worker telemetry.
 //
 // Produces, per entry name, exactly the bytes tools/pack_gguf_iq.py
 // pack_target_gguf() would write into a .q4iq file (raw pass-through,
@@ -233,6 +234,7 @@ struct Entry {
 class TrunkReader {
 public:
     TrunkSpec spec;
+    uint32_t file_type = UINT32_MAX;
     std::vector<Entry> entries;
     std::unordered_map<std::string, size_t> by_name;
 
@@ -240,6 +242,7 @@ public:
     void close() {
         for (auto& s : shards_) if (s.fp) { std::fclose(s.fp); s.fp = nullptr; }
         shards_.clear(); tensors_.clear(); entries.clear(); by_name.clear();
+        file_type = UINT32_MAX;
         ple_mult_.clear(); ple_offs_.clear(); ple_vsz_.clear();
     }
     bool is_open() const { return !shards_.empty(); }
@@ -590,6 +593,10 @@ private:
                 if (key == "qwen4exp.ple.layer_multipliers") cap = &ple_mult_;
                 else if (key == "qwen4exp.ple.head_offsets") cap = &ple_offs_;
                 else if (key == "qwen4exp.ple.head_vocab_sizes") cap = &ple_vsz_;
+            }
+            if (first_shard && key == "general.file_type" && vt == 4) {
+                if (!c.u32(file_type)) { std::fclose(fp); err = "truncated file type KV"; return false; }
+                continue;
             }
             if (key == "general.alignment") {
                 uint32_t v32;
