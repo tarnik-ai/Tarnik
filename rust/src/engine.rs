@@ -119,6 +119,29 @@ pub struct WorkerInfo {
 }
 
 impl WorkerInfo {
+    fn iq_config(&mut self, record: &str) {
+        let parts: Vec<_> = record.split(' ').collect();
+        let [
+            drafter @ ("dflash2" | "off"),
+            reserve,
+            profile @ ("0" | "1"),
+            ple @ ("ram" | "direct"),
+        ] = parts.as_slice()
+        else {
+            return;
+        };
+        let Ok(mib) = reserve.parse::<u32>() else {
+            return;
+        };
+        if self.fields["dflash_enabled"] != (*drafter != "off") || mib > i32::MAX as u32 {
+            return;
+        }
+        self.fields["drafter"] = json!((*drafter != "off").then_some(drafter));
+        self.fields["vram_reserve_mib"] = json!(mib);
+        self.fields["expert_profile"] = json!(*profile == "1");
+        self.fields["ple_io"] = json!(ple);
+    }
+
     fn iq(record: &str) -> Option<Self> {
         let pattern = regex::Regex::new(concat!(
             r"^(rust|cpp) ([a-f0-9]{40}|-) (true|false|-) (IQ3_XXS|IQ4_XS|-) ",
@@ -257,6 +280,13 @@ pub struct Worker {
 }
 
 impl Worker {
+    // A worker can exit between requests, before generate() observes the exit.
+    pub fn is_running(&mut self) -> bool {
+        self.process
+            .as_mut()
+            .is_some_and(|p| matches!(p.child.try_wait(), Ok(None)))
+    }
+
     pub fn info(&self) -> tokio::sync::watch::Receiver<WorkerInfo> {
         self.info.subscribe()
     }
@@ -393,6 +423,8 @@ impl Worker {
             }
             if let Some(record) = line.strip_prefix("TARNIK_IQ_V1 ") {
                 info = WorkerInfo::iq(record).unwrap_or_default();
+            } else if let Some(record) = line.strip_prefix("TARNIK_IQ_CONFIG_V1 ") {
+                info.iq_config(record);
             } else if let Some(version) = line.strip_prefix("version:") {
                 self.version = version.trim().to_owned();
             } else if let Some(caps) = line.strip_prefix("CAPS ") {
@@ -786,11 +818,41 @@ mod tests {
         worker
     }
 
+    #[test]
+    fn config_requires_a_matching_snapshot() {
+        let mut info = WorkerInfo::default();
+        info.iq_config("dflash2 192 1 ram");
+        assert!(info.fields.is_null());
+        info = WorkerInfo::iq(&format!(
+            "rust - - - bf16 0 128 0 off 1 8.6 {}",
+            "a".repeat(32)
+        ))
+        .unwrap();
+        let before = info.fields.clone();
+        for invalid in [
+            "off 123 0 ram",
+            "dflash2 123 1",
+            "dflash2 -1 1 ram",
+            "other 123 1 ram",
+            "dflash2 123 1 ram /private",
+            "dflash2 123 2 direct",
+        ] {
+            info.iq_config(invalid);
+            assert_eq!(info.fields, before);
+        }
+        info.iq_config("dflash2 0 0 direct");
+        assert_eq!(info.fields["drafter"], "dflash2");
+        assert_eq!(info.fields["expert_profile"], false);
+        assert_eq!(info.fields["vram_reserve_mib"], 0);
+        assert_eq!(info.fields["ple_io"], "direct");
+    }
+
     #[tokio::test]
     async fn worker_snapshot_tracks_restarts() {
-        let mut worker = fixture("print('version: first\\nTARNIK_IQ_V1 cpp - - - int8 0 256 3 cpu 1 8.6 ' + 'a'*32 + '\\nREADY'); input()").await;
+        let mut worker = fixture("print('version: first\\nTARNIK_IQ_V1 cpp - - - int8 0 256 3 cpu 1 8.6 ' + 'a'*32 + '\\nTARNIK_IQ_CONFIG_V1 dflash2 192 1 ram\\nREADY'); input()").await;
         let info = worker.info();
         assert_eq!(info.borrow().fields["prefix_cache_slots"], 3);
+        assert_eq!(info.borrow().fields["drafter"], "dflash2");
         worker.stop().await;
         assert!(info.borrow().fields.is_null());
         *worker.cmd.last_mut().unwrap() = "print('version: second\\nREADY'); input()".into();

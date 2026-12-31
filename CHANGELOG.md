@@ -14,6 +14,7 @@ The launcher and CUDA IQ options follow the public upstream [launch discussion](
 
 ### Optional Rust components
 
+- [Rust server telemetry](docs/api-telemetry.md) now reports the IQ worker's GPU count, current PCIe link and one-way bandwidth, speculative algorithm and drafter, VRAM reserve, expert profile status, PLE mode and default thinking budget. Rebuild both the server and worker for all fields. Unknown model selectors return 404 and conflicting selectors return 400.
 - The [Rust server](rust/README.md) reuses a persistent `--serve-stdin` worker for Chat, Responses and Messages, including streaming, tool calls, cancellation and per-request thinking budgets. After building it, use `qwen4 serve --rust` with a launcher from this checkout. Omit `--rust` to return to Python.
 - The [Linux Rust Host](rust/host/README.md) can be selected separately at build time. It handles parts of KV planning, expert placement, prefix checks, sampling history and model I/O. The native engine retains GPU allocation, transfers and kernels.
 - [EXLR8 v4](rust/exlr8/README.md) adds experimental CPU text paths for Qwen4 v3-24g, v3-32g and Mistral 5 Nano, plus [Tekken v15](rust/tekken/README.md) text encoding and [full-vocabulary comparisons](rust/exlr8/README.md#full-vocabulary-comparisons). Nano chat is text-only and greedy. Model data and vocabularies are supplied separately.

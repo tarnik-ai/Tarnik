@@ -128,6 +128,31 @@ pub async fn probe(metal: bool, selected: Option<&str>) -> Device {
     select_gpu(&report, visible.unwrap_or_default())
 }
 
+fn pcie(fields: &[&str], live: &mut Value) {
+    let link = |i: usize| {
+        let generation = fields.get(i)?.parse::<u8>().ok()?;
+        let width = fields.get(i + 1)?.parse::<u8>().ok()?;
+        (generation > 0 && matches!(width, 1 | 2 | 4 | 8 | 12 | 16 | 32))
+            .then_some((generation, width))
+    };
+    let Some((generation, width)) = link(0) else {
+        return;
+    };
+    let mut label = format!("Gen{generation} x{width}");
+    if let Some((g, w)) = link(2)
+        && (g, w) != (generation, width)
+    {
+        label.push_str(&format!(" (max Gen{g} x{w})"));
+    }
+    live["pcie"] = json!(label);
+    // One direction, decimal GB/s after link encoding (not measured throughput).
+    if let Some(rate) = [2.5, 5., 8., 16., 32.].get(usize::from(generation - 1)) {
+        let efficiency = if generation < 3 { 0.8 } else { 128. / 130. };
+        let bandwidth = rate * efficiency * f64::from(width) / 8.;
+        live["pcie_gb_s"] = json!((bandwidth * 100.).round() / 100.);
+    }
+}
+
 // Keep the launcher's VRAM-based selection policy out of runtime measurements.
 fn measured_gpu(csv: &str, uuid: Option<&str>, visible: Option<&str>) -> Device {
     let single = csv.lines().count() == 1;
@@ -152,6 +177,9 @@ fn measured_gpu(csv: &str, uuid: Option<&str>, visible: Option<&str>) -> Device 
             "gpu_power_w":watts(8), "gpu_power_limit_w":watts(9),
             "gpu_driver_version":f.get(10).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')),
         });
+        if uuid.is_some() {
+            pcie(&f[12..], &mut gpu.live);
+        }
         Some(gpu)
     });
     match (rows.next(), rows.next()) {
@@ -166,16 +194,44 @@ pub async fn telemetry(metal: bool, selected: Option<&str>, uuid: Option<&str>) 
     }
     let env = std::env::var("CUDA_VISIBLE_DEVICES").ok();
     let visible = selected.or(env.as_deref());
-    let report = output("nvidia-smi", &[
-        "--query-gpu=index,memory.total,compute_cap,name,memory.used,utilization.gpu,temperature.gpu,memory.free,power.draw,power.limit,driver_version,uuid",
-        "--format=csv,noheader,nounits",
-    ]).await;
+    let base = "--query-gpu=index,memory.total,compute_cap,name,memory.used,utilization.gpu,temperature.gpu,memory.free,power.draw,power.limit,driver_version,uuid";
+    let format = "--format=csv,noheader,nounits";
+    let extended = format!(
+        "{base},pcie.link.gen.current,pcie.link.width.current,pcie.link.gen.max,pcie.link.width.max"
+    );
+    let mut report = output("nvidia-smi", &[&extended, format]).await;
+    if report.is_empty() {
+        // Older drivers reject the entire query if a PCIe field is unsupported.
+        report = output("nvidia-smi", &[base, format]).await;
+    }
     measured_gpu(&report, uuid, visible)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_link_is_bound_to_one_worker_device() {
+        let row = "0, 12288, 8.6, A, 5, 2, 20, 12283, 10, 200, 600, GPU-aa-bb";
+        for (generation, bandwidth) in [(1, 4.), (2, 8.), (3, 15.75), (4, 31.51), (5, 63.02)] {
+            let csv = format!("{row}, {generation}, 16, 5, 16");
+            let gpu = measured_gpu(&csv, Some("aabb"), None);
+            assert_eq!(gpu.live["pcie_gb_s"], bandwidth);
+        }
+        for fields in ["", ", N/A, 16, 4, 16", ", 4, 0", ", 6, 16"] {
+            let gpu = measured_gpu(&format!("{row}{fields}"), Some("aabb"), None);
+            assert_eq!(gpu.mib, 12288);
+            assert!(gpu.live.get("pcie_gb_s").is_none());
+        }
+        for csv in [
+            String::new(),
+            format!("{row}\n{row}"),
+            row.replace("aa-bb", "cc-dd"),
+        ] {
+            assert!(measured_gpu(&csv, Some("aabb"), Some("0")).live.is_null());
+        }
+    }
 
     #[test]
     fn visibility_and_worker_selection() {

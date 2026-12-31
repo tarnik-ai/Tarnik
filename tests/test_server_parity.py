@@ -5,6 +5,7 @@
 
 The worker returns scripted token records, never model predictions or benchmarks.
 Tarnik modification: exercise IQ worker telemetry and legacy discovery on both servers.
+Tarnik modification: verify effective IQ configuration, device and model binding.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -78,10 +79,12 @@ def worker(trace):
     print("version: parity-worker")
     if "--mmproj" in sys.argv:
         print("TARNIK_IQ_V1 rust", "a" * 40, "true IQ3_XXS int8 65536 8192 2 cpu 1 8.6", "b" * 32)
+        print("TARNIK_IQ_CONFIG_V1 dflash2 192 1 ram")
     elif "--bad-runtime" in sys.argv:
         print("TARNIK_IQ_V1 cpp - - - int4 0 512 99 off 0 8.6", "b" * 32, "/private/file")
     elif "--no-prefix-cache" in sys.argv:
         print("TARNIK_IQ_V1 cpp - - - int4 0 512 0 off 0 8.6", "c" * 32)
+        print("TARNIK_IQ_CONFIG_V1 off 128 0 /private/file")
     caps = ["cancel_id"] if fd else []
     if "--allow-sampling" in sys.argv:
         caps.extend(["sample_penalties", "sample_history", "sample_rng_resume"])
@@ -179,6 +182,7 @@ def chat(text, **kwargs):
 class _ServerCase(unittest.TestCase):
     options = ()
     worker_args = ()
+    model_id = "parity"
 
     @classmethod
     def setUpClass(cls):
@@ -197,7 +201,7 @@ class _ServerCase(unittest.TestCase):
         cmd = [binary] if binary else module + ["--reference", "--models-dir", str(root), "--no-log-file"]
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
         cmd.extend(["--host", "127.0.0.1", "--port", str(cls.port), "--tokenizer", str(root),
-                    "--model-id", "parity", "--mode", "nospec", "--engine-cmd", join(native),
+                    "--model-id", cls.model_id, "--mode", "nospec", "--engine-cmd", join(native),
                     "--api-key", "parity-fixture", *cls.options])
         env = {k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")}
         env["QWEN4_ENGINE_READ_TIMEOUT"] = "1.5"
@@ -209,7 +213,7 @@ case "$1" in
   --query-gpu=index,name,memory.total,*) echo '0, Fixture, 12288, 8.6' ;;
   --query-gpu=index,name,memory.used,*) echo '0, Fixture, 333, 12288, 42, 58' ;;
   *) echo '0, 32768, 12.0, Other, 1, 2, 3, 32767, N/A, N/A, 600.0, GPU-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
-     echo '1, 12288, 8.6, Fixture, 333, 42, 58.75, 11955, 42.25, N/A, 600.0, GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb' ;;
+     echo '1, 12288, 8.6, Fixture, 333, 42, 58.75, 11955, 42.25, N/A, 600.0, GPU-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb, 3, 8, 4, 16' ;;
 esac
 echo "$1" >> "$TEST_GPU_QUERIES"
 """)
@@ -724,6 +728,9 @@ class DisabledRuntime(_ServerCase):
         self.assertIsNone(row["git_dirty"])
         self.assertIsNone(row["quantization"])
         self.assertIsNone(row["engine_build"])
+        self.assertNotIn("ple_io", row)
+        self.assertNotIn("vram_reserve_mib", row)
+        self.assertNotIn("pcie", row)
         if sys.platform.startswith("linux"):
             self.assertIsNone(row["gpu_vram_total_mb"])
 
@@ -744,6 +751,77 @@ class VisionDiscovery(_ServerCase):
             self.assertIs(type(row[key]), type(value), key)
         for private in ("fixture.gguf", "GPU-bbbbbbbb", "b" * 32, sys.executable):
             self.assertNotIn(private, json.dumps(row))
+
+    @unittest.skipUnless(os.getenv("TARNIK_TEST_SERVER"), "Rust telemetry extension")
+    def test_instance_binding_and_budget(self):
+        mapping = self.request("/api/v1/models")["models"]
+        self.assertEqual([m["key"] for m in mapping], ["parity", serve.LEGACY_MODEL_ID])
+        self.request(CHAT, chat("hi", thinking_budget=8))
+        for m in mapping:
+            row = self.request("/v1/telemetry?model=" + m["key"])
+            self.assertEqual([i["id"] for i in m["loaded_instances"]], [row["model_id"]])
+            self.assertEqual(row["model"], "parity")
+            self.assertEqual(row["model_aliases"], [serve.LEGACY_MODEL_ID])
+            self.assertIs(row["dflash_enabled"], True)
+            self.assertEqual(row["spec"], "off")
+            self.assertIsNone(row["drafter"])
+            self.assertIs(row["expert_profile"], True)
+            self.assertEqual(row["ple_io"], "ram")
+            self.assertEqual(row["vram_reserve_mib"], 192)
+            self.assertEqual(row["reasoning_budget_tokens"], 0)
+            self.assertEqual(row["gpu_count"], 1)
+            if sys.platform.startswith("linux"):
+                self.assertEqual(row["pcie"], "Gen3 x8 (max Gen4 x16)")
+                self.assertEqual(row["pcie_gb_s"], 7.88)
+        for query, status in [("model=other", 404), ("model=", 400),
+                              ("model=parity&model=other", 400), ("model=parity&model_id=other", 400)]:
+            error = self.request("/v1/telemetry?" + query, status=status)
+            self.assertEqual(set(error), {"error"})
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and os.getenv("TARNIK_TEST_SERVER"),
+                         "Linux Rust worker digest and mock GPU")
+    def test_original_telemetry_contract(self):
+        self.request(CHAT, chat("hi"))
+        row = self.request("/v1/telemetry")
+        # 3a4885a after a completed request. These three readings can be unavailable.
+        nullable = {"sampling_candidate_limit", "gpu_power_limit_w", "last_timing_complete"}
+        fields = {
+            str: ("status service model backend track mode default_reasoning_effort last_finish_reason "
+                  "last_stop_reason last_response_id server_runtime model_id build_info engine_version "
+                  "gpu_compute_capability gpu_driver_version gpu_name memory_type speculative_mode "
+                  "engine_name host_runtime engine_build git_commit quantization kv_type vision_device "
+                  "binary_sha256 engine_binary_sha256"),
+            int: ("max_seq sampling_candidate_limit default_top_k pid requests_total active_requests "
+                  "last_prompt_tokens last_completion_tokens gpu_index gpu_vram_free_mb vram_used_mb "
+                  "vram_total_mb gpu_vram_used_mb gpu_vram_total_mb gpu_util_pct gpu_temp_c "
+                  "kv_resident_tokens prefill_chunk_size prefix_cache_slots"),
+            float: ("default_temp default_top_p uptime_sec gpu_power_w gpu_power_limit_w last_prefill_tps "
+                  "last_decode_tps last_avg_accept"),
+            bool: ("sampling_enabled last_timing_complete git_dirty prefix_cache_enabled vision_enabled "
+                  "dflash_enabled"),
+            list: "model_aliases",
+        }
+        for kind, names in fields.items():
+            for name in names.split():
+                if row[name] is not None or name not in nullable:
+                    self.assertIs(type(row[name]), kind, name)
+
+    @unittest.skipUnless(os.getenv("TARNIK_TEST_SERVER"), "Rust telemetry extension")
+    def test_shared_alias_is_local_to_each_server(self):
+        class Other(_ServerCase):
+            model_id = "other"
+            worker_args = ("--no-prefix-cache",)
+
+        self.addCleanup(Other.doClassCleanups)
+        Other.setUpClass()
+        other = Other()
+        path = "/v1/telemetry?model=" + serve.LEGACY_MODEL_ID
+        first, second = self.request(path), other.request(path)
+        self.assertEqual((first["model_id"], first["kv_type"]), ("parity", "int8"))
+        self.assertEqual((second["model_id"], second["kv_type"]), ("other", "int4"))
+        self.assertNotIn("expert_profile", second)
+        self.assertNotIn("pcie", second)
+        other.request("/v1/telemetry?model=parity", status=404)
 
     def test_worker_vision_flag(self):
         self.assertTrue(self.request("/health")["vision"])

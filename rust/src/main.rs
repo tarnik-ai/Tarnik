@@ -48,7 +48,7 @@ struct Server {
     worker: AsyncMutex<Worker>,
     info: tokio::sync::watch::Receiver<WorkerInfo>,
     stats: Mutex<info::Stats>,
-    device: AsyncMutex<Option<(Instant, Option<String>, Device)>>,
+    device: AsyncMutex<Option<(Instant, tokio::sync::watch::Receiver<WorkerInfo>, Device)>>,
     started: Instant,
     modified: String,
     shutdown: CancellationToken,
@@ -250,7 +250,7 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
         );
     }
     if method == Method::GET {
-        return app.get(path).await;
+        return app.get(path, req.uri().query()).await;
     }
     if method != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();

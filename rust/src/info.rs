@@ -144,12 +144,17 @@ impl Server {
 
     async fn telemetry(&self) -> Value {
         let mut cache = self.device.lock().await;
-        let worker = self.info.borrow().clone();
-        if !self.args.mistral_nano
-            && cache.as_ref().is_none_or(|(at, id, _)| {
-                *id != worker.gpu_uuid || at.elapsed() >= Duration::from_secs(2)
-            })
+        // The watch version changes even when a replacement worker uses the same GPU.
+        let mut rx = self.info.clone();
+        let mut worker = rx.borrow_and_update().clone();
+        if self.args.mistral_nano
+            || (worker.gpu_uuid.is_none()
+                && !matches!(self.launch.track.as_str(), "metal" | "nvfp4"))
         {
+            *cache = None;
+        } else if cache.as_ref().is_none_or(|(at, snapshot, _)| {
+            snapshot.has_changed().unwrap_or(true) || at.elapsed() >= Duration::from_secs(2)
+        }) {
             let metal = self.launch.track == "metal" || cfg!(target_os = "macos");
             let gpu = device::telemetry(
                 metal,
@@ -157,7 +162,18 @@ impl Server {
                 worker.gpu_uuid.as_deref(),
             )
             .await;
-            *cache = Some((Instant::now(), worker.gpu_uuid, gpu));
+            if rx.has_changed().unwrap_or(true) {
+                *cache = None;
+                worker = rx.borrow().clone();
+            } else {
+                *cache = Some((Instant::now(), rx, gpu));
+            }
+        }
+        if let Ok(mut idle) = self.worker.try_lock()
+            && !idle.is_running()
+        {
+            *cache = None;
+            worker = Default::default();
         }
         let stats = self.stats.lock().unwrap();
         let last = &stats.last;
@@ -203,9 +219,24 @@ impl Server {
             v["gpu_temp_c"] = json!(gpu.temperature);
             v["memory_type"] = json!(gpu.memory);
         }
-        if let Value::Object(fields) = worker.fields {
+        if !self.args.mistral_nano {
+            v["reasoning_budget_tokens"] = json!(if self.args.reasoning_effort == "off" {
+                0
+            } else {
+                self.args.thinking_budget
+            });
+        }
+        if let Value::Object(mut fields) = worker.fields {
             if fields.contains_key("dflash_enabled") {
                 v["speculative_mode"] = json!(self.args.mode);
+                // IQ V1 identifies the complete binding of this single-device worker.
+                v["gpu_count"] = json!(worker.gpu_uuid.as_slice().len());
+                if self.args.mode == "nospec" {
+                    v["spec"] = json!("off");
+                    fields.insert("drafter".into(), Value::Null);
+                } else if let Some(drafter) = fields.get("drafter") {
+                    v["spec"] = drafter.clone();
+                }
             }
             v.as_object_mut().unwrap().extend(fields);
         }
@@ -265,7 +296,7 @@ impl Server {
             "capabilities":caps})).into_response()
     }
 
-    pub async fn get(&self, path: &str) -> Response {
+    pub async fn get(&self, path: &str, query: Option<&str>) -> Response {
         let model = &self.args.model_id;
         let max = self.launch.max_seq;
         let vision = self.launch.vision;
@@ -289,7 +320,28 @@ impl Server {
             | "/api/inference/status"
             | "/api/usage/token"
             | "/server_info"
-            | "/get_server_info" => self.telemetry().await,
+            | "/get_server_info" => {
+                let mut names = form_urlencoded::parse(query.unwrap_or_default().as_bytes())
+                    .filter(|(key, _)| matches!(key.as_ref(), "model" | "model_id"))
+                    .map(|(_, value)| value);
+                if let Some(name) = names.next() {
+                    if name.is_empty() || names.any(|other| other != name) {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error":"Invalid model selector"})),
+                        )
+                            .into_response();
+                    }
+                    if !ids.contains(&name.as_ref()) {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            Json(json!({"error":"Model not loaded"})),
+                        )
+                            .into_response();
+                    }
+                }
+                self.telemetry().await
+            }
             "/props" | "/v1/props" => {
                 json!({"default_generation_settings":{"n_ctx":max},"model_alias":model,
                 "modalities":{"vision":vision},"build_info":self.version()})

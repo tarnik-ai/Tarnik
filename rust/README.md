@@ -90,8 +90,10 @@ on the next launch to return to Python.
 
 * The CLI reports the server version. `GET /version` reports the worker's
   version. `/health`, `/v1/models`, `/v1/telemetry` and `/metrics` expose
-  health, discovery, device data and counters. Unavailable device readings
-  are null. Loopback access with a matching local Host header is trusted.
+  health, discovery, device data and counters. See the [telemetry field
+  reference](../docs/api-telemetry.md) for model aliases, worker settings and
+  PCIe measurements. Unavailable readings can be absent or null.
+  Loopback access with a matching local Host header is trusted.
   Other clients need a key. Set `QWEN4_API_KEY` before binding a non-loopback
   address. Provide your own TLS termination for remote traffic.
 * Chat, Responses and Messages support synchronous JSON and SSE. See the

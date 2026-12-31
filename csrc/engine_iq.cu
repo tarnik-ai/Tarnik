@@ -5,6 +5,7 @@
 // Tarnik modification: check FP16 Q4LG row counts, writes and final close before reporting success.
 // Tarnik modification: cap simulated VRAM at physical capacity and honor explicit expert reserves.
 // Tarnik modification: announce effective IQ settings once in the worker handshake.
+// Tarnik modification: report initialized drafter, reserve, profile and PLE separately from V1.
 //
 // Build (multi-arch fatbin):
 //   nvcc -O3 -std=c++17 --use_fast_math \
@@ -415,6 +416,9 @@ struct Qwen4IQEngine {
     std::vector<VisEnt> vis_cache;        // <= 12 entries, evict one LRU entry on overflow
     uint64_t vis_serial = 0, vis_stamp = 0;
     bool has_dflash = false;
+    const char* drafter_impl = "off";
+    int reserve_mib = 0;
+    bool profile_loaded = false;
     bool has_cvec   = false;
     float cvec_scale_mult = 1.0f;
     int df_vocab_limit = VOCAB_SIZE;
@@ -1349,6 +1353,7 @@ struct Qwen4IQEngine {
                 dl.mconv_proj = reinterpret_cast<const __nv_bfloat16*>(df_ptrs.at(dp + "mconv.proj"));
             }
             df.close();
+            drafter_impl = "dflash2";
             has_dflash = true;
             printf("Loaded DFlash2 drafter (%.1f MiB VRAM + 0-VRAM UVA codebooks)\n", df_gpu_bytes / 1048576.0);
         }
@@ -1832,6 +1837,8 @@ struct Qwen4IQEngine {
 
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
         const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4");
+        reserve_mib = vram_reserve_mb;
+        profile_loaded = loaded_prof;
         printf("Experts resident: %d/%d (%.1f%% VRAM = %.2f GiB, %s RAM = %.2f GiB, profile=%s%s) loaded in %.2fs\n",
                vram_experts, total_experts, 100.0 * vram_experts / total_experts,
                vram_exp_bytes / 1073741824.0,
@@ -5048,7 +5055,9 @@ int main(int argc, char** argv) {
                !eng.vt ? "off" : eng.vision_cpu ? "cpu" : "cuda", int(eng.has_dflash),
                eng.gpu.major, eng.gpu.minor);
         for (unsigned char byte : eng.gpu.uuid.bytes) printf("%02x", unsigned(byte));
-        printf("\nREADY\n");
+        printf("\nTARNIK_IQ_CONFIG_V1 %s %d %d %s\nREADY\n",
+               eng.drafter_impl, eng.reserve_mib, int(eng.profile_loaded),
+               eng.ple_direct_mode ? "direct" : "ram");
         fflush(stdout);
         std::ios::sync_with_stdio(false);
         std::cin.tie(nullptr);
