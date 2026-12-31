@@ -27,7 +27,7 @@ export TARNIK_SAMPLE_WORKER="$fixture/sampler"
         filters+=(--skip tokenizer::)
     fi
     cargo test --locked -p tarnik-server --lib -- --ignored --nocapture "${filters[@]}"
-    cargo build --release --locked -p tarnik-server
+    cargo build --release --locked -p tarnik-server -p tarnik-cli
 )
 bash tests/check_exlr8_tiles.sh --cpu-only
 python3 rust/host/tests/verify.py
@@ -36,7 +36,7 @@ export TARNIK_TEST_SERVER="$CARGO_TARGET_DIR/release/tarnik-server"
 "$TARNIK_TEST_SERVER" --version
 [[ $("$TARNIK_TEST_SERVER" --version) == "tarnik-server $(<VERSION)" ]]
 python3 -m unittest tests.test_server_parity
-python3 rust/tests/launch_parity.py "$TARNIK_TEST_SERVER"
+python3 rust/tests/launch_parity.py "$TARNIK_TEST_SERVER" "$CARGO_TARGET_DIR/release/tarnik"
 python3 rust/tests/worker_lifecycle.py
 if [[ -n ${TARNIK_TOKENIZER_DIR:-} ]]; then
     python3 rust/tests/media_parity.py

@@ -1,0 +1,15 @@
+[package]
+name = "tarnik-cli"
+version = "0.5.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "tarnik"
+path = "src/main.rs"
+
+[dependencies]
+tarnik-launch = { path = "../launch" }
+tokio = { version = "1", features = ["rt"] }
+toml = "1"

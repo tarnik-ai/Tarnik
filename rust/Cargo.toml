@@ -1,5 +1,5 @@
 [workspace]
-members = ["exlr8", "host", "hostio", "tekken"]
+members = ["exlr8", "host", "hostio", "tekken", "launch", "cli"]
 resolver = "3"
 
 [package]
@@ -27,7 +27,7 @@ serde = "1"
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value", "arbitrary_precision"] }
 sha2 = "0.10"
 subtle = "2"
-tarnik-hostio = { path = "hostio" }
+tarnik-launch = { path = "launch" }
 tarnik-tekken = { path = "tekken" }
 tempfile = "3"
 time = { version = "0.3", features = ["formatting"] }
@@ -39,7 +39,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-shlex = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

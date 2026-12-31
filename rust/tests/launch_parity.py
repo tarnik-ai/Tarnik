@@ -22,8 +22,10 @@ def reference(root, args):
     return json.loads(out.getvalue())
 
 
-def main(binary):
+def main(binary, launcher=None):
     binary = str(Path(binary).resolve(strict=True))
+    if launcher:
+        launcher = str(Path(launcher).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="test launch ") as tmp:
         root = Path(tmp).resolve()
         probe = root / "nvidia-smi"
@@ -66,6 +68,30 @@ esac
                     checked += 1
         print(f"{checked} launch previews matched")
         env.update(CUDA_VISIBLE_DEVICES="")
+        if launcher:
+            config_dir = root / '.config/tarnik'
+            (config_dir / 'profiles').mkdir(parents=True)
+            (config_dir / 'config.toml').write_text("max_seq = 2048\nmmproj = 'inherited.gguf'\n")
+            script = root / 'legacy.sh'
+            script.write_text("qwen4 serve --rust --model 'models/custom trunk.gguf' --pf-chunk 8192 "
+                              "--ctx-size 16k --prefix-cache-slots 0 --no-vision --ple 'table a.gguf' "
+                              "--draft 'draft.q4iq' --ple-io direct\n")
+            def cli(*argv):
+                output = subprocess.check_output([launcher, *argv], env=env, cwd=root, text=True, timeout=10)
+                assert 'private' not in output
+                return output
+            (config_dir / 'profiles/demo.toml').write_text(cli('import', str(script)))
+            assert cli('profiles').splitlines() == ['demo']
+            preview = json.loads(cli('preview', '--json', '--profile', 'demo', '--ctx-size', '32k'))
+            flags = ['--dry-run', '--json', '--no-config', '--model', str(models / 'custom trunk.gguf'),
+                     '--pf-chunk', '8192', '--max-seq', '32768', '--prefix-cache-slots', '0',
+                     '--ple', str(root / 'table a.gguf'), '--draft', str(root / 'draft.q4iq'), '--ple-io', 'direct']
+            assert preview == json.loads(subprocess.check_output([binary, *flags], env=env, cwd=root, timeout=10))
+            assert '--mmproj' not in preview['argv'] and preview['max_seq'] == 32768
+            assert json.loads(cli('preview', '--json'))['max_seq'] == 2048
+            direct = json.loads(subprocess.check_output([binary, *args], env=env, cwd=root, timeout=10))
+            assert direct['max_seq'] == 65536 and '--mmproj' not in direct['argv']
+            print('CLI, profile import, isolation and server preview matched')
         # Capacity errors should precede model I/O, including with header validation.
         with patch.dict(os.environ, env, clear=True):
             for flag, value in (("--kv-resident", "2"), ("--kv-resident", "68"),
@@ -111,4 +137,4 @@ esac
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

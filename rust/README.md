@@ -12,6 +12,14 @@ and [Tekken v15 text encoding](tekken/README.md). They carry no weights or
 vocabularies. [Nano text chat](#mistral-5-nano-text-chat) requires an explicit
 worker, tokenizer and model switch.
 
+## CLI and profiles
+
+The CLI and server share the `tarnik-launch` resolver and TOML profiles.
+[Tarnik Studio](https://github.com/tarnik-ai/tarnik-studio) is a separate desktop
+application. This workspace contains no desktop GUI or Slint dependency.
+Build only `tarnik-server` for a headless installation, or add `-p tarnik-cli`
+for `tarnik serve` and `tarnik preview`. Neither requires a desktop runtime.
+
 ## Build and preview
 
 Run from the repository root with Rust 2024, Cargo and a C toolchain. The reference

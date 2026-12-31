@@ -87,6 +87,7 @@ class Lifecycle(unittest.TestCase):
         self.proc = subprocess.Popen(
             [os.environ["TARNIK_TEST_SERVER"], "--port", str(self.port), "--tokenizer", str(root),
              "--engine-cmd", shlex.join(cmd), *flags], stderr=subprocess.PIPE if verbose else None,
+            stdin=subprocess.PIPE if "--shutdown-on-stdin-close" in flags else None,
             env={**{k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")},
                  "PATH": str(root), "DISPLAY": ":99", "OPENED": str(root / "opened"),
                  "QWEN4_API_KEY": "offline-fixture", "QWEN4_ENGINE_READ_TIMEOUT": "8"})
@@ -142,6 +143,14 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.lines()[-1], "hi")
         self.assertTrue(self.worker.is_dir())
         self.assertEqual(sum(s.isdecimal() for s in self.lines()), 1)
+
+    def test_desktop_pipe_closure_reaps_owned_worker(self):
+        self.launch(flags=("--shutdown-on-stdin-close",))
+        self.recovered()
+        self.proc.stdin.close()
+        self.assertEqual(self.proc.wait(timeout=6), 0)
+        self.assertFalse(self.worker.exists())
+        self.assertEqual(self.lines()[-1], "quit")
 
     def test_open_uses_bound_address_once_without_credentials(self):
         self.launch(flags=("--open",))

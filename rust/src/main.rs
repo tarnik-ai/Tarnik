@@ -8,7 +8,6 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri, header, uri::Authority},
     response::{Html, IntoResponse, Response},
 };
-use clap::Parser;
 use futures_util::stream;
 use serde_json::{Value, json};
 use std::{
@@ -29,7 +28,7 @@ use tarnik_server::{
     tokenizer::Tokenizer,
 };
 use tokio::{
-    net::{TcpListener, lookup_host},
+    net::TcpListener,
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc},
     time::timeout,
 };
@@ -526,6 +525,20 @@ fn describe(err: &EngineError) -> (StatusCode, &'static str, &str) {
     }
 }
 
+async fn shutdown(watch_stdin: bool) {
+    if !watch_stdin {
+        return signal().await;
+    }
+    // A private pipe also closes when the desktop launcher crashes. A detached
+    // reader keeps the runtime free to finish shutdown after an OS signal.
+    let (closed, eof) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        let _ = closed.send(());
+    });
+    tokio::select! { _ = signal() => (), _ = eof => () }
+}
+
 async fn signal() {
     #[cfg(unix)]
     {
@@ -611,24 +624,14 @@ fn open_chat(mut address: SocketAddr) {
 }
 
 async fn serve(args: Args) -> Result<(), String> {
-    let host = args.host.trim_start_matches('[').trim_end_matches(']');
-    let ip = lookup_host((host, args.port))
-        .await
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("host has no address")?
-        .ip();
-    if !ip.to_canonical().is_loopback() && args.api_key.trim().is_empty() {
-        return Err("non-loopback binding requires --api-key or QWEN4_API_KEY".into());
-    }
+    let ip = args.bind_ip().await?;
     let mut launch = args.resolve().await?;
     let nano = args
         .mistral_nano
         .then(|| Nano::load(&launch.tokenizer))
         .transpose()?;
     if args.validate_models {
-        tarnik_hostio::preflight(&launch.argv)
-            .map_err(|e| format!("model validation failed: {e}"))?;
+        launch.preflight()?;
     }
     if args.dry_run {
         let mut plan = launch.preview(args.engine_cmd.is_some());
@@ -673,7 +676,7 @@ async fn serve(args: Args) -> Result<(), String> {
         Text::Qwen(Box::new((tokenizer, tokens)))
     };
     let cmd = std::mem::take(&mut launch.argv);
-    let mut stop = Box::pin(signal());
+    let mut stop = Box::pin(shutdown(args.shutdown_on_stdin_close));
     let worker =
         match Worker::spawn_until(cmd, launch.device.clone(), args.mistral_nano, &mut stop).await {
             Ok(worker) => worker,
@@ -734,7 +737,7 @@ async fn serve(args: Args) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() {
-    let args = Args::parse();
+    let args = Args::parse_with_config();
     if !args.dry_run
         && !args.no_log_file
         && !args.log_file.is_empty()

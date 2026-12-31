@@ -1,0 +1,20 @@
+[package]
+name = "tarnik-launch"
+version = "0.5.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value", "arbitrary_precision"] }
+shlex = "1"
+tarnik-hostio = { path = "../hostio" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "net", "process", "rt", "time"] }
+toml = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
