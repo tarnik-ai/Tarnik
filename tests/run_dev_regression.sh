@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Tarnik modification: use the Unsloth F16 projector filename.
 # dev regression entrypoint. See tests/REGRESSION.md for the matrix and baselines.
 # Usage: bash tests/run_dev_regression.sh cpu|gpu|quality|all|b4
 # quality/all require GSM_MIN_CORRECT (out of 200) and HE_MIN_PASSED (out of 164).
@@ -24,7 +25,7 @@ else
 fi
 MODEL_ARGS=(--model "$M/qwen4_iq.q4iq" --ple-gguf "$M/Qwen4-35B-A3B-ngram-IQ4_NL.gguf"
             --dflash "$M/dflash2_q4.q4iq" --expert-profile ./profiles/expert_profile_q4ep.bin)
-ARGS=("${MODEL_ARGS[@]}" --ple-io ram --mmproj "$M/mmproj-F16.gguf")
+ARGS=("${MODEL_ARGS[@]}" --ple-io ram --mmproj "$M/mmproj-F16-Unsloth.gguf")
 fail=0
 ran=0
 require_bin() {

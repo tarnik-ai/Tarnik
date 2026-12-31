@@ -6,8 +6,8 @@ models="${QWEN4_MODELS_DIR:-./models}"
 iq="$models/iq3_xxs"
 # Tarnik modification: a text-only installation needs no vision projector.
 vision=""
-if [[ -f "$iq/mmproj-F16.gguf" ]]; then
-    vision="--mmproj '$iq/mmproj-F16.gguf' --vision-cpu"
+if [[ -f "$iq/mmproj-F16-Unsloth.gguf" ]]; then
+    vision="--mmproj '$iq/mmproj-F16-Unsloth.gguf' --vision-cpu"
 fi
 if [[ -z ${QWEN4_API_KEY:-} && -r $HOME/.qwen4_fast/launcher-key ]]; then
     QWEN4_API_KEY=$(<"$HOME/.qwen4_fast/launcher-key")

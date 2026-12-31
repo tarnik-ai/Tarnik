@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Tarnik modification: use the Unsloth F16 projector filename.
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")"
@@ -38,6 +39,6 @@ exec "$python" -u "./tools/serve.py" \
         --vram-reserve-mb 192
         --pf-chunk 8192
         --prefix-cache-slots 4
-        --mmproj '$shared/mmproj-F16.gguf'
+        --mmproj '$shared/mmproj-F16-Unsloth.gguf'
         --vision-cpu
     " 2>&1 | tee "$logfile"

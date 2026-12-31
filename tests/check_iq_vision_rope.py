@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modification: use the Unsloth F16 projector filename.
 """Regression: vision RoPE delta must apply during prefill, not after it.
 
 A 384x384 image splices 144 image pads into the prompt. Compressed positions
@@ -101,7 +102,7 @@ def run(a):
     with log.open("w") as f:
         subprocess.run([a.engine, *a.engine_args,
                         "--prefix-cache-slots", "4", "--stop-ids", "", "--serve-stdin",
-                        "--mmproj", str(models / "mmproj-F16.gguf"), "--vision-cpu"],
+                        "--mmproj", str(models / "mmproj-F16-Unsloth.gguf"), "--vision-cpu"],
                        input=wire, stdout=f, stderr=subprocess.STDOUT, text=True,
                        check=True, timeout=900)
     text = log.read_text()

@@ -1,9 +1,10 @@
 # FastCache 更新记录 / Changelog
 
-## Tarnik Community 0.5.1-rc.1 · source preview
+## Tarnik Community 0.5.1-rc.1 · release candidate
 
 The [0.5.0-rc.2 trial](docs/releases/0.5.0/RELEASE-READINESS.md) moved distribution to Tarnik, added a common version stamp and supported both tokenizer APIs. Both lines refuse an update if an explicit `QWEN4_DIR` disagrees with the launcher's checkout. The changes below are available from `main` and retain the Python server, model paths, native names and default inference settings.
 
+- Tarnik vision launchers now use `mmproj-F16-Unsloth.gguf`. Rename or symlink the matching Unsloth F16 file under `models/iq3_xxs/`. Keep the BF16 projector separate.
 - Preview the resolved command with `qwen4 serve --dry-run --json` or run `qwen4 serve` in the foreground. Preview requires the installed executable and tokenizer directory. It can query device information. It neither binds a port nor loads weights. The argument list is hidden for custom commands.
 - For CUDA IQ, use `--pf-chunk 4096` or `--pf-chunk 8192` and optionally `--vram-reserve-mb N` (`QWEN4_VRAM_RESERVE_MB`). Omit both for native sizing. Custom commands specify their own flags. Check memory use on the target device before reducing the reserve.
 - Windows probes use a wait handle, background processes avoid new consoles and the CLI accepts BOM-prefixed JSON. Startup hints account for the installed launcher path. Chat shows measured decode rates and no longer treats SSE events as tokens.

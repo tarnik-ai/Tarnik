@@ -6,8 +6,8 @@ models="${QWEN4_MODELS_DIR:-./models}"
 iq="$models/iq3_xxs"
 # Tarnik modification: a text-only installation needs no vision projector.
 vision=""
-if [[ -f "$iq/mmproj-F16.gguf" ]]; then
-    vision="--mmproj '$iq/mmproj-F16.gguf' --vision-cpu"
+if [[ -f "$iq/mmproj-F16-Unsloth.gguf" ]]; then
+    vision="--mmproj '$iq/mmproj-F16-Unsloth.gguf' --vision-cpu"
 fi
 host="${QWEN4_HOST:-127.0.0.1}"
 port="${QWEN4_PORT:-8080}"

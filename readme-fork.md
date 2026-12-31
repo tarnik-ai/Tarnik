@@ -1,5 +1,7 @@
 # Tarnik 遗留用法文档（原 qwen4_fast FastCache）
 
+<!-- Tarnik modification: identify the Unsloth F16 vision projector. -->
+
 这是 [Tarnik](https://github.com/tarnik-ai/Tarnik) 的遗留用法文档（原 qwen4_fast FastCache 分支），面向在本地运行 Qwen4-35B-A3B 的用户。Tarnik 是源自 [qwen4_fast](https://github.com/chenwainuo/qwen4_fast) 的独立公开项目。本文以 Linux、NVIDIA 显卡和 IQ3_XXS 为例。CUDA IQ 引擎负责推理，Python 服务提供网页聊天、OpenAI 兼容接口和 Anthropic Messages 接口，可供编程助手调用。服务启动后看到 `=== Tarnik fastcache ready ===`，就能确认用的是本项目的服务程序。
 
 已有原版 GGUF 的用户可参考 [CUDA IQ 直接加载指南](docs/gguf-live.md)，省去主干 Q4IQ 转换。
@@ -147,12 +149,14 @@ QWEN4_MODELS_DIR="$HOME/.qwen4_fast/models" \
 
 ## 可选视觉输入
 
-CUDA IQ 版支持通过聊天网页或 `/v1/chat/completions` 读取图片。先在服务环境安装 Pillow，准备与 Qwen4-35B-A3B 匹配的 `mmproj-F16.gguf`。IQ4_NL RAM 示例会在模型目录存在该文件时自动启用 CPU 视觉。其他脚本可将以下两行放进启动脚本的 `--engine-cmd` 引号内，确认文件位于模型目录。显存紧张时建议保留第二行，用 CPU 编码图像。省略第二行走 GPU 视觉路径，需要更多可用显存。
+CUDA IQ 版支持通过聊天网页或 `/v1/chat/completions` 读取图片。先在服务环境安装 Pillow，准备与 Qwen4-35B-A3B 匹配的 `mmproj-F16-Unsloth.gguf`。IQ4_NL RAM 示例会在模型目录存在该文件时自动启用 CPU 视觉。其他脚本可将以下两行放进启动脚本的 `--engine-cmd` 引号内，确认文件位于模型目录。显存紧张时建议保留第二行，用 CPU 编码图像。省略第二行走 GPU 视觉路径，需要更多可用显存。
 
 ```bash
-        --mmproj '$iq/mmproj-F16.gguf'
+        --mmproj '$iq/mmproj-F16-Unsloth.gguf'
         --vision-cpu
 ```
+
+如果下载的 Unsloth F16 文件名为 `mmproj-F16.gguf`，请将它重命名为 `mmproj-F16-Unsloth.gguf`，或在同一目录创建同名软链接。BF16 文件不能通过改名代替 F16 文件。切换到 GPU 视觉时，如遇 `[vision] cudaMalloc failed`，请提高引擎命令中的 `--vram-reserve-mb`，给视觉编码器留出显存，或恢复 `--vision-cpu`。
 
 不提供 `--mmproj` 时默认只处理文本。用 `GET /health` 检查 `vision` 字段。图片用 `image_url` 的 Base64 data URL，视频还需本机安装 ffmpeg 和 ffprobe。服务只保留最后一条用户消息中的媒体，追问时需要重新附图。相同图像可以复用视觉特征，见 `[visten] cache_hit`。启用前缀缓存后，还可以复用图前文本或包含相同图片的检查点，见 `[prefix-cache] reused` 和 `vis_matched`。
 

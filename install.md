@@ -1,5 +1,7 @@
 # 给安装 Agent 的提示词
 
+<!-- Tarnik modification: identify the Unsloth F16 vision projector. -->
+
 请帮我安装并验证 [Tarnik](https://github.com/tarnik-ai/Tarnik)（独立公开项目，源自 qwen4_fast）。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
 
 本文使用 Tarnik 主线源码和 Python 服务端。[可选 Rust 服务端](rust/README.md)可复用同一套引擎和模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
@@ -111,7 +113,7 @@ Direct 默认开启预取和 262144 行 FIFO 缓存。完整单块输入从 512 
 
 ## 6. 可选视觉模式与线程验收
 
-如果我要求识别图片，在第 3 步选择 CPU 或 GPU 视觉方案。确认 `mmproj-F16.gguf` 位置，在服务的 Python 环境中安装 Pillow，按 [视觉输入说明](readme-fork.md#可选视觉输入) 设置引擎参数。
+如果我要求识别图片，在第 3 步选择 CPU 或 GPU 视觉方案。确认 `mmproj-F16-Unsloth.gguf` 位置，在服务的 Python 环境中安装 Pillow，按 [视觉输入说明](readme-fork.md#可选视觉输入) 设置引擎参数。
 
 CPU 视觉先不设置 `Q4_CPU_THREADS`。默认线程数由 C++ 运行库报告的硬件并发数决定，至少为 1。若有 CPU 配额、绑核限制或需要给其他程序留资源，按实际可用资源设置正整数，例如在启动前执行 `export Q4_CPU_THREADS=8`。调整线程数只需重启服务。该变量仅控制视觉编码，独立于 MoE 专家线程池。
 

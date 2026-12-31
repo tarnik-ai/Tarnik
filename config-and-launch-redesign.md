@@ -1,5 +1,7 @@
 # RFC — Configuration and launch design for qwen4_fast
 
+<!-- Tarnik modification: identify the Unsloth F16 vision projector. -->
+
 [Join the upstream discussion in #37](https://github.com/chenwainuo/qwen4_fast/issues/37)
 
 ## Phase 1 review
@@ -72,7 +74,7 @@ The project is young enough to agree on these conventions while relatively few s
 | `dflash2_q4.q4iq` | DFlash2 and hybrid | Required for these modes | Load when the service offers those modes. Omit for a strictly nospec-only launch. |
 | `cvec.q4iq` | Control vector | Only on explicit opt-in | Never enable because a file happens to exist. |
 | `expert_profile_q4ep.bin` | Expert placement | Optional, particularly useful on smaller cards | Preserve compatible defaults and allow an explicit file. |
-| `mmproj-F16.gguf` | Vision | Image or video input | Choose the projector and the encoder device separately. |
+| `mmproj-F16-Unsloth.gguf` | Vision | Image or video input | Choose the projector and the encoder device separately. |
 
 For the [tested IQ3_XXS export](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/5ad37d0645bfce69cab202c1077fad1243e25bed/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf), shard 1 contains the 40-layer trunk and the external table supplies PLE. Other exports may spread required tensors across shards. A working GGUF deployment can still use a Q4IQ draft. Keep those companion files until their replacements have been verified.
 
@@ -206,7 +208,7 @@ Proposed optional layout for a fresh installation:
 │   ├── weights/      qwen4-IQ3_XXS.gguf, qwen4-IQ4_XS.gguf, qwen4_iq.q4iq
 │   ├── ple/          ngram-IQ4_NL.gguf, ngram-Q8_0.gguf, ngram-BF16.gguf
 │   ├── draft/        dflash2_q4.q4iq
-│   ├── vision/       mmproj-F16.gguf
+│   ├── vision/       mmproj-F16-Unsloth.gguf
 │   └── auxiliary/    cvec.q4iq, expert_profile_q4ep.bin
 └── logs/
 ```
@@ -228,7 +230,7 @@ path = "/models/qwen4-IQ3_XXS.gguf"
 tokenizer = "~/.qwen4_fast/models/tokenizer-compat"
 ple = "/data/ngram-BF16.gguf"
 draft = "~/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq"
-mmproj = "/assets/mmproj-F16.gguf"
+mmproj = "/assets/mmproj-F16-Unsloth.gguf"
 expert_profile = "/assets/expert_profile_q4ep.bin"
 # cvec = "/assets/cvec.q4iq"
 
@@ -424,7 +426,7 @@ Python keeps the tokenizer path, loopback bind, port, API name, authentication a
   --model /models/qwen4-IQ3_XXS.gguf \
   --ple-gguf /data/ngram-BF16.gguf \
   --dflash /home/alex/.qwen4_fast/models/iq3_xxs/dflash2_q4.q4iq \
-  --mmproj /assets/mmproj-F16.gguf --vision-cpu \
+  --mmproj /assets/mmproj-F16-Unsloth.gguf --vision-cpu \
   --expert-profile /assets/expert_profile_q4ep.bin \
   --max-seq 131072 --kv int8 --pf-chunk 8192 \
   --vram-reserve-mb 192 --prefix-cache-slots 4 \
@@ -490,7 +492,7 @@ PLAN   No engine started
   PLE         BF16 / direct / 524288 rows / prefetch on
   Draft       DFlash2 Q4IQ                    base file
   Decoding    hybrid                          service request default
-  Vision      CPU, mmproj-F16.gguf            base file
+  Vision      CPU, mmproj-F16-Unsloth.gguf            base file
   CVEC        disabled
   Context     131072 tokens, INT8 KV          base file
   Chunk       8192                            CLI overrides base 4096

@@ -1,5 +1,7 @@
 # CPU vision dispatch and parity
 
+<!-- Tarnik modification: use the Unsloth F16 filename in the reproduction command. -->
+
 The [serial run](cpu.txt) compares the original CPU encoder at `000a5ea`, automatic dispatch and a forced portable build on a Core Ultra 7 265K. Each process loads the same F16 mmproj. Times cover encoding one synthetic frame after loading, with 20 threads. They exclude HTTP, image decoding, GPU transfer and language model prefill. Treat single runs as local measurements. The FP16 comparison covers all 972 × 2048 elements at 72 × 54 patches.
 
 The Linux probe preallocates a host destination and uses GNU linker wrapping for the final copy and synchronization. It runs the full vision tower without needing a GPU. Use a baseline x86-64 toolchain. On the test host the distribution's default startup object requires x86-64-v3, so these probes used baseline Arch glibc startup objects via `-Xcompiler=-B<sysroot>/usr/lib/`.

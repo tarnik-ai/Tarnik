@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modification: use the Unsloth F16 projector filename.
 """Regression: exact multimodal prefix cache (text + vision checkpoints).
 
 For requests with images, the engine saves a final checkpoint at
@@ -82,7 +83,7 @@ def run_engine(engine, base_args, models, chunk, slots, on, wire, log):
     flags = base_args + [
         "--pf-chunk", str(chunk),
         *(["--prefix-cache-slots", str(slots)] if on else ["--no-prefix-cache"]),
-        "--serve-stdin", "--mmproj", str(models / "mmproj-F16.gguf"),
+        "--serve-stdin", "--mmproj", str(models / "mmproj-F16-Unsloth.gguf"),
         "--vision-cpu",
     ]
     with Path(log).open("w") as f:
