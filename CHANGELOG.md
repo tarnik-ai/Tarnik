@@ -1,8 +1,8 @@
 # FastCache 更新记录 / Changelog
 
-## Tarnik Community 0.5.1-rc.1 · release candidate
+## Tarnik Community 0.5.1 · 2026-12-31
 
-The [0.5.0-rc.2 trial](docs/releases/0.5.0/RELEASE-READINESS.md) moved distribution to Tarnik, added a common version stamp and supported both tokenizer APIs. Both lines refuse an update if an explicit `QWEN4_DIR` disagrees with the launcher's checkout. The changes below are available from `main` and retain the Python server, model paths, native names and default inference settings.
+The [0.5.0-rc.2 trial](docs/releases/0.5.0/RELEASE-READINESS.md) moved distribution to Tarnik, added a common version stamp and supported both tokenizer APIs. Both lines refuse an update if an explicit `QWEN4_DIR` disagrees with the launcher's checkout. The changes below ship in [v0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) and retain the Python server, model paths, native names and default inference settings.
 
 - Tarnik vision launchers now use `mmproj-F16-Unsloth.gguf`. Rename or symlink the matching Unsloth F16 file under `models/iq3_xxs/`. Keep the BF16 projector separate.
 - Preview the resolved command with `qwen4 serve --dry-run --json` or run `qwen4 serve` in the foreground. Preview requires the installed executable and tokenizer directory. It can query device information. It neither binds a port nor loads weights. The argument list is hidden for custom commands.
@@ -21,9 +21,9 @@ The launcher and CUDA IQ options follow the public upstream [launch discussion](
 
 ### What was checked
 
-The [Python and C++ baseline](https://github.com/tarnik-ai/Tarnik/commit/9b1a0401c6e5c9824a4a4a1f89df7857c434b733) and [integrated preview](https://github.com/tarnik-ai/Tarnik/commit/a0437b23ced48fc659d5b96e5f8611d61ea3344c) share the same version string. Record the Git commit when comparing them.
+The Linux release baseline passed [the Rust checks](rust/README.md#reproduce-on-linux-without-a-gpu), including the scripted HTTP comparisons. On an RTX 3080 Ti, the Rust server and Rust Host with the native IQ worker generated responses with Qwen4-35B-A3B IQ3_XXS under both model aliases. The 128K configuration used hybrid decoding, INT8 KV and CPU vision. The telemetry checks covered both the original fields and the nine new settings and measurements.
 
-On Linux, the integrated preview passed 523 CPU regression tests and 34 thinking-budget tests with each of Python `tokenizers` 0.23.3 and 1.0.0. Run `bash tests/run_dev_regression.sh cpu`, `python3 tools/test_thinking_budget.py` and [the Rust checks](rust/README.md#reproduce-on-linux-without-a-gpu) from a checkout with history. The HTTP comparisons use scripted workers. The EXLR8 model checks used synthetic tensors. CUDA 12.8 and 13.5 builds were checked offline. Real weights, GPU inference and native Windows and macOS execution remain unverified for this preview.
+The EXLR8 checks used synthetic tensors. This validation does not cover native Windows or macOS execution, Blackwell inference or model quality. Version 0.5.1 is a source release. Build the server and worker together to obtain all supported telemetry fields.
 
 ## 交叉核对整改 · 2026-12-21
 

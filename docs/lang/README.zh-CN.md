@@ -20,10 +20,10 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。默认使用 Python 服�
 
 ## 快速开始
 
-- **主线源码 [0.5.1-rc.1](../../VERSION)** 可[从源码构建](../../install.md)。[更新记录](../../CHANGELOG.md)列出本次验收范围和用于对照的提交。Rust 服务端和 Linux Rust Host 都需要单独构建，可分别启用。
+- **正式版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 可[从源码构建](../../install.md)。[更新记录](../../CHANGELOG.md)列出本次验收范围和用于对照的提交。Rust 服务端和 Linux Rust Host 都需要单独构建，可分别启用。
 - **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
 
-以下一键命令供稳定版发布后使用，会下载模型并启动服务。未固定标签时，Unix 安装器从默认分支取得脚本，预编译引擎默认查找稳定版。已有安装请先确认目录，灰度试用请使用独立目录。
+0.5.1 提供源码、Linux SM86 构建启动脚本和校验文件，需自行准备模型。请按正式版发布页的步骤构建，参阅[实例遥测说明](../api-telemetry.md)。以下一键命令依赖预编译引擎，不适用于本次源码发布。未固定标签时，Unix 安装器从默认分支取得脚本，预编译引擎默认查找稳定版。已有安装请先确认目录，灰度试用请使用独立目录。
 
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash

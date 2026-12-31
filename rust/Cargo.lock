@@ -1641,7 +1641,7 @@ dependencies = [
 
 [[package]]
 name = "tarnik-server"
-version = "0.5.1-rc.1"
+version = "0.5.1"
 dependencies = [
  "axum",
  "base64",

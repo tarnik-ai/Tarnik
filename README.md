@@ -10,10 +10,10 @@ The default stack runs Qwen4-35B-A3B through the Python server and a native CUDA
 
 | Source | What to use it for |
 | --- | --- |
-| `main` · [0.5.1-rc.1](VERSION) | Source builds and the optional [Rust server](rust/README.md), [Linux Rust Host](rust/host/README.md) and [EXLR8 CPU examples](rust/exlr8/README.md). Qwen4 and Mistral 5 Nano examples have been checked with synthetic tensors. Real checkpoints, GPU performance and model quality remain unverified for these examples. |
+| [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) · stable | Source builds and the optional [Rust server](rust/README.md), [Linux Rust Host](rust/host/README.md) and [EXLR8 CPU examples](rust/exlr8/README.md). Qwen4 and Mistral 5 Nano examples have been checked with synthetic tensors. Real checkpoints, GPU performance and model quality remain unverified for these examples. |
 | [0.5.0-rc.2](docs/releases/0.5.0/RELEASE-READINESS.md) · [`f75adc0`](https://github.com/tarnik-ai/Tarnik/commit/f75adc0e7a988347a72f8913ba939868c396d8f5) | Separate Python and native engine trial. Use its matching source and binaries only after the release and checksums are available. |
 
-Check [Tarnik Releases](https://github.com/tarnik-ai/Tarnik/releases) for published builds. An unpinned Unix installer follows the default source branch. Prebuilt engine discovery uses stable releases by default. `qwen4 update` replaces native runtime files only. For a published prerelease, follow the [pinned installation and rollback steps](docs/releases/0.5.0/RELEASE-READINESS.md#install-a-published-candidate).
+[Version 0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) ships source, checksums and a Linux SM86 build and launch helper. Build locally with your own model files. The binary updater cannot install this source release. See [instance telemetry](docs/api-telemetry.md) for GPU, cache and decoding settings.
 
 ## Getting started
 
