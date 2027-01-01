@@ -10,11 +10,11 @@ The default stack runs Qwen4-35B-A3B through the Python server and a native CUDA
 
 | Source | What to use it for |
 | --- | --- |
-| [0.6.0](CHANGELOG.md) · main | [Agent-Venus IQ4_XS](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq) GGUF loading with an external BF16 n-gram table. CPU loading verified. GPU inference pending. |
-| [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) · stable | Source builds and the optional [Rust server](rust/README.md), [Linux Rust Host](rust/host/README.md) and [EXLR8 CPU examples](rust/exlr8/README.md). Qwen4 and Mistral 5 Nano examples have been checked with synthetic tensors. Real checkpoints, GPU performance and model quality remain unverified for these examples. |
+| [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) · stable | [Rust CLI and TOML profiles](rust/README.md#cli-and-profiles), shared Linux model directories and [Agent-Venus on CUDA IQ](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq). Bartowski IQ4_XS passed GPU text tests. The lavendercomputing GSQ-RCO IQ3_XXS check covered CPU loading only. |
+| [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) · previous | Previous source and Windows packages, including the optional [Rust server](rust/README.md). Keep the matching worker and server together for rollback. |
 | [0.5.0-rc.2](docs/releases/0.5.0/RELEASE-READINESS.md) · [`f75adc0`](https://github.com/tarnik-ai/Tarnik/commit/f75adc0e7a988347a72f8913ba939868c396d8f5) | Separate Python and native engine trial. Use its matching source and binaries only after the release and checksums are available. |
 
-[Version 0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) ships source, checksums and a Linux SM86 build and launch helper. Build locally with your own model files. The binary updater cannot install this source release. See [instance telemetry](docs/api-telemetry.md) for GPU, cache and decoding settings.
+[Version 0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) ships source, checksums and a Linux SM86 build and launch helper. Build the worker and any Rust components from the same tag in a fresh directory. Reuse your own model files. The binary updater cannot install this source release. To roll back, restart with your previous executables and settings. See the [bilingual changelog](CHANGELOG.md) and [instance telemetry](docs/api-telemetry.md).
 
 ## Getting started
 
@@ -23,6 +23,14 @@ For Linux CUDA IQ, follow the [source installation guide](install.md) to build t
 ```sh
 QWEN4_HOST=127.0.0.1 QWEN4_PORT=8080 ./run-iq3-xxs-gsq-rco-128k-pf4096-ngram-iq4nl-ram.sh
 ```
+
+### Linux model directories
+
+The `run-*.sh` examples source `tools/launch_paths.sh`. Keep both in the source tree. Set `QWEN4_MODELS_DIR` to the directory containing `tokenizer-compat/` (default `./models`). For shared resources, set `QWEN4_GGUF_DIR` to the directory containing `ngram/`, `DFlash2/` and the appropriate model folder, such as `GSQ-RCO-GGUF/`. Vision examples use `Visual/mmproj-F16-Unsloth.gguf`.
+
+Alternatively, put the absolute shared directory on one line in `Qwen4-35B-A3B.root` under the models directory. An explicit `QWEN4_GGUF_DIR` takes priority. Without a shared layout, the scripts retain the original `iq3_xxs/` and GGUF paths. These settings apply to the shell examples. For Venus, use the [explicit model paths](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq).
+
+### Check the installation
 
 For a CPU-only check without weights, see [Reproduce on Linux without a GPU](rust/README.md#reproduce-on-linux-without-a-gpu). To try the [Rust server](rust/README.md#build-and-preview) with an installed engine, build it separately and stop the current server before switching.
 

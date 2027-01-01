@@ -1,10 +1,24 @@
-# FastCache 更新记录 / Changelog
+# Tarnik Changelog / 更新记录
 
 ## Tarnik Community 0.6.0 · 2027-01-01
 
-- The CUDA IQ GGUF reader and Rust preflight accept extra outer dimensions of size one in Qwen4 trunk tensors. Packed Q4IQ and Q4B shapes remain strict.
-- The [Agent-Venus IQ4_XS profile](profiles/agent-venus-iq4-xs.toml) pairs Bartowski's GGUF with the external Qwen4 BF16 n-gram table and Venus F16 projector. Rebuild the native IQ worker and Rust server together. See [setup and limitations](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq).
-- CPU checks covered the real IQ4_XS trunk with both native and Rust Host reads. GPU generation and vision quality remain unverified. Venus IQ3_XXS still requires independent gate and up quantization types.
+[Release / 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) · [Changes since 0.5.1 / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.5.1...v0.6.0)
+
+### English
+
+- **Agent-Venus on CUDA IQ.** The GGUF reader and Rust preflight accept extra outer dimensions of size one. Packed Q4IQ and Q4B shape checks remain strict. The [Bartowski IQ4_XS profile](profiles/agent-venus-iq4-xs.toml) uses `ud_iq4_xs`, an external Qwen4 BF16 n-gram table and a Venus F16 projector. For text only, pass `--no-vision`.
+- **Validation.** On an RTX 3080 Ti, Bartowski IQ4_XS produced identical token sequences per prompt across greedy `nospec`, `dflash2` and `hybrid` runs using an external Q8_0 table. Native and Rust Host CPU readers also loaded all 834 runtime entries of [lavendercomputing GSQ-RCO IQ3_XXS](docs/gguf-trunk.md#agent-venus-gsq-rco-iq3_xxs). GPU generation for that file and Venus vision quality remain unverified. Bartowski IQ3_XXS has mismatched expert gate/up types and remains unsupported.
+- **Rust CLI.** `tarnik preview` and `tarnik serve` share TOML settings and device selection with `tarnik-server` through `tarnik-launch`. Use `tarnik profiles` to list profiles, `tarnik hardware` to inspect the device and `tarnik import` to convert a single literal launch command without executing it. [Build instructions](rust/README.md#cli-and-profiles).
+- **Linux examples.** All 13 `run-*.sh` scripts use [shared or legacy model directories](README.md#linux-model-directories), set the server model ID and pass `--kv-resident 65536` to the worker. Copy `tools/launch_paths.sh` along with the scripts.
+- **Upgrade.** Build the worker and optional Rust components from the same tag. The Python server remains the default. This source release includes a Linux SM86 build helper and checksums. Keep the previous source, executables and settings together for rollback.
+
+### 中文
+
+- **CUDA IQ 加载 Agent-Venus。** GGUF 读取器和 Rust 预检允许张量外侧多出大小为 1 的维度，Q4IQ 与 Q4B 仍严格校验形状。[Bartowski IQ4_XS 配置](profiles/agent-venus-iq4-xs.toml)沿用 `ud_iq4_xs`，搭配独立 Qwen4 BF16 n-gram 表和 Venus F16 视觉投影。纯文本可加 `--no-vision`。
+- **验证范围。** 在 RTX 3080 Ti 上，Bartowski IQ4_XS 搭配外部 Q8_0 表进行贪心解码，同一提示在 `nospec`、`dflash2`、`hybrid` 下的输出 token 序列一致。原生与 Rust Host 两套 CPU 读取器均完整读入 [lavendercomputing GSQ-RCO IQ3_XXS](docs/gguf-trunk.md#agent-venus-gsq-rco-iq3_xxs) 的 834 个运行时条目。该文件的 GPU 生成和 Venus 视觉质量尚未验证。Bartowski IQ3_XXS 部分层的专家 Gate 和 Up 类型不同，仍不支持。
+- **Rust 命令行。** `tarnik preview` 和 `tarnik serve` 通过 `tarnik-launch` 与 `tarnik-server` 共用 TOML 配置和设备选择逻辑。`tarnik profiles` 列出配置，`tarnik hardware` 查看设备，`tarnik import` 将单条使用字面参数的启动命令转成 TOML，导入时不会执行该命令。参见[构建说明](rust/README.md#cli-and-profiles)。
+- **Linux 示例。** 13 个 `run-*.sh` 脚本均支持[共享目录和旧目录](docs/lang/README.zh-CN.md#linux-模型目录)，显式设置服务端模型 ID，并向推理进程传入 `--kv-resident 65536`。复制脚本时请一并保留 `tools/launch_paths.sh`。
+- **升级。** 使用同一标签的源码构建推理进程和可选 Rust 组件。默认服务端仍为 Python。本次提供源码、Linux SM86 构建脚本和校验文件。请成套保留旧版源码、可执行文件和配置，以便回退。
 
 ## Tarnik Community 0.5.1 · 2026-12-31
 

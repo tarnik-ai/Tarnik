@@ -38,7 +38,35 @@ CUDA_VISIBLE_DEVICES=-1 rust/target/release/tarnik-server \
   --config profiles/agent-venus-iq4-xs.toml --dry-run --validate-models
 ```
 
-The profile selects the external Qwen4 BF16 n-gram table in direct mode. The embedded Q4_0 table and the BF16 projector are unsupported. The loader accepts extra outer dimensions of size one in GGUF trunk tensors and still requires matching gate and up quantization types. Bartowski Venus IQ3_XXS violates that requirement. A successful preview checks model headers only. Generation quality, vision and draft performance require separate hardware tests.
+The profile uses an external Qwen4 BF16 n-gram table in direct mode. For text only, add `--no-vision`. For vision, use the Venus **F16** projector. The embedded Q4_0 table and the BF16 projector are unsupported. A successful preview checks headers and tensor ranges. It does not test generation or verify the projector's runtime precision.
+
+On an RTX 3080 Ti, greedy text runs with the Bartowski IQ4_XS trunk and an external **Q8_0** table produced the same token sequence for each prompt across `nospec`, `dflash2` and `hybrid`. This check used six prompts and a Qwen4 DFlash2 draft. It did not evaluate answer quality, vision or BF16 versus Q8_0 accuracy. The CUDA IQ worker skips the embedded MTP layer.
+
+## Agent-Venus GSQ-RCO IQ3_XXS
+
+Use `--track iq3_xxs` with the [lavendercomputing GGUF](https://huggingface.co/lavendercomputing/Agent-Venus-35BA3B-GSQ-RCO-GGUF). Two revisions share the filename. The tested file has SHA-256 `95078d5fe42f88c7f41122c6fcf90988e13979075f44fb1bc0c5b7ec5133341e` and contains no `Q1_0` tensors. It contains the full trunk and needs a separate [Qwen4 BF16 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/tree/main/ngram).
+
+From the source root, set the two directories to match your files. This example assumes the worker is beside the Rust server, as built by the Linux SM86 release helper. Change `--engine-dir` to `.` for a worker in the source root.
+
+```sh
+VENUS=./models/Agent-Venus-35B-A3B/GSQ-RCO-lavender
+QWEN=./models/Qwen4-35B-A3B
+CUDA_VISIBLE_DEVICES=-1 rust/target/release/tarnik-server \
+  --engine-dir rust/target/release --model-id agent-venus-35ba3b-iq3-xxs \
+  --tokenizer ./models/tokenizer-compat --track iq3_xxs \
+  --iq-model "$VENUS/Agent-Venus-35BA3B-GSQ-RCO-IQ3_XXS.gguf" \
+  --ple "$QWEN/ngram/Qwen4-35B-A3B-ngram-BF16.gguf" --ple-io direct \
+  --draft "$QWEN/DFlash2/dflash2_q4.q4iq" --mode nospec --no-vision \
+  --dry-run --validate-models
+```
+
+Both the native and Rust Host CPU readers loaded all 834 runtime entries. GPU generation remains unverified. The loader accepts extra outer dimensions of size one, but each layer's expert gate and up projections must share a quantization type. This holds for all 40 trunk layers in the tested file. **Bartowski IQ3_XXS** violates this requirement in 11 layers.
+
+### 中文使用说明
+
+- **Bartowski IQ4_XS** 使用上方 TOML 配置和 `ud_iq4_xs`。配置默认使用外置 BF16 表，RTX 3080 Ti 文本测试使用外置 Q8_0 表。六道题在三种贪心解码模式下逐题输出一致，未评测回答质量和视觉效果。
+- **lavendercomputing GSQ-RCO IQ3_XXS** 使用上面的 `iq3_xxs` 预检命令。请按 SHA-256 区分同名新旧文件。已验证版本的 40 层专家 Gate 和 Up 类型逐层一致，两套 CPU 读取器均读完 834 个运行时条目，GPU 生成尚未验证。Bartowski IQ3_XXS 有 11 层不满足这一要求。
+- 两种配置均需外置 n-gram 表。内置启动器即使使用 `nospec` 也会传入 Qwen4 DFlash2 文件。当前 CUDA IQ 推理进程跳过内嵌 MTP 层。纯文本用 `--no-vision`，需要视觉时选用 Bartowski 的 Venus F16 投影。BF16 投影可能通过文件头预检，但实际加载会失败。
 
 ## What changes at startup
 
