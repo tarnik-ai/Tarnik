@@ -2,10 +2,8 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")"
-models="${QWEN4_MODELS_DIR:-./models}"
-iq="$models/iq3_xxs"
 # Tarnik modification: use the same GGUF root as the BF16 launchers.
-gguf="${QWEN4_GGUF_DIR:-$models}"
+source ./tools/launch_paths.sh
 if [[ -z ${QWEN4_API_KEY:-} && -r $HOME/.qwen4_fast/launcher-key ]]; then
     QWEN4_API_KEY=$(<"$HOME/.qwen4_fast/launcher-key")
     export QWEN4_API_KEY
@@ -21,16 +19,17 @@ logfile="$logdir/$(basename "$0" .sh)_$(date +%Y%m%d_%H%M%S).log"
 
 exec "$python" "./tools/serve.py" \
     --host "$host" --port "$port" --models-dir "$models" --track iq3_xxs \
+    --model-id qwen4-35b-a3b \
     --mode hybrid \
     --thinking-budget 16384 \
     --engine-cmd "
         './qwen4_fast_iq'
         --serve-stdin
         --allow-sampling
-        --model '$iq/qwen4_iq.q4iq'
-        --ple-gguf '$gguf/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
+        --model '$iq_model'
+        --ple-gguf '$ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf'
         --ple-io direct
-        --dflash '$iq/dflash2_q4.q4iq'
+        --dflash '$dflash'
         --expert-profile './profiles/expert_profile_q4ep.bin'
         --max-seq 262144
         --kv int8

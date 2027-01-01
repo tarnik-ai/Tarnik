@@ -2,12 +2,12 @@
 set -euo pipefail
 
 cd -- "$(dirname -- "$0")"
-models="${QWEN4_MODELS_DIR:-./models}"
-iq="$models/iq3_xxs"
+# Tarnik modification: resolve shared and legacy model paths.
+source ./tools/launch_paths.sh
 # Tarnik modification: a text-only installation needs no vision projector.
 vision=""
-if [[ -f "$iq/mmproj-F16-Unsloth.gguf" ]]; then
-    vision="--mmproj '$iq/mmproj-F16-Unsloth.gguf' --vision-cpu"
+if [[ -f "$mmproj" ]]; then
+    vision="--mmproj '$mmproj' --vision-cpu"
 fi
 if [[ -z ${QWEN4_API_KEY:-} && -r $HOME/.qwen4_fast/launcher-key ]]; then
     QWEN4_API_KEY=$(<"$HOME/.qwen4_fast/launcher-key")
@@ -24,16 +24,17 @@ logfile="$logdir/$(basename "$0" .sh)_$(date +%Y%m%d_%H%M%S).log"
 
 exec "$python" "./tools/serve.py" \
     --host "$host" --port "$port" --models-dir "$models" --track iq3_xxs \
+    --model-id qwen4-35b-a3b \
     --mode hybrid \
     --thinking-budget 16384 \
     --engine-cmd "
         './qwen4_fast_iq'
         --serve-stdin
         --allow-sampling
-        --model '$iq/qwen4_iq.q4iq'
-        --ple-gguf '$iq/Qwen4-35B-A3B-ngram-IQ4_NL.gguf'
+        --model '$iq_model'
+        --ple-gguf '$iq_ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf'
         --ple-io ram
-        --dflash '$iq/dflash2_q4.q4iq'
+        --dflash '$dflash'
         --expert-profile './profiles/expert_profile_q4ep.bin'
         --max-seq 196608
         --kv int8
