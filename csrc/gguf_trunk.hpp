@@ -2,6 +2,7 @@
 // Direct GGUF v3 trunk reader for engine_iq (Qwen4-35B-A3B).
 // Tarnik modification: optional Rust reads directly into native expert slots on Linux.
 // Tarnik modification: retain the declared GGUF file type for worker telemetry.
+// Tarnik modification: accept trailing unit dimensions in GGUF trunk descriptors.
 //
 // Produces, per entry name, exactly the bytes tools/pack_gguf_iq.py
 // pack_target_gguf() would write into a .q4iq file (raw pass-through,
@@ -651,7 +652,9 @@ private:
     }
     // GGUF dims are (ne0, ne1, ...); C shape is the reverse. Validate both.
     bool check_shape(const TensorInfo& t, const int64_t* cshape, uint32_t ndim, std::string& err) const {
-        if (t.ndim != ndim) { err = "shape rank mismatch for " + t.name; return false; }
+        if (t.ndim < ndim) { err = "shape rank mismatch for " + t.name; return false; }
+        for (uint32_t i = ndim; i < t.ndim; ++i)
+            if (t.dims[i] != 1) { err = "non-unit outer dimension for " + t.name; return false; }
         for (uint32_t i = 0; i < ndim; ++i)
             if ((int64_t)t.dims[i] != cshape[ndim - 1 - i]) { err = "shape mismatch for " + t.name; return false; }
         return true;

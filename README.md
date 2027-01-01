@@ -10,6 +10,7 @@ The default stack runs Qwen4-35B-A3B through the Python server and a native CUDA
 
 | Source | What to use it for |
 | --- | --- |
+| [0.6.0](CHANGELOG.md) · main | [Agent-Venus IQ4_XS](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq) GGUF loading with an external BF16 n-gram table. CPU loading verified. GPU inference pending. |
 | [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) · stable | Source builds and the optional [Rust server](rust/README.md), [Linux Rust Host](rust/host/README.md) and [EXLR8 CPU examples](rust/exlr8/README.md). Qwen4 and Mistral 5 Nano examples have been checked with synthetic tensors. Real checkpoints, GPU performance and model quality remain unverified for these examples. |
 | [0.5.0-rc.2](docs/releases/0.5.0/RELEASE-READINESS.md) · [`f75adc0`](https://github.com/tarnik-ai/Tarnik/commit/f75adc0e7a988347a72f8913ba939868c396d8f5) | Separate Python and native engine trial. Use its matching source and binaries only after the release and checksums are available. |
 

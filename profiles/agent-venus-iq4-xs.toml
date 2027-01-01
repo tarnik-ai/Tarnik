@@ -1,0 +1,16 @@
+# Bartowski Agent-Venus IQ4_XS, direct GGUF loading on CUDA IQ.
+# Paths are relative to this file. Override individual files on the CLI.
+model_id = "agent-venus-35ba3b-iq4-xs"
+track = "ud_iq4_xs"
+engine_dir = ".."
+models_dir = "../models"
+iq_model = "../models/Agent-Venus-35BA3B-GGUF/Agent-Venus-35BA3B-IQ4_XS.gguf"
+mmproj = "../models/Agent-Venus-35BA3B-GGUF/mmproj-Agent-Venus-35BA3B-f16.gguf"
+ple = "../models/Qwen4-35B-A3B/ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+ple_io = "direct"
+# The built-in launcher supplies a draft even with speculative decoding disabled.
+draft = "../models/Qwen4-35B-A3B/DFlash2/dflash2_q4.q4iq"
+mode = "nospec"
+reasoning_effort = "xhigh"
+allow_sampling = true
+default_temp = 1.0

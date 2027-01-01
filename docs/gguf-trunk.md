@@ -27,6 +27,19 @@ An explicit `--iq-model` selects CUDA IQ. With `--track auto`, it uses the IQ3_X
   --expert-profile profiles/expert_profile_q4ep.bin --serve-stdin
 ```
 
+## Agent-Venus IQ4_XS on CUDA IQ
+
+Use the [Bartowski IQ4_XS file and F16 projector](https://huggingface.co/bartowski/Agent-Venus-35BA3B-GGUF) with the [Venus profile](../profiles/agent-venus-iq4-xs.toml). Rebuild both `qwen4_fast_iq` and the [Rust server](../rust/README.md#build-and-preview) from the updated source. The profile uses the existing `ud_iq4_xs` track, `models/tokenizer-compat`, `xhigh` reasoning and `nospec`. The launcher still passes a Qwen4 DFlash2 file to the worker.
+
+Run this CPU-only header check from the repository root with the files at the paths in the profile. Set `--engine-dir` if the rebuilt worker is elsewhere. Each model path can also be overridden with `--iq-model`, `--ple`, `--draft` or `--mmproj`.
+
+```sh
+CUDA_VISIBLE_DEVICES=-1 rust/target/release/tarnik-server \
+  --config profiles/agent-venus-iq4-xs.toml --dry-run --validate-models
+```
+
+The profile selects the external Qwen4 BF16 n-gram table in direct mode. The embedded Q4_0 table and the BF16 projector are unsupported. The loader accepts extra outer dimensions of size one in GGUF trunk tensors and still requires matching gate and up quantization types. Bartowski Venus IQ3_XXS violates that requirement. A successful preview checks model headers only. Generation quality, vision and draft performance require separate hardware tests.
+
 ## What changes at startup
 
 The engine detects GGUF by magic, reads expert projections sequentially and places the slices into aligned per-expert records in the existing host layer buffer. Selected tensors are converted and indexer projections combined during loading. Packing and device placement then use the existing IQ path. This repeats on each launch, so cold startup may take longer. Windows uses the pinned embedding fallback for GGUF.

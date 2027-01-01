@@ -20,6 +20,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。默认使用 Python 服�
 
 ## 快速开始
 
+- **主分支 [0.6.0](../../CHANGELOG.md)** 新增 [Agent-Venus IQ4_XS 直读配置](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)，使用独立的 Qwen4 BF16 Ngram 表。已验证 CPU 加载，GPU 推理待验证。
 - **正式版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 可[从源码构建](../../install.md)。[更新记录](../../CHANGELOG.md)列出本次验收范围和用于对照的提交。Rust 服务端和 Linux Rust Host 都需要单独构建，可分别启用。
 - **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
 

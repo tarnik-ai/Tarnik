@@ -10,6 +10,15 @@ fn expert_type(t: u32) -> bool {
     matches!(t, 2 | 8 | 12..=14 | 16..=18 | 20..=23 | 29)
 }
 
+// GGUF may pad the outer dimensions with ones. The reader reverses GGUF axes.
+fn matches_shape(format: Format, actual: &[u64], expected: &[u64]) -> bool {
+    actual == expected
+        || (format == Format::Gguf(3)
+            && actual
+                .strip_suffix(expected)
+                .is_some_and(|outer| outer.iter().all(|&d| d == 1)))
+}
+
 impl ModelFile {
     fn names(&self, prefix: &str, names: &str) -> Result<()> {
         for suffix in names.split_ascii_whitespace() {
@@ -23,7 +32,7 @@ impl ModelFile {
 
     fn shaped(&self, name: &str, shape: &[u64]) -> Result<&Tensor> {
         let t = self.require(name)?;
-        if t.shape != shape || t.nbytes.is_none() {
+        if !matches_shape(self.format, &t.shape, shape) || t.nbytes.is_none() {
             return Err(invalid(format!(
                 "wrong shape or unsupported type for {name}"
             )));
@@ -112,8 +121,9 @@ impl ModelFile {
             need("ffn_gate_shexp.weight", &[512, HIDDEN], dense)?;
             need("ffn_up_shexp.weight", &[512, HIDDEN], dense)?;
             need("ffn_down_shexp.weight", &[HIDDEN, 512], dense)?;
-            let gate = self.shaped(&format!("{p}ffn_gate_exps.weight"), &[256, 512, HIDDEN])?;
-            let up = self.shaped(&format!("{p}ffn_up_exps.weight"), &gate.shape)?;
+            let gate_up_shape = &[256, 512, HIDDEN];
+            let gate = self.shaped(&format!("{p}ffn_gate_exps.weight"), gate_up_shape)?;
+            let up = self.shaped(&format!("{p}ffn_up_exps.weight"), gate_up_shape)?;
             let down = self.shaped(&format!("{p}ffn_down_exps.weight"), &[256, HIDDEN, 512])?;
             if gate.dtype != up.dtype || !expert_type(gate.dtype) || !expert_type(down.dtype) {
                 return Err(invalid(format!(
@@ -338,4 +348,25 @@ pub fn preflight(args: &[String]) -> Result<()> {
         check().map_err(|e| Error::new(e.kind(), format!("{flag} {path}: {e}")))?;
     }
     Ok(())
+}
+
+#[test]
+fn only_gguf_trunks_allow_extra_outer_unit_dimensions() {
+    let gguf = Format::Gguf(3);
+    assert!(matches_shape(gguf, &[1, 1, 1, 8192], &[8192]));
+    assert!(matches_shape(
+        gguf,
+        &[1, 256, 512, HIDDEN],
+        &[256, 512, HIDDEN]
+    ));
+    let matrix = &[VOCAB, HIDDEN];
+    let padded = &[1, 1, VOCAB, HIDDEN];
+    assert!(matches_shape(gguf, padded, matrix));
+    assert!(!matches_shape(gguf, &[2, 1, VOCAB, HIDDEN], matrix));
+    assert!(!matches_shape(gguf, &[VOCAB, 1, HIDDEN], matrix));
+    assert!(!matches_shape(gguf, &[HIDDEN], matrix));
+    for packed in [Format::Q4IQ, Format::Q4B] {
+        assert!(matches_shape(packed, matrix, matrix));
+        assert!(!matches_shape(packed, padded, matrix));
+    }
 }

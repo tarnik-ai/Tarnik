@@ -1,5 +1,11 @@
 # FastCache 更新记录 / Changelog
 
+## Tarnik Community 0.6.0 · 2027-01-01
+
+- The CUDA IQ GGUF reader and Rust preflight accept extra outer dimensions of size one in Qwen4 trunk tensors. Packed Q4IQ and Q4B shapes remain strict.
+- The [Agent-Venus IQ4_XS profile](profiles/agent-venus-iq4-xs.toml) pairs Bartowski's GGUF with the external Qwen4 BF16 n-gram table and Venus F16 projector. Rebuild the native IQ worker and Rust server together. See [setup and limitations](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq).
+- CPU checks covered the real IQ4_XS trunk with both native and Rust Host reads. GPU generation and vision quality remain unverified. Venus IQ3_XXS still requires independent gate and up quantization types.
+
 ## Tarnik Community 0.5.1 · 2026-12-31
 
 The [0.5.0-rc.2 trial](docs/releases/0.5.0/RELEASE-READINESS.md) moved distribution to Tarnik, added a common version stamp and supported both tokenizer APIs. Both lines refuse an update if an explicit `QWEN4_DIR` disagrees with the launcher's checkout. The changes below ship in [v0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) and retain the Python server, model paths, native names and default inference settings.

@@ -1,4 +1,5 @@
 // CPU-only regression test for direct GGUF loading and the shared Q4IQ reader.
+// Tarnik modification: compare padded Agent-Venus descriptors with ordinary GGUF.
 //
 // Mode 1 (no args): builds a tiny synthetic GGUF v3 with a shrunk TrunkSpec,
 //   then checks every packed entry kind (raw pass-through, F16->BF16,
@@ -473,6 +474,29 @@ static int synthetic_main() {
             for (uint64_t i = dn_off + de; bok && i < blob; ++i) bok = bptr[i] == 0;
         }
         CHECK(bok, "moe.blobs combine + zero padding");
+    }
+    // Agent-Venus pads vectors, matrices and expert banks to rank four.
+    {
+        auto padded = tensors;
+        for (auto& t : padded) t.dims.resize(4, 1);
+        const auto file = tmp.file("padded.gguf");
+        TrunkReader other;
+        CHECK(write_gguf(file, 3, padded, false), "write padded GGUF");
+        CHECK(other.open_with_spec(tiny_spec(), file, err), err.c_str());
+        CHECK(other.entries.size() == r.entries.size(), "padded manifest size");
+        for (const auto& e : other.entries) {
+            const Entry* ref = r.find(e.name);
+            CHECK(ref && ref->ndim == e.ndim && ref->ggml_type == e.ggml_type &&
+                  std::equal(e.shape, e.shape + e.ndim, ref->shape), "padded manifest shape/type");
+            std::vector<uint8_t> bytes(e.nbytes);
+            CHECK(other.read_entry(e, bytes.data(), err) && bytes == rd(e.name), "padded payload");
+        }
+        other.close();
+        padded.front().dims = {64, 100, 1, 2};
+        padded.front().payload.resize(64 * 100 * 2 * 2);
+        CHECK(write_gguf(file, 3, padded, false), "write invalid padding");
+        CHECK(!other.open_with_spec(tiny_spec(), file, err) && err.find("token_embd.weight") != std::string::npos,
+              "reject non-singleton outer dimension");
     }
     // Stripped tier must not appear in the manifest.
     CHECK(r.find("L40.moe.blobs") == nullptr, "blk.40 stripped");
