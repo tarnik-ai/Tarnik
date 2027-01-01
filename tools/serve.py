@@ -3,7 +3,7 @@
 Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
 Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ settings,
 worker capacity checks, native command defaults, runtime telemetry, cross-origin API key checks
-and background Windows processes.
+and background Windows processes. Respect device masks and actual bound ports.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import array
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -545,34 +546,36 @@ def probe_gpu_memory(gpu_uuid: Optional[str] = None) -> Dict[str, Any]:
 
 def detect_nvidia_gpu() -> Tuple[str, int, Tuple[int, int]]:
     """Return name, VRAM in MiB and (major, minor) for the selected GPU."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "all").strip()
+    if cvd in ("", "-1"):
+        return "", 0, (0, 0)
     try:
         lines = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,memory.total,compute_cap",
+                "--query-gpu=index,name,memory.total,compute_cap,uuid",
                 "--format=csv,noheader,nounits",
             ],
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
             stderr=subprocess.DEVNULL,
+            timeout=2,
         ).strip().splitlines()
+        first = cvd.split(",")[0].strip()
         gpus = []
         for ln in lines:
             parts = [p.strip() for p in ln.split(",")]
             if len(parts) >= 4:
+                if cvd != "all" and parts[0] != first and not (
+                        first.startswith("GPU-") and len(parts) > 4 and parts[4].startswith(first)):
+                    continue
                 major, minor = parts[3].split(".")
                 gpus.append((parts[0], parts[1], int(float(parts[2])), (int(major), int(minor))))
-        if not gpus:
+        if not gpus or (cvd != "all" and len(gpus) != 1):
             return "", 0, (0, 0)
-        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-        if cvd and cvd not in ("all", "-1"):
-            first_id = cvd.split(",")[0].strip()
-            for idx, name, vram, cc in gpus:
-                if idx == first_id:
-                    return name, vram, cc
         # Preserve the existing tie-break by major compute capability.
         best = max(gpus, key=lambda g: (g[2], g[3][0]))
-        if not cvd and len(gpus) > 1 and best[0] != "0":
+        if "CUDA_VISIBLE_DEVICES" not in os.environ and len(gpus) > 1 and best[0] != "0":
             os.environ["CUDA_VISIBLE_DEVICES"] = best[0]
         return best[1], best[2], best[3]
     except Exception:
@@ -5177,6 +5180,10 @@ def _main(cleanup: ExitStack) -> None:
         ap.error(str(exc))
     if args.json and not args.dry_run:
         ap.error("--json requires --dry-run")
+    if not 0 <= args.port <= 65535:
+        ap.error("--port must be between 0 and 65535")
+    if args.fp4 and args.fp6:
+        ap.error("--fp4 and --fp6 are mutually exclusive")
     if not args.engine_cmd and not -1 <= args.prefix_cache_slots <= 2**31 - 1:
         ap.error("--prefix-cache-slots expects -1 for auto or a nonnegative signed 32-bit integer")
     # The native IQ worker also adds 256 MiB to this signed int for a diagnostic.
@@ -5405,11 +5412,13 @@ def _main(cleanup: ExitStack) -> None:
             httpd = cleanup.enter_context(_ReuseHTTPServer((bind_host, bind_port), BaseHTTPRequestHandler))
             break
         except OSError as e:
-            if attempt + 1 < max_tries:
+            if e.errno == errno.EADDRINUSE and attempt + 1 < max_tries and bind_port < 65535:
                 bind_port += 1
                 continue
-            sys.exit(f"ERROR: Port {bind_port} on {args.host} is already in use ({e}). Pass --port <num> or --auto-port.")
+            sys.exit(f"ERROR: Cannot bind {args.host} port {bind_port} ({e}). Pass --port <num> or --auto-port.")
     assert httpd is not None
+    if bind_port == 0:
+        bind_port = httpd.server_port
     httpd.daemon_threads = True
 
     url_host = f"[{args.host}]" if ":" in args.host else args.host

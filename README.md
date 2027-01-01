@@ -10,11 +10,14 @@ The default stack runs Qwen4-35B-A3B through the Python server and a native CUDA
 
 | Source | What to use it for |
 | --- | --- |
-| [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) · stable | [Rust CLI and TOML profiles](rust/README.md#cli-and-profiles), shared Linux model directories and [Agent-Venus on CUDA IQ](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq). Bartowski IQ4_XS passed GPU text tests. The lavendercomputing GSQ-RCO IQ3_XXS check covered CPU loading only. |
-| [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) · previous | Previous source and Windows packages, including the optional [Rust server](rust/README.md). Keep the matching worker and server together for rollback. |
+| [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1) · stable | Configurable [browser access](docs/SAFETY.md#browser-access-and-cors), images in Responses and Messages, [live telemetry](docs/api-telemetry.md#live-generation) and [optional CUDA IQ cache modes](docs/native-stdin.md). |
+| [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) · previous | [Rust CLI and TOML profiles](rust/README.md#cli-and-profiles), shared Linux model directories and [Agent-Venus on CUDA IQ](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq). Bartowski IQ4_XS passed GPU text tests. The lavendercomputing GSQ-RCO IQ3_XXS check covered CPU loading only. |
+| [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) | Earlier source and Windows packages, including the optional [Rust server](rust/README.md). Keep the matching worker and server together for rollback. |
 | [0.5.0-rc.2](docs/releases/0.5.0/RELEASE-READINESS.md) · [`f75adc0`](https://github.com/tarnik-ai/Tarnik/commit/f75adc0e7a988347a72f8913ba939868c396d8f5) | Separate Python and native engine trial. Use its matching source and binaries only after the release and checksums are available. |
 
-[Version 0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) ships source, checksums and a Linux SM86 build and launch helper. Build the worker and any Rust components from the same tag in a fresh directory. Reuse your own model files. The binary updater cannot install this source release. To roll back, restart with your previous executables and settings. See the [bilingual changelog](CHANGELOG.md) and [instance telemetry](docs/api-telemetry.md).
+[Version 0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1) ships source, checksums and a [Linux SM86 build and launch helper](tools/tarnik-linux-sm86.sh). Build the worker and any Rust components from the same tag in a fresh directory. Reuse your own model files. The binary updater cannot install this source release. To roll back, restart with your previous executables and settings. See the [bilingual changelog](CHANGELOG.md) and [instance telemetry](docs/api-telemetry.md).
+
+**Upgrading from 0.6.0** requires an API key for non-loopback listeners and cross-origin requests. Check your launch settings before restarting. See the [test results and limitations](upstream-assets-research-report.md#工作区实施与验收).
 
 ## Getting started
 
@@ -45,7 +48,7 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello."}],"reasoning_effort":"off","max_tokens":64}'
 ```
 
-Without an API key, only local clients and the same-origin chat page can use the API. Set `QWEN4_API_KEY` for remote or cross-origin access. On `0.0.0.0`, any HTTP(S) site can make authenticated requests by default. Restrict that with `--cors https://ai.tarnik.au` or disable it with `--cors none`. See [network and authentication settings](docs/SAFETY.md#browser-access-and-cors).
+Starting with 0.6.1, a server without an API key accepts only local clients and the same-origin chat page. Set `QWEN4_API_KEY` for remote or cross-origin access. On `0.0.0.0`, any HTTP(S) site can make authenticated requests by default. Restrict that with `--cors https://ai.tarnik.au` or disable it with `--cors none`. See [network and authentication settings](docs/SAFETY.md#browser-access-and-cors).
 
 Use `./qwen4_fast_iq --version` to check the engine build without loading weights. Report problems on [Tarnik Issues](https://github.com/tarnik-ai/Tarnik/issues) with the build version and redacted reproduction steps.
 

@@ -122,6 +122,7 @@ esac
                                 ("--cors", "http://user@host"), ("--cors", "https://app.invalid:65536"),
                                 ("--kv-resident", "2"), ("--kv-resident", "68"),
                                 ("--prefix-cache-slots", "33"), ("--prefix-cache-slots", "-2"),
+                                ("--port", "65536"), ("--port", "-1"),
                                 ("--max-seq", "0"), ("--max-seq", "2147483648")):
                 flags = args + ["--track", "iq3_xxs", "--kv", "int8", flag, value]
                 if value == "*":

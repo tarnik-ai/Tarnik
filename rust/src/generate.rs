@@ -448,7 +448,7 @@ impl Runtime<'_> {
             undeclared: (0, 0),
         };
         if !send(tx, decoder.reply.take()).await {
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Cancelled(0));
         }
         let mut sampling = opts.sampling.clone();
         let room = opts.max_tokens;
@@ -522,7 +522,11 @@ impl Runtime<'_> {
                         keep
                     }
                 })
-                .await?;
+                .await
+                .map_err(|err| match err {
+                    EngineError::Cancelled(n) => EngineError::Cancelled(history + n),
+                    other => other,
+                })?;
             if let Some(err) = decode_error {
                 return Err(EngineError::Server(err));
             }
@@ -564,7 +568,7 @@ impl Runtime<'_> {
                     decoder.token(id).map_err(EngineError::Server)?;
                 }
                 if !send(tx, decoder.reply.take()).await {
-                    return Err(EngineError::Cancelled);
+                    return Err(EngineError::Cancelled(ids.len() - prompt));
                 }
                 if let Some(s) = &mut sampling {
                     s.temperature = opts.answer_temperature;

@@ -113,7 +113,23 @@ def run(root, tokenizer, inputs, server=None):
                         assert reply["usage"]["input_tokens"] == len(records[-1].split()[-1].split(b","))
                         if name == "messages":
                             assert count == reply["usage"]["input_tokens"]
-                        result[name] = reply["usage"], records
+                        with closing(HTTPConnection("127.0.0.1", port, timeout=20)) as conn:
+                            conn.request("POST", path, json.dumps(dict(body, stream=True)),
+                                         {"Content-Type": "application/json"})
+                            response = conn.getresponse()
+                            assert response.status == 200 and response.headers.get_content_type() == "text/event-stream"
+                            events = [json.loads(line[5:]) for line in response.read().splitlines()
+                                      if line.startswith(b"data:") and line[5:].strip() != b"[DONE]"]
+                        assert handle.readlines() == records
+                        kinds = [event["type"] for event in events]
+                        if name == "messages":
+                            assert kinds[0] == "message_start" and kinds[-2:] == ["message_delta", "message_stop"]
+                            assert events[0]["message"]["usage"]["input_tokens"] == count
+                            assert events[-2]["usage"]["output_tokens"] == reply["usage"]["output_tokens"]
+                        else:
+                            assert kinds[0] == "response.created" and kinds[-1] == "response.completed"
+                            assert events[-1]["response"]["usage"] == reply["usage"]
+                        result[name] = (reply["usage"], kinds), records
                     else:
                         result[name] = (reply["choices"][0]["message"], reply["usage"]), records
         finally:

@@ -55,21 +55,28 @@ fn select_gpu(csv: &str, visible: &str) -> Device {
                 memory: "vram",
                 live: Value::Null,
             };
-            Some((id, gpu))
+            Some((id, fields.next().unwrap_or_default(), gpu))
         })
         .collect();
     let first = visible.split(',').next().unwrap_or("").trim();
-    let Some(pos) = devices.iter().position(|(id, _)| *id == first).or_else(|| {
+    let pos = if visible.is_empty() || visible == "all" {
         devices
             .iter()
             .enumerate()
             .rev()
-            .max_by_key(|(_, (_, d))| (d.mib, d.compute.0))
+            .max_by_key(|(_, (_, _, d))| (d.mib, d.compute.0))
             .map(|(i, _)| i)
-    }) else {
+    } else {
+        let mut matches = devices.iter().enumerate().filter(|(_, (id, uuid, _))| {
+            *id == first || (first.starts_with("GPU-") && uuid.starts_with(first))
+        });
+        let found = matches.next().map(|(i, _)| i);
+        found.filter(|_| matches.next().is_none())
+    };
+    let Some(pos) = pos else {
         return Device::default();
     };
-    let (id, mut gpu) = devices.swap_remove(pos);
+    let (id, _, mut gpu) = devices.swap_remove(pos);
     if visible.is_empty() && !devices.is_empty() && id != "0" {
         gpu.index = Some(id.to_owned());
     }
@@ -122,7 +129,7 @@ pub async fn probe(metal: bool, selected: Option<&str>) -> Device {
         return Device::default();
     }
     let report = output("nvidia-smi", &[
-        "--query-gpu=index,memory.total,compute_cap,name,memory.used,utilization.gpu,temperature.gpu",
+        "--query-gpu=index,memory.total,compute_cap,name,memory.used,utilization.gpu,temperature.gpu,uuid",
         "--format=csv,noheader,nounits",
     ]).await;
     select_gpu(&report, visible.unwrap_or_default())
@@ -248,6 +255,11 @@ mod tests {
         assert_eq!(gpu.name, "B");
         assert_eq!(select_gpu("0, 12288, 8.0\n1, 12288, 8.0", "").index, None);
         assert_eq!(select_gpu("N/A", "").used, None);
+        let ids = "0, 8192, 8.6, A, 1, 1, 30, GPU-aa01\n1, 32000, 12.0, B, 2, 2, 31, GPU-aa02";
+        assert_eq!(select_gpu(ids, "GPU-aa01,1").mib, 8192);
+        for mask in ["GPU-aa", "GPU-b", "3", "-1"] {
+            assert_eq!(select_gpu(ids, mask).mib, 0, "{mask}");
+        }
     }
 
     #[test]

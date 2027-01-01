@@ -31,7 +31,7 @@ pub fn context_size(value: &str) -> Result<u32, String> {
 pub struct Args {
     #[arg(long, default_value = "127.0.0.1")]
     pub host: String,
-    #[arg(long, default_value_t = 8080)]
+    #[arg(long, default_value_t = 8080, allow_negative_numbers = true)]
     pub port: u16,
     #[arg(long)]
     pub auto_port: bool,

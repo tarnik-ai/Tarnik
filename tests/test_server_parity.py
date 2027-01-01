@@ -106,7 +106,9 @@ def worker(trace):
         if cmd != "GEN":
             row.append([cmd, *opts])
         print(json.dumps(row), file=trace, flush=True)
-        if prompt == "cancel":
+        if prompt in ("cancel", "partial-cancel"):
+            if prompt == "partial-cancel":
+                print("T 111,107", flush=True)
             # A prior early stop can leave an older cancellation in the pipe.
             while fd and select.select([int(fd)], [], [], 3)[0]:
                 cancelled = os.read(int(fd), 4096).splitlines()
@@ -784,7 +786,20 @@ class ServerParity(_ServerCase):
             with self.subTest(path=path, stream=body.get("stream")):
                 self.check_disconnect(path, body)
 
-    def check_disconnect(self, path, body):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cancellation pipe")
+    def test_disconnect_after_tokens(self):
+        for path, body in [(CHAT, chat("partial-cancel", stream=True)),
+                           (MESSAGES, chat("partial-cancel", stream=True)),
+                           (RESPONSES, dict(input="partial-cancel", stream=True))]:
+            with self.subTest(path=path):
+                self.check_disconnect(path, body, partial=True)
+
+    def check_disconnect(self, path, body, partial=False):
+        def predicted():
+            return next(float(line.split()[1]) for line in self.request("/metrics").splitlines()
+                        if line.startswith("llamacpp:tokens_predicted_total "))
+
+        previous = predicted()
         before = len(self.commands())
         with closing(HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
             conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
@@ -792,12 +807,29 @@ class ServerParity(_ServerCase):
             while len(self.commands()) == before and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertEqual(len(self.commands()), before + 1)
-            self.assertEqual(self.commands()[-1][-1], "cancel")
+            self.assertEqual(self.commands()[-1][-1], "partial-cancel" if partial else "cancel")
             if body.get("stream"):
                 with closing(conn.getresponse()) as response:
                     self.assertEqual(response.status, 200)
                     self.assertEqual(response.headers.get_content_type(), "text/event-stream")
                     self.assertTrue(response.readline())
+                    if partial:
+                        while time.monotonic() < deadline:
+                            if self.request("/v1/telemetry").get("live_tokens") == 2:
+                                break
+                            time.sleep(0.01)
+                        else:
+                            self.fail("worker did not emit both tokens")
+        if partial:
+            stats = self.request("/v1/telemetry")
+            while stats["active_requests"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+                stats = self.request("/v1/telemetry")
+            self.assertEqual(stats["active_requests"], 0)
+            self.assertEqual(predicted() - previous, 2)
+            self.assertEqual(stats["last_stop_reason"], "client_disconnect")
+            self.assertEqual(stats["last_completion_tokens"], 2)
+            self.assertFalse(stats["last_timing_complete"])
         self.assertEqual(self.request(CHAT, chat("hi"))["choices"][0]["message"]["content"], "ok")
         first, second = self.commands()[-2:]
         self.assertEqual(first[0], second[0], "cancellation must drain the original worker")

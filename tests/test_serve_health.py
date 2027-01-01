@@ -11,7 +11,8 @@ from tools import serve
 
 class HealthExposureTests(unittest.TestCase):
     def test_background_children_use_no_window_when_available(self):
-        with patch.object(serve.sys, "platform", "win32"), \
+        with patch.dict(serve.os.environ, CUDA_VISIBLE_DEVICES="0"), \
+                patch.object(serve.sys, "platform", "win32"), \
                 patch.object(serve.subprocess, "CREATE_NO_WINDOW", 0x08000000, create=True), \
                 patch.object(serve.subprocess, "check_output", return_value="") as probe, \
                 patch.object(serve.subprocess, "Popen", side_effect=OSError("missing")) as worker:
@@ -22,6 +23,15 @@ class HealthExposureTests(unittest.TestCase):
             self.assertEqual(probe.call_count, 2)
             for call in [*probe.call_args_list, worker.call_args]:
                 self.assertEqual(call.kwargs["creationflags"], 0x08000000)
+
+    def test_launch_gpu_respects_mask(self):
+        devices = "0, A, 8192, 8.6, GPU-aa01\n1, B, 32000, 12.0, GPU-aa02"
+        with patch.object(serve.subprocess, "check_output", return_value=devices):
+            for mask, expected in [("GPU-aa01,1", 8192), ("1,0", 32000), ("GPU-aa", 0),
+                                   ("GPU-b", 0), ("3", 0), ("", 0), ("-1", 0)]:
+                with self.subTest(mask=mask), patch.dict(serve.os.environ, CUDA_VISIBLE_DEVICES=mask):
+                    self.assertEqual(serve.detect_nvidia_gpu()[1], expected)
+                    self.assertEqual(serve.os.environ["CUDA_VISIBLE_DEVICES"], mask)
 
     def health(self, address, key, headers=b"", path="/health"):
         ctx = SimpleNamespace(
@@ -55,23 +65,25 @@ class HealthExposureTests(unittest.TestCase):
 
     def test_startup_records_only_known_model_details(self):
         models = Path(__file__).parent / '..' / 'models'
-        base = ['serve.py', '--no-log-file', '--models-dir', str(models), '--tokenizer', str(Path(__file__).parent),
+        base = ['serve.py', '--port', '0', '--no-log-file', '--models-dir', str(models), '--tokenizer', str(Path(__file__).parent),
                 '--api-key', 'test']
         for backend, flags, precision in [('nvfp4', [], 'fp6'), ('nvfp4', ['--fp4'], 'fp4'),
                                           ('iq3_xxs', [], None), ('metal', [], None),
                                           ('custom', ['--track', 'nvfp4', '--engine-cmd', 'fake --fp4'], None)]:
             with (self.subTest(backend=backend, flags=flags),
                   patch.object(serve.sys, 'argv', base + flags),
-                  patch.object(serve.sys, 'stdout', io.StringIO()), patch.object(serve.sys, 'stderr', io.StringIO()),
+                  patch.object(serve.sys, 'stdout', io.StringIO()) as stdout, patch.object(serve.sys, 'stderr', io.StringIO()),
                   patch.object(serve, 'build_default_engine_cmd', return_value=(['fake'], backend)),
                   patch.object(serve, 'load_qwen4_tokenizer'), patch.object(serve, 'EngineWorker'),
                   patch.object(serve, 'binary_supports_sampling', return_value=False),
                   patch.object(serve, 'binary_supports_prefix_cache', return_value=False),
                   patch.object(serve.ThreadingHTTPServer, '__init__', return_value=None),
+                  patch.object(serve.ThreadingHTTPServer, 'server_port', 45678, create=True),
                   patch.object(serve.ThreadingHTTPServer, 'server_close'),
                   patch.object(serve.ThreadingHTTPServer, 'serve_forever'),
                   patch.object(serve, 'make_handler') as handler):
                 serve.main()
+                self.assertIn('http://127.0.0.1:45678/v1', stdout.getvalue())
                 ctx = handler.call_args.args[0]
                 self.assertEqual(ctx.models_dir, None if backend == 'custom' else str(models.resolve()))
                 self.assertEqual(ctx.precision, precision)

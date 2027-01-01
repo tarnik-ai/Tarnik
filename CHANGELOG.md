@@ -1,5 +1,27 @@
 # Tarnik Changelog / 更新记录
 
+## Tarnik Community 0.6.1 · 2027-01-02
+
+[Release / 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1) · [Changes since 0.6.0 / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.6.0...v0.6.1)
+
+### English
+
+- **Access.** Without an API key, both servers bind only to loopback and reject cross-origin requests. Set `QWEN4_API_KEY` before exposing a server. Use [`--cors`](docs/SAFETY.md#browser-access-and-cors) to restrict origins. Allowed preflights may omit the key. Actual cross-origin requests require it.
+- **Serving.** Both servers accept inline images in Responses and Messages, including streaming requests. Messages `count_tokens` includes image tokens. [Live telemetry](docs/api-telemetry.md#live-generation) reports token count and estimated decode speed. Rust counts accepted tokens on disconnect, marks incomplete timings and keeps final worker statistics if the response queue closes after `DONE`.
+- **Launch.** `--dry-run --json` returns schema version 1 and structured configuration errors. Background services retain `--max-seq` and `--kv`. GPU selection respects hidden devices and unambiguous GPU UUID prefixes. Python validates port ranges and reports the actual port for `--port 0`. The deployment scripts check tokenizer encoding and decoding.
+- **CUDA IQ.** [Optional KV modes](docs/native-stdin.md) include bounded text snapshots in host RAM, on-demand growth of pinned host memory on Linux and lossy `--kv k8v4`. Snapshots retain prompt history and the worker still serves one request at a time. Kernel fusion and performance-core selection remain opt-in.
+- **Upgrade.** Build the server and worker together from the source archive. The [SM86 helper](tools/tarnik-linux-sm86.sh) requires Linux, Rust, CUDA and a compatible C++ compiler. This release has no prebuilt engines. Keep your previous build and configuration for rollback.
+- **Validation.** The [upstream audit](upstream-assets-research-report.md#工作区实施与验收) includes Linux RTX 3080 Ti results and reproduction steps. Windows memory registration and direct I/O await hardware tests. The dual-GPU and SM75 probes do not establish full-model support.
+
+### 中文
+
+- **访问控制。** 未设置 API Key 时，两套服务端只监听回环地址并拒绝跨域请求。对外提供服务前请设置 `QWEN4_API_KEY`，用 [`--cors`](docs/SAFETY.md#browser-access-and-cors) 限制来源。允许的预检可以免密，跨域实际请求必须鉴权。
+- **推理服务。** 两套服务端的 Responses 和 Messages 均支持内嵌图像和流式回复。Messages 的 `count_tokens` 会计入图像 token。[实时遥测](docs/api-telemetry.md#live-generation)提供生成中的 token 数和估算解码速度。Rust 在中途断连时计入已接收的 token 并标记计时不完整，收到 `DONE` 后即使响应队列关闭，也会保留最终统计。
+- **启动。** `--dry-run --json` 返回版本为 1 的预览和结构化配置错误。后台服务会保留 `--max-seq` 与 `--kv`。选卡时遵守设备隐藏设置，支持无歧义的 GPU UUID 前缀。Python 校验端口范围，使用 `--port 0` 时显示实际端口。部署脚本会检查分词器的编码与解码功能。
+- **CUDA IQ。** [可选 KV 模式](docs/native-stdin.md)包括设有内存上限的文本快照、Linux 锁页主存按需增长和有损的 `--kv k8v4`。快照会在内存中保留提示历史，推理进程仍逐个处理请求。内核融合和性能核调度默认关闭。
+- **升级。** 请从同一份源码构建服务端和推理进程。[SM86 脚本](tools/tarnik-linux-sm86.sh)需要 Linux、Rust、CUDA 和匹配的 C++ 编译器。本版不提供预编译引擎，请保留旧构建和配置以便回退。
+- **验证范围。** [上游审计报告](upstream-assets-research-report.md#工作区实施与验收)收录了 Linux 单张 RTX 3080 Ti 的结果与复现步骤。Windows 内存注册和直接读取待实机验证。双 GPU 和 SM75 仅有独立测试，整模推理尚未支持。
+
 ## Tarnik Community 0.6.0 · 2027-01-01
 
 [Release / 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) · [Changes since 0.5.1 / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.5.1...v0.6.0)

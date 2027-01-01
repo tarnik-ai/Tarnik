@@ -1,6 +1,6 @@
 # Tarnik Community 上游资产审计与三批实施路线
 
-审计快照为 2027-01-01 的 [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) 与 [Tarnik Community v0.6.0](https://github.com/tarnik-ai/Tarnik/tree/e9d7bdeba7b39c14095616c046b49a646f1047f0)。前三批路线和末尾索引保留实施前的判断。PR 作者的数据与容量估算仅供参考。本轮结果见[工作区实施与验收](#工作区实施与验收)和[复现步骤](#复现步骤)。改动尚未发布，已有 CORS 补丁独立保留。
+审计快照为 2027-01-01 的 [chenwainuo/qwen4_fast](https://github.com/chenwainuo/qwen4_fast) 与 [Tarnik Community v0.6.0](https://github.com/tarnik-ai/Tarnik/tree/e9d7bdeba7b39c14095616c046b49a646f1047f0)。前三批路线和末尾索引保留实施前的判断。PR 作者的数据与容量估算仅供参考。本轮结果见[工作区实施与验收](#工作区实施与验收)和[复现步骤](#复现步骤)。`v0.6.0` 之后的前两个提交分别为 `0da4c5e`（CORS 与跨域鉴权）和 `441f724`（三批改动、测试与本报告）。后续修复与升级事项见 [0.6.1 更新记录](CHANGELOG.md)。
 
 ## 范围与方法
 
@@ -64,7 +64,13 @@ PR 有 18 个已合并、14 个关闭未合并、49 个开放（含 2 个草稿�
 
 ## 工作区实施与验收
 
-2027-01-02，基于 `e9d7bde` 的本地工作区。Linux，单张 RTX 3080 Ti 12 GB，SM86，CUDA 12.8.61，G++ 13.4.1。默认路径继续使用原有内核和 KV 分配策略。新实验选项均须显式选择。最明显的收益出现在轮流处理长会话时，单次解码吞吐没有稳定增益。
+2027-01-02，在 `e9d7bde` 基线上分阶段测试。复现最终版本时，服务端与推理进程均使用 `441f724` 的源码。测试环境为 Linux、单张 RTX 3080 Ti 12 GB（SM86）、CUDA 12.8.61 和 G++ 13.4.1。默认路径继续使用原有内核和 KV 分配策略。新实验选项均须显式选择。最明显的收益出现在轮流处理长会话时，单次解码吞吐没有稳定增益。
+
+### 0.6.1 候选复验
+
+两个 tokenizers 环境各运行 544 项 Python 测试，540 项通过，4 项跳过。Rust 服务对照通过 45 项，包含三种流式接口在部分输出后断连、累计计数及进程复用的检查。图像差分覆盖 Responses 和 Messages 的流式事件顺序与用量。启动预览 168 组一致，另测端口越界和设备可见性。
+
+单卡 SM86 使用下方相同的 IQ3_XXS、BF16 PLE 与 INT8 KV。原生 Host 与 Rust Host 在三种解码模式下常规 24 对、质量题 12 对输出逐 token 一致。质量题每端严格格式仅通过 3/12，另 9 项包含额外解释或 Markdown 围栏。开启快照后长会话切换 12 对输出一致，三个模式切回时均复用 8192 token。单槽取消与淘汰、按需锁页 21 个请求的 token 与前缀计数核对通过。未据此切换默认设置。
 
 ### 第一批结果
 
@@ -136,6 +142,12 @@ TARNIK_IQ_FUSIONS=15 bash tools/build_iq.sh --rust-host "$D/fused"
 TARNIK_IQ_FUSIONS=0 bash tools/build_iq.sh "$D/cpp"
 pair=(python3 -B tools/compare_iq_workers.py --baseline "$D/base" --model "$model"
       --tokenizer "$TARNIK_TOKENIZER_DIR" --ple "$ple" --draft "$draft")
+# 0.6.1 对照使用默认关闭融合的两种 Host。
+host_pair=(python3 -B tools/compare_iq_workers.py --baseline "$D/cpp" --candidate "$D/base"
+           --model "$model" --tokenizer "$TARNIK_TOKENIZER_DIR" --ple "$ple" --draft "$draft")
+"${host_pair[@]}" --rounds 2 --tokens 64
+"${host_pair[@]}" --quality --rounds 1 --tokens 32
+"${host_pair[@]}" --repeat 1050 --rounds 1 --tokens 32 --expect-resume 8192 --candidate-args --kv-swap-slots 2 --kv-swap-mb 512
 "${pair[@]}" --candidate "$D/fused"
 "${pair[@]}" --candidate "$D/fused" --chunk 8192 --repeat 1050 --rounds 1 --tokens 32 --expect-resume 0
 for chunk in 4096 8192; do

@@ -5,12 +5,11 @@ import Overview from './Overview';
 import {
   CopyButton,
   ExtLink,
-  LINUX_INSTALL,
   METAL_LINE,
   PageTab,
   RELEASES_URL,
   VERIFY_ASOF,
-  WIN_INSTALL,
+  SOURCE_COMMAND,
   copyToClipboard,
   data,
   prefersReducedMotion,
@@ -65,11 +64,7 @@ export default function App() {
   };
 
   const goInstall = async () => {
-    const activeEl = document.getElementById('install-bar');
-    const activeCmd =
-      activeEl?.getAttribute('data-cmd') ??
-      (typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? WIN_INSTALL : LINUX_INSTALL);
-    const copied = await copyToClipboard(activeCmd);
+    const copied = await copyToClipboard(SOURCE_COMMAND);
     if (copied) {
       setInstallBtnCopied(true);
       setTimeout(() => setInstallBtnCopied(false), 1800);
@@ -78,7 +73,7 @@ export default function App() {
     const focusBar = () => {
       const bar = document.getElementById('install-bar') ?? document.getElementById('install');
       bar?.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'center' });
-      setInstallTrigger((n) => n + 1);
+      if (copied) setInstallTrigger((n) => n + 1);
     };
     if (pageTab !== 'overview') {
       setPageTab('overview');
@@ -163,9 +158,9 @@ export default function App() {
               type="button"
               className={`btn btn-primary ${installBtnCopied ? 'btn-copied' : ''}`}
               onClick={goInstall}
-              title="Copy one-line install command and jump to installer"
+              title="Copy the Git command and jump to the source build guide"
             >
-              {installBtnCopied ? '✓ Copied' : 'Install'}
+              {installBtnCopied ? '✓ Copied' : 'Get source'}
             </button>
           </div>
         </div>

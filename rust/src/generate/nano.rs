@@ -1,7 +1,7 @@
 //! Greedy text-only Mistral 5 Nano chat via the ordinary GEN protocol.
 use super::{
     Args, CancellationToken, EngineError, Generation, Input, Options, Phase, Reply, Report, Sender,
-    Value, Worker, send, timings,
+    Value, Worker, send, send_final, timings,
 };
 use crate::options::Api;
 use serde::Deserialize;
@@ -129,7 +129,7 @@ impl Nano {
         let opts = &input.options;
         let mut reply = Reply::start(opts, input.ids.len());
         if !send(tx, reply.take()).await {
-            return Err(EngineError::Cancelled);
+            return Err(EngineError::Cancelled(0));
         }
         let req = Generation {
             prompt: &input.ids,
@@ -180,9 +180,7 @@ impl Nano {
         report.truncated = !eos;
         report.stop_reason = if eos { "eos" } else { "max_tokens" };
         let result = reply.finish(&mut report);
-        if !send(tx, reply.take()).await {
-            return Err(EngineError::Cancelled);
-        }
+        send_final(tx, reply.take(), &mut report).await;
         Ok((result, report))
     }
 }

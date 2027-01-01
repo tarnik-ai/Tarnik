@@ -20,11 +20,14 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。默认使用 Python 服�
 
 ## 快速开始
 
-- **正式版 [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0)** 新增 Rust 命令行、TOML 配置和 [Agent-Venus 直读说明](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)。Bartowski IQ4_XS 已通过 GPU 文本生成测试，lavendercomputing GSQ-RCO IQ3_XXS 已通过 CPU 加载验证。详见[双语更新记录](../../CHANGELOG.md)。
-- **上一版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 保留源码和 Windows 安装包。升级前请保留旧版目录和配置，回退时用原来的推理进程和服务端重新启动。
+- **正式版 [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1)** 新增 `--cors`、Responses 和 Messages 图像输入、[生成中实时遥测](../api-telemetry.md#live-generation)及 [CUDA IQ 可选缓存模式](../native-stdin.md)。请用同一提交构建服务端和推理进程。参见[实测结果和限制](../../upstream-assets-research-report.md#工作区实施与验收)。
+- **上一版 [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0)** 新增 Rust 命令行、TOML 配置和 [Agent-Venus 直读说明](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)。Bartowski IQ4_XS 已通过 GPU 文本生成测试，lavendercomputing GSQ-RCO IQ3_XXS 已通过 CPU 加载验证。详见[双语更新记录](../../CHANGELOG.md)。
+- **历史版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 保留源码和 Windows 安装包。升级前请保留旧版目录和配置，回退时用原来的推理进程和服务端重新启动。
 - **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
 
-0.6.0 提供源码、Linux SM86 构建启动脚本和校验文件。请在新目录中按发布页步骤[从源码构建](../../install.md)，推理进程与可选 Rust 组件使用同一标签，可复用已有模型。参阅[实例遥测说明](../api-telemetry.md)。
+0.6.1 提供源码、[Linux SM86 构建启动脚本](../../tools/tarnik-linux-sm86.sh)和校验文件。请在新目录中按发布页步骤[从源码构建](../../install.md)，推理进程与可选 Rust 组件使用同一标签，可复用已有模型。参阅[实例遥测说明](../api-telemetry.md)。
+
+**从 0.6.0 升级前**，若要监听非回环地址或允许网页跨域访问，请先设置 `QWEN4_API_KEY`。
 
 ### Linux 模型目录
 
@@ -34,7 +37,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。默认使用 Python 服�
 
 ### 其他版本的预编译安装方式
 
-以下命令依赖预编译引擎，不适用于 0.6.0 源码版。
+以下命令依赖对应平台的预编译引擎，不适用于 0.6.0 和 0.6.1 源码版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
 
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash
@@ -55,7 +58,7 @@ irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex
 | `qwen4` / `qwen4 opencode` | 秒级复用后台热引擎（`<1s`）并在项目中启动 OpenCode |
 | `qwen4 chat` / `qwen4 --phone` | 打开本地浏览器聊天界面，或开启 Tailscale/局域网手机端（Bearer 令牌 + 二维码） |
 | `qwen4 connect <tool>` / `qwen4 doctor` | 一键接入 Claude Code、Codex、Pi、Hermes、Cline（`--write` / `--check`）；环境自检 |
-| `qwen4 update` / `qwen4 stop` | 更新预编译引擎，服务脚本需另行匹配版本；停止后台守护进程并释放显存 |
+| `qwen4 update` / `qwen4 stop` | 仅更新有对应平台安装包的预编译引擎，服务脚本需另行匹配版本。停止后台守护进程并释放显存 |
 
 ### 可选的 Rust 服务端
 
@@ -75,7 +78,7 @@ rust/target/release/tarnik --help
 
 ### 浏览器访问和跨域设置
 
-Python 和 Rust 服务端在未设置 API Key 时只能监听回环地址。本机客户端和服务自带的同源聊天页可以免密使用。其他网页即使同在 `localhost`，只要端口不同也不能跨域调用。无密钥时显式启用 CORS 会导致启动失败。
+以下设置从 0.6.1 起生效。Python 和 Rust 服务端在未设置 API Key 时只能监听回环地址。本机客户端和服务自带的同源聊天页可以免密使用。其他网页即使同在 `localhost`，只要端口不同也不能跨域调用。无密钥时显式启用 CORS 会导致启动失败。
 
 通过环境变量 `QWEN4_API_KEY` 设置密钥后，`--host 0.0.0.0` 默认允许任意 HTTP(S) 网页来源，其他监听地址默认允许本机回环网页来源。**所有跨域 API 请求都要提供有效密钥**，包括从浏览器访问 `127.0.0.1` 的请求。允许的 `OPTIONS` 预检无需密钥。
 

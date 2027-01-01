@@ -14,14 +14,15 @@ use tokio_util::sync::CancellationToken;
 pub enum EngineError {
     InvalidRequest(String),
     Server(String),
-    Cancelled,
+    /// Accepted tokens before cancellation, without final worker timings.
+    Cancelled(usize),
 }
 
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidRequest(s) | Self::Server(s) => f.write_str(s),
-            Self::Cancelled => f.write_str("request cancelled"),
+            Self::Cancelled(_) => f.write_str("request cancelled"),
         }
     }
 }
@@ -375,7 +376,7 @@ impl Worker {
         };
         let ready = tokio::select! {
             biased;
-            _ = cancelled => Err(Cancelled),
+            _ = cancelled => Err(Cancelled(0)),
             ready = self.wait_ready(&mut process) => ready,
         };
         if let Err(err) = ready {
@@ -599,7 +600,7 @@ impl Worker {
         let mut retry_pipe = true;
         loop {
             if cancel.is_cancelled() {
-                return Err(Cancelled);
+                return Err(Cancelled(0));
             }
             if let Some(p) = &mut self.process
                 && p.child.try_wait()?.is_some()
@@ -628,7 +629,7 @@ impl Worker {
             self.previous.clear();
             let sent = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return Err(Cancelled),
+                _ = cancel.cancelled() => return Err(Cancelled(0)),
                 sent = timeout(self.timeout, process.send(request.images, &line)) =>
                     sent.map_err(|_| Server("engine write timed out".into()))?,
             };
@@ -720,7 +721,7 @@ impl Worker {
                 }
                 self.previous.clear();
                 if cancel.is_cancelled() {
-                    return Err(Cancelled);
+                    return Err(Cancelled(count));
                 }
                 // Speculative overshoot is not timed output for the accepted prefix.
                 let mut result = diagnostic.unwrap_or_default();
@@ -742,7 +743,7 @@ impl Worker {
                 }
                 "ERR" => return Err(InvalidRequest(rest.to_owned())),
                 "CANCELLED" if self.tagged() && rest.parse().ok() == Some(self.request_id) => {
-                    return Err(Cancelled);
+                    return Err(Cancelled(count));
                 }
                 "T" | "TR" => {
                     let bad = || Server("invalid engine token record or draw mask".into());
@@ -986,7 +987,7 @@ assert input() == 'QUIT'
                 std::future::pending()
             })
             .await;
-        assert!(matches!(result, Err(Cancelled)));
+        assert!(matches!(result, Err(Cancelled(1))));
         let req = Generation {
             images: &[b"IMG synthetic".to_vec()],
             ..request(&[42; 70])
@@ -1153,7 +1154,7 @@ for cmd in sys.stdin:
                         panic!("cancelled prefill emitted a token")
                     })
                     .await;
-                assert!(matches!(result, Err(Cancelled)));
+                assert!(matches!(result, Err(Cancelled(0))));
                 assert_eq!(expected, generate(&mut worker, 70, 42, &[9, 91]).await);
             }
         }

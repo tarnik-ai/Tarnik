@@ -465,7 +465,7 @@ impl Server {
     ) -> Result<(Value, tarnik_server::reply::Report), EngineError> {
         let mut worker = tokio::select! {
             biased;
-            _=cancel.cancelled()=>return Err(EngineError::Cancelled),
+            _=cancel.cancelled()=>return Err(EngineError::Cancelled(0)),
             worker=self.worker.lock()=>worker,
         };
         let (tokenizer, tokens) = match &self.text {
@@ -485,7 +485,7 @@ fn describe(err: &EngineError) -> (StatusCode, &'static str, &str) {
     match err {
         EngineError::InvalidRequest(msg) => (StatusCode::BAD_REQUEST, "invalid_request_error", msg),
         EngineError::Server(msg) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error", msg),
-        EngineError::Cancelled => (
+        EngineError::Cancelled(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
             "Generation cancelled",
@@ -653,7 +653,7 @@ async fn serve(args: Args) -> Result<(), String> {
     let worker =
         match Worker::spawn_until(cmd, launch.device.clone(), args.mistral_nano, &mut stop).await {
             Ok(worker) => worker,
-            Err(EngineError::Cancelled) => return Ok(()),
+            Err(EngineError::Cancelled(_)) => return Ok(()),
             Err(e) => return Err(e.to_string()),
         };
     let info = worker.info();

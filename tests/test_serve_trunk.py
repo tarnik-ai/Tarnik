@@ -151,7 +151,8 @@ class BuildCmdIqModelTests(unittest.TestCase):
         for model in (self.models / "nvfp4/qwen4_gpu.q4b", iq):
             model.parent.mkdir(parents=True)
             model.touch()
-        with patch.object(serve.subprocess, "check_output", return_value="0, test, 32000, 12.1"):
+        with patch.dict(serve.os.environ, CUDA_VISIBLE_DEVICES="0"), \
+                patch.object(serve.subprocess, "check_output", return_value="0, test, 32000, 12.1"):
             gpu = serve.detect_nvidia_gpu()
         self.assertEqual(gpu[2], (12, 1))
         self.assertIn("ud_iq4_xs", self.build(gpu=gpu)[1])

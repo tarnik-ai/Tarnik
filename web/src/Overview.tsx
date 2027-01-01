@@ -1,15 +1,15 @@
-// Tarnik modification: distinguish the stable installer from pinned candidates.
+// Tarnik modification: link the build guide matching the source release.
 import { Fragment, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { GpuBenchmark } from './types';
 import {
   CategoryKey,
   CopyButton,
   ExtLink,
-  LINUX_INSTALL,
   NA,
   RELEASES_URL,
   Segmented,
-  WIN_INSTALL,
+  SOURCE_COMMAND,
+  SOURCE_TAG,
   copyToClipboard,
   data,
   fmtExperts,
@@ -334,14 +334,10 @@ interface GpuGroup {
 /* ------------------------------------------------------------------ */
 
 function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
-  const [osTab, setOsTab] = useState<'linux' | 'windows'>(() =>
-    typeof navigator !== 'undefined' && /Win/i.test(navigator.userAgent) ? 'windows' : 'linux',
-  );
   const [flash, setFlash] = useState(false);
   const [copiedHint, setCopiedHint] = useState(false);
-  const cmd = osTab === 'windows' ? WIN_INSTALL : LINUX_INSTALL;
-  const scriptName = osTab === 'windows' ? 'deploy.ps1' : 'install.sh';
-  const scriptUrl = `${data.repoUrl}/blob/main/${scriptName}`;
+  const cmd = SOURCE_COMMAND;
+  const source = `${data.repoUrl}/blob/${SOURCE_TAG}`;
 
   useEffect(() => {
     if (installTrigger <= 0) return;
@@ -382,31 +378,19 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
           <span className="nowrap">Qwen4-35B-A3B,</span> compiled for your machine.
         </h1>
         <p className="hero-lead">
-          Check for a stable release before using the installer. For a release candidate, follow the{' '}
-          <ExtLink href={`${data.repoUrl}/blob/main/docs/releases/0.5.0/RELEASE-READINESS.md`}>pinned installation guide</ExtLink>.
+          Community {SOURCE_TAG} ships source code and a Linux SM86 build helper. Clone the source with Git,
+          then follow the <ExtLink href={`${source}/install.md`}>Linux CUDA guide</ExtLink>. Supply your own model files.
+          This release has no prebuilt engines.
         </p>
 
         <div className="install">
-          <Segmented
-            label="Operating system"
-            size="sm"
-            className="install-os"
-            value={osTab}
-            onChange={setOsTab}
-            options={[
-              { value: 'linux', label: 'Linux / macOS' },
-              { value: 'windows', label: 'Windows PowerShell' },
-            ]}
-          />
-          <div id="install-bar" data-cmd={cmd} className={`install-bar ${flash ? 'install-bar-flash' : ''}`}>
-            <span className="install-prompt mono" aria-hidden="true">
-              {osTab === 'windows' ? 'PS>' : '$'}
-            </span>
+          <div id="install-bar" className={`install-bar ${flash ? 'install-bar-flash' : ''}`}>
+            <span className="install-prompt mono" aria-hidden="true">$</span>
             <code
               className="install-cmd mono"
               role="button"
               tabIndex={0}
-              title="Click to copy install command"
+              title="Copy Git command"
               onClick={handleCmdClick}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
@@ -431,11 +415,11 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
           <div className="install-meta mono" aria-live="polite">
             {copiedHint ? (
               <span className="install-copied">
-                ✓ Copied {osTab === 'windows' ? 'PowerShell' : 'Linux / macOS'} command — paste in your terminal
+                ✓ Copied Git command — paste in your terminal
               </span>
             ) : (
               <>
-                <ExtLink href={scriptUrl}>Inspect {scriptName} ↗</ExtLink>
+                <ExtLink href={`${source}/rust/README.md`}>Rust build guide ↗</ExtLink>
                 <span aria-hidden="true">·</span>
                 <ExtLink href={RELEASES_URL}>Releases ↗</ExtLink>
               </>

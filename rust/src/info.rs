@@ -32,28 +32,27 @@ impl Stats {
     pub fn end(&mut self, prompt: usize, result: &Result<(Value, Report), EngineError>) {
         self.active -= 1;
         self.prompt += prompt;
-        match result {
-            Ok((_, r)) => {
-                self.output += r.completion;
-                self.decode += r.completion.saturating_sub(1);
-                self.prompt_seconds += r.details["prompt_ms"].as_f64().unwrap_or(0.) / 1000.;
-                self.decode_seconds += r.details["predicted_ms"].as_f64().unwrap_or(0.) / 1000.;
-                self.last = r.clone();
-            }
-            Err(err) => {
-                let cancelled = matches!(err, EngineError::Cancelled);
-                self.last = Report {
-                    prompt,
-                    finish_reason: if cancelled { "cancelled" } else { "error" },
-                    stop_reason: if cancelled {
-                        "client_disconnect"
-                    } else {
-                        "error"
-                    },
-                    ..Default::default()
-                };
-            }
-        }
+        self.last = match result {
+            Ok((_, report)) => report.clone(),
+            Err(EngineError::Cancelled(count)) => Report {
+                prompt,
+                completion: *count,
+                finish_reason: "cancelled",
+                stop_reason: "client_disconnect",
+                details: json!({"timing_complete": false}),
+                ..Default::default()
+            },
+            Err(_) => Report {
+                prompt,
+                finish_reason: "error",
+                stop_reason: "error",
+                ..Default::default()
+            },
+        };
+        self.output += self.last.completion;
+        self.decode += self.last.completion.saturating_sub(1);
+        self.prompt_seconds += self.last.details["prompt_ms"].as_f64().unwrap_or(0.) / 1000.;
+        self.decode_seconds += self.last.details["predicted_ms"].as_f64().unwrap_or(0.) / 1000.;
     }
 
     fn prometheus(&self) -> String {
