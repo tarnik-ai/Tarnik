@@ -5,6 +5,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,10 @@ def main(binary, launcher=None):
         launcher = str(Path(launcher).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="test launch ") as tmp:
         root = Path(tmp).resolve()
+        # Keep a local SM86 build marker out of the reference fixtures.
+        binary = shutil.copy(binary, root / "tarnik-server")
+        if launcher:
+            launcher = shutil.copy(launcher, root / "tarnik")
         probe = root / "nvidia-smi"
         probe.write_text("""#!/bin/sh
 case "$1" in
@@ -189,6 +194,40 @@ esac
                 preview = json.loads(subprocess.check_output([binary, *flags], cwd=root, timeout=10))
                 assert preview == reference(root, flags) and preview["argv"] is None
                 assert (preview["max_seq"], preview["prefix_cache_slots"]) == (seq, slots)
+        # An installed pair must work outside the project directory. Explicit
+        # CLI paths and TOML profiles must still select an independent worker.
+        paired = root / "rust/target/release"
+        paired.mkdir(parents=True)
+        server = shutil.copy(binary, paired / "tarnik-server")
+        version = subprocess.check_output([server, "--version"], text=True).split()[-1]
+        (paired / ".tarnik-sm86").write_text(version + "\n")
+        (paired / "qwen4_fast_iq").write_bytes(b"GEN_S")
+        (root / "VERSION").write_text(version + "\n")
+        (root / "rust/Cargo.toml").touch()
+        (root / "tools").mkdir()
+        scaffold = shutil.copy(Path(serve.__file__).with_name("scaffold.py"), root / "tools")
+        (paired / "qwen4_fast_iq").chmod(0o700)
+        config = root / "rollback.toml"
+        config.write_text('engine_dir = "."\n')
+        for command in ([server], [sys.executable, scaffold, "serve"]):
+            for extra, expected in (([], paired), (["--engine-dir", str(root)], root),
+                                    (["--config", str(config)], root),
+                                    (["--config", str(config), "--engine-dir", str(paired)], paired)):
+                preview = json.loads(subprocess.check_output([*command, *args, "--track", "iq3_xxs", *extra],
+                                     cwd=models, env=env, timeout=10))
+                assert Path(preview["argv"][0]) == expected / "qwen4_fast_iq", preview
+        # A profile without engine_dir must not make the launcher run a worker
+        # from the caller's working directory, with or without a paired build.
+        config.write_text('max_seq = 16384\n')
+        (models / "qwen4_fast_iq").touch()
+        for expected in (paired, root):
+            if expected == root:
+                (paired / ".tarnik-sm86").unlink()
+            preview = json.loads(subprocess.check_output(
+                [sys.executable, scaffold, "serve", "--rust", *args, "--track", "iq3_xxs", "--config", config],
+                cwd=models, env=env, timeout=10))
+            assert Path(preview["argv"][0]) == expected / "qwen4_fast_iq", preview
+            assert preview["max_seq"] == 16384
         for track in ("iq3_xxs", "nvfp4"):
             result = subprocess.run([binary, *args, "--validate-models", "--track", track],
                                     env=env, cwd=root, capture_output=True, text=True, timeout=10)

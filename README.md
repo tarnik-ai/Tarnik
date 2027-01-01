@@ -4,7 +4,7 @@ A high-performance, memory-efficient LLM inference engine for local AI infrastru
 
 Tarnik is an independently maintained open-source continuation of [qwen4_fast](https://github.com/chenwainuo/qwen4_fast), via [the FastCache fork](https://github.com/skygunner/qwen4_fast). The initial public baseline is commit `875dc0f0eb9e0c351fdc93c8fcda041d99e13869`. Full public Git history and contributor attribution are retained.
 
-The default stack runs Qwen4-35B-A3B through the Python server and a native CUDA or Metal engine. Existing executable names, `QWEN4_*` settings and model directories still work.
+The Linux SM86 source build runs Qwen4-35B-A3B with the [Rust server](rust/README.md), [Rust Host](rust/host/README.md) and native CUDA kernels. Existing Python installations, executable names, `QWEN4_*` settings and model directories remain usable.
 
 ## Choose a version
 
@@ -21,7 +21,9 @@ The default stack runs Qwen4-35B-A3B through the Python server and a native CUDA
 
 ## Getting started
 
-For Linux CUDA IQ, follow the [source installation guide](install.md) to build the engine and prepare the Python environment, tokenizer and weights. With those files in place, start one server from the repository root. This example uses the 128K IQ3_XXS RAM configuration.
+For Linux CUDA IQ, follow the [source installation guide](install.md) to prepare the tokenizer and weights. On SM86, run `bash tools/tarnik-linux-sm86.sh build` with Cargo, Rust 2024 and a compatible CUDA toolkit. On this branch a successful build selects the Rust pair for `qwen4` and the example scripts. The published v0.6.1 scripts retain their original defaults.
+
+Start one server from the repository root. This example uses the 128K IQ3_XXS RAM configuration.
 
 ```sh
 QWEN4_HOST=127.0.0.1 QWEN4_PORT=8080 ./run-iq3-xxs-gsq-rco-128k-pf4096-ngram-iq4nl-ram.sh
@@ -35,7 +37,7 @@ Alternatively, put the absolute shared directory on one line in `Qwen4-35B-A3B.r
 
 ### Check the installation
 
-For a CPU-only check without weights, see [Reproduce on Linux without a GPU](rust/README.md#reproduce-on-linux-without-a-gpu). To try the [Rust server](rust/README.md#build-and-preview) with an installed engine, build it separately and stop the current server before switching.
+For a CPU-only check without weights, see [Reproduce on Linux without a GPU](rust/README.md#reproduce-on-linux-without-a-gpu). Stop your own server before switching. If the original worker and Python dependencies are installed, `qwen4 serve --python` or `QWEN4_PYTHON=./.venv/bin/python` on a `run-*.sh` command selects the reference stack.
 
 Once the worker is ready, run the following checks in another terminal.
 

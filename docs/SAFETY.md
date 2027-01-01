@@ -1,6 +1,6 @@
 # Tarnik safety, privacy and reporting
 
-Tarnik runs inference on your local engine. The Python server and the optional [Rust server](../rust/README.md) expose local health and performance metrics. Downloads, updates and optional web searches can contact external services.
+Tarnik runs inference on your local engine. The Python server and the [Rust server](../rust/README.md) expose local health and performance metrics. Downloads, updates and optional web searches can contact external services.
 
 ---
 

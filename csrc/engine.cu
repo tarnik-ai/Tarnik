@@ -55,7 +55,8 @@
 #include "model_format.hpp"
 #include "cli_prompts.hpp"
 #include "q4lg.hpp"
-#include "generation_cancel.hpp"
+// Tarnik modification: drive the CUDA request loop through the shared Host.
+#include "worker.hpp"
 static_assert(q4::VOCAB_SIZE == q4iq::VOCAB_SIZE);
 #include "kernels_gemm.cuh"
 #include "kernels_ops.cuh"
@@ -651,9 +652,13 @@ struct Qwen4Engine {
     uint64_t pf_last_reused = 0, pf_last_prefilled = 0;
     q4iq::HybridPrefixCacheT<__nv_bfloat16, GDN_CONV_DIM, HC_DIM, 10, DFLASH_SLIDING_WIN, DFLASH_NUM_LAYERS> prefix_cache;
     // Persistent incremental 4-gram index (avoids 25-200+ ms rebuild on follow-up turns at 128K-1M context)
+#ifdef TARNIK_RUST_WORKER
+    std::unique_ptr<TarnikCache, decltype(&tarnik_cache_free)> host_cache{tarnik_cache_new(), tarnik_cache_free};
+#else
     struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
     std::unordered_map<uint64_t, PosRing> persist_ngram4_pos;
     std::vector<int64_t>                  persist_ngram4_toks;
+#endif
 
     // 30 GDN layers (mapped by gdn_idx = l - l/4)
     __nv_bfloat16* d_gdn_conv_state[30];       // [3, 8192]
@@ -4553,6 +4558,9 @@ struct Qwen4Engine {
                 : tree_temp);
         // Wave 25: O(1) 4-gram hash ring for full-context (up to 1M) suffix matching & Lattice-DDTree grafting!
         // Persistent incremental index: on follow-up turns sharing a prefix, only index the newly appended tail.
+#ifdef TARNIK_RUST_WORKER
+        if (use_suffix) tarnik_index_prompt(host_cache.get(), hist.data(), hist.size());
+#else
         auto& ngram4_pos = persist_ngram4_pos;
         auto hash4 = [](int64_t a, int64_t b, int64_t c, int64_t d) -> uint64_t {
             uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
@@ -4583,6 +4591,7 @@ struct Qwen4Engine {
             for (int i = idx_start; i < target_idx_len; ++i) insert4(i);
             persist_ngram4_toks.assign(hist.begin(), hist.begin() + target_idx_len);
         }
+#endif
 
         auto t0 = std::chrono::high_resolution_clock::now();
 
@@ -4596,6 +4605,10 @@ struct Qwen4Engine {
             suf_hint.match_len = 0;
             if (use_suffix && (int)hist.size() >= 12) {
                 const int n = (int)hist.size();
+#ifdef TARNIK_RUST_WORKER
+                const auto match = tarnik_suffix(host_cache.get(), anchor_tok, 0, suffix_ngram);
+                const int best_i = match.pos, best_ml = match.length;
+#else
                 int best_ml = 0, best_i = -1;
                 auto it4 = ngram4_pos.find(hash4(hist[n - 3], hist[n - 2], hist[n - 1], anchor_tok));
                 if (it4 != ngram4_pos.end()) {
@@ -4616,6 +4629,7 @@ struct Qwen4Engine {
                         }
                     }
                 }
+#endif
                 if (best_i >= 0) {
                     if (suffix_ngram >= 4 && best_ml >= suffix_ngram) {
                         h_tok_pin[0] = anchor_tok;
@@ -4727,11 +4741,15 @@ struct Qwen4Engine {
             for (int i = 0; i < acc_len; ++i) {
                 hist.push_back(accepted_toks[i]);
                 if (use_suffix) {
+#ifdef TARNIK_RUST_WORKER
+                    tarnik_index_push(host_cache.get(), hist.back());
+#else
                     const int new_idx = (int)hist.size() - 1;
                     insert4(new_idx);
                     if (persist_ngram4_toks.size() == (size_t)new_idx) {
                         persist_ngram4_toks.push_back(hist[new_idx]);
                     }
+#endif
                 }
                 if (df_vocab_limit < VOCAB_SIZE && n_extra < 512 &&
                     accepted_toks[i] >= df_vocab_limit && accepted_toks[i] < VOCAB_SIZE &&
@@ -6022,33 +6040,8 @@ int main(int argc, char** argv) {
         fflush(stdout);
         std::ios::sync_with_stdio(false);
         std::cin.tie(nullptr);
-        std::vector<int64_t> last_prompt_ids;
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            if (line == "QUIT") break;
-            q4_ipc::Fields fields{line};
-            auto cmd = fields.next();
-            uint64_t request_id;
-            if (!q4_ipc::cancel.unwrap(cmd, fields, request_id)) {
-                printf("ERR bad_request\n"); fflush(stdout); continue;
-            }
-            q4_ipc::GenRequest req;
-            if (const char* err = req.parse(cmd, fields, default_sample, last_prompt_ids, true, eng.enable_sampling, "bad_request")) {
-                printf("ERR %s\n", err);
-                fflush(stdout);
-                continue;
-            }
-            if (req.prompt.size() + 16 >= (size_t)eng.max_seq) {
-                printf("ERR prompt_too_long %zu %d\n", req.prompt.size(), eng.max_seq);
-                fflush(stdout);
-                continue;
-            }
-            const int avail = eng.max_seq - (int)req.prompt.size() - 16;
-            last_prompt_ids = req.prompt;
+        auto generate = [&](q4_ipc::GenRequest& req, uint64_t request_id) {
             eng.sample_cfg = req.sample;
-            req.max_new = std::clamp(req.max_new, 1, avail);
             if (req.default_stops) {
                 eng.stop_ids = default_stops;
             } else {
@@ -6064,7 +6057,8 @@ int main(int argc, char** argv) {
                 bool use_sfx = (req.mode == "hybrid");
                 out = eng.generate_dflash2(req.prompt, req.max_new, tps, al, use_sfx, nullptr, nullptr, true);
             }
-            if (q4_ipc::cancel.pending()) {
+            const bool cancelled = q4_ipc::cancel.pending();
+            if (cancelled) {
                 CUDA_CHECK(cudaDeviceSynchronize());
                 if (request_id && !out.empty()) {
                     printf("CANCEL_STATS %llu %zu %.1f %.1f %.3f reused=%llu prefilled=%llu prefill_ms=%.1f decode_ms=%.1f\n",
@@ -6073,13 +6067,16 @@ int main(int argc, char** argv) {
                            eng.last_ttft_s * 1000.0, eng.last_dec_s * 1000.0);
                 }
                 eng.reset_state();
+#ifdef TARNIK_RUST_WORKER
+                eng.host_cache.reset(tarnik_cache_new());
+#else
                 eng.persist_ngram4_pos.clear();
                 eng.persist_ngram4_toks.clear();
-                last_prompt_ids.clear();
+#endif
                 if (request_id) {
                     printf("CANCELLED %llu\n", (unsigned long long)request_id);
                     fflush(stdout);
-                    continue;
+                    return q4_ipc::Result::cancelled;
                 }
             }
             if (eng.prefix_cache.enabled) {
@@ -6094,8 +6091,9 @@ int main(int argc, char** argv) {
                    (unsigned long long)eng.pf_last_reused, (unsigned long long)eng.pf_last_prefilled,
                    eng.last_ttft_s * 1000.0, eng.last_dec_s * 1000.0);
             fflush(stdout);
-        }
-        return 0;
+            return cancelled ? q4_ipc::Result::cancelled : q4_ipc::Result::done;
+        };
+        return q4_ipc::serve(default_sample, eng.max_seq, true, eng.enable_sampling, false, [](std::string_view) {}, generate);
     }
 
     bool output_failed = false;

@@ -1,4 +1,5 @@
 #pragma once
+// Tarnik modification: share the negotiated cancel capability with the Rust worker.
 
 #include "generation_request.hpp"
 #include <csignal>
@@ -75,6 +76,7 @@ public:
 #endif
     }
 
+    bool enabled() const { return fd >= 0; }
     bool tagged() const { return id != 0; }
 
     bool pending() {

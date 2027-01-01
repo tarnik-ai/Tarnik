@@ -1,9 +1,8 @@
-# Tarnik Rust server preview
+# Tarnik Rust server
 
-This opt-in server speaks the [native worker protocol](../docs/native-stdin.md).
+The server speaks the [native worker protocol](../docs/native-stdin.md).
 By default it reuses one local engine, a local Qwen tokenizer and the bundled chat UI.
-The standard installer and launcher default to the Python reference.
-The [optional Linux Rust Host](host/README.md) can be tested separately with
+The Linux SM86 source helper builds the server and [Rust Host](host/README.md) together. Other installations keep their existing defaults. The Host can also be tested with
 either frontend. The Rust server does not require this engine build.
 Use a separate loopback port for comparisons. The Rust executable needs no Python interpreter.
 
@@ -63,13 +62,19 @@ server should own the worker and its GPU memory at a time.
 "$server" --engine-dir . --models-dir ./models --track iq3_xxs --port 18080
 ```
 
-If the `qwen4` launcher points to this checkout, `qwen4 serve --rust`
-starts the same release executable, with `--engine-dir` set to the launcher's
-project root unless overridden. Place `--rust` first after `serve`. A script-only
+On Linux SM86, run `bash tools/tarnik-linux-sm86.sh build` from the source root.
+The helper checks the binaries before recording the source version in
+`rust/target/release/.tarnik-sm86`. Linux IQ launches through `qwen4 serve`,
+`qwen4 api`, `qwen4 chat`, `qwen4 opencode` and the shell examples then use the
+Rust pair. The standalone server uses its adjacent IQ worker by default.
+Explicit `--engine-dir` and TOML settings take precedence. The launcher keeps
+existing Python installations unchanged until this build succeeds.
+
+For a server-only build, place `--rust` first after `qwen4 serve`. A script-only
 installation needs a separately built `rust/target/release/tarnik-server`
 (`.exe` on Windows) under that root. The launcher reports the expected path
 if the executable is missing. This is a foreground command, outside daemon
-management. Omit `--rust` for the original Python command.
+management. Use `qwen4 serve --python` for the original Python command.
 
 ```sh
 qwen4 serve --rust --models-dir ./models --track iq3_xxs --dry-run --json
@@ -77,10 +82,11 @@ qwen4 serve --rust --models-dir ./models --track iq3_xxs --dry-run --json
 
 Use Ctrl+C to stop. To roll back, start the same native engine through
 `python3 tools/serve.py --models-dir ./models --track iq3_xxs --port 18080`.
-The independent Python/C++ comparison baseline is `9b1a0401c6e5c9824a4a4a1f89df7857c434b733`.
+For the Linux SM86 migration, use the Python server and native engine from
+[v0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1) as the comparison baseline.
 The two servers use the same local file layout. No model conversion is required.
 
-To run the Rust preview in the background, build the matching executable above
+To run the Rust server in the background, build the matching executable above
 and use the existing launcher. The API command also sets up the specified project.
 
 ```sh
@@ -97,8 +103,10 @@ fallback selected by `--auto-port`. On Linux this requires a graphical
 session with `xdg-open`. A dry run never opens a browser.
 Full Rust health responses identify the server with `"server":"rust"`.
 Conflicting or unidentified servers are left running. Stop the daemon explicitly
-or use Ctrl+C in its foreground terminal before changing servers. Omit `--rust`
-on the next launch to return to Python.
+or use Ctrl+C in its foreground terminal before changing servers. Use `--python`
+on the next launch to return to Python. The example scripts select the same
+fallback when `QWEN4_PYTHON` points at your Python interpreter. This requires
+the original engine at the source root, built with `bash tools/build_iq.sh`.
 
 * The CLI reports the server version. `GET /version` reports the worker's
   version. `/health`, `/v1/models`, `/v1/telemetry` and `/metrics` expose
@@ -217,7 +225,7 @@ uses these input hashes. Other templates and vocabulary files require separate c
 | chat_template.jinja | `33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0` |
 
 Measure HTTP overhead from the same repository with the same tokenizer.
-Write the reports outside the checkout. Each round starts a fresh server.
+Write the reports outside the source tree. Each round starts a fresh server.
 Each workload verifies the prompt IDs, phase limits, streamed content and usage.
 
 ```sh

@@ -1,5 +1,5 @@
 #pragma once
-// Tarnik Community. C++ owns the buffers. Rust retains no caller pointers.
+// Tarnik Community. Each side owns its allocations. Borrowed pointers are synchronous.
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -39,6 +39,48 @@ TarnikExpertPlacement tarnik_place_iq_experts(const size_t* aligned, size_t laye
     const uint32_t* counts, uint8_t* resident, size_t total, size_t budget);
 
 #ifdef __linux__
+// The worker owns stdin for this call. All request fields expire on return
+// from dispatch. A null request passes an image line or clears pending images
+// (zero bytes). Dispatch must not throw. Return <0 to terminate the worker.
+enum { TARNIK_DONE = 0, TARNIK_REJECTED = 1, TARNIK_CANCELLED = 2 };
+typedef struct TarnikGeneration {
+    const int64_t *prompt, *stops;
+    size_t length, stop_count, suffix, offset;
+    uint64_t request_id, seed;
+    int32_t mode, max_new, top_k;
+    float temp, top_p, presence, frequency, repetition, min_p;
+    bool sampled, resume, default_stops;
+} TarnikGeneration;
+typedef int (*TarnikDispatch)(void*, const TarnikGeneration*, const char*, size_t);
+int tarnik_serve(void* context, TarnikDispatch dispatch, int32_t max_seq, int32_t vocab,
+                 bool draft, bool sampling, bool tagged, bool iq);
+
+// Exclusive Linux KV mappings. Pin returns false without leaving a live
+// registration. Zero bytes releases a registered extent. Synchronize the
+// device before growing or freeing the pools. All mapped addresses expire on free.
+typedef struct TarnikGrowth TarnikGrowth;
+typedef bool (*TarnikPin)(void*, size_t bytes);
+TarnikGrowth* tarnik_growth_new(size_t limit);
+void* tarnik_growth_map(TarnikGrowth*, size_t stride);
+bool tarnik_growth_pin(TarnikGrowth*, size_t end, TarnikPin);
+void tarnik_growth_free(TarnikGrowth*, TarnikPin);
+
+// One exclusive cache per worker. Index only committed history before the
+// anchor token. A positive lookup window selects IQ, zero selects Blackwell.
+typedef struct TarnikCache TarnikCache;
+typedef struct TarnikMatch { int32_t pos, length; } TarnikMatch;
+TarnikCache* tarnik_cache_new(void);
+void tarnik_cache_free(TarnikCache*);
+void tarnik_index_prompt(TarnikCache*, const int64_t* ids, size_t n);
+void tarnik_index_push(TarnikCache*, int64_t id);
+TarnikMatch tarnik_suffix(const TarnikCache*, int64_t anchor, int32_t window, int32_t threshold);
+
+// Snapshot storage belongs to Rust. Transfer must complete all copies before
+// returning. The caller keeps both token arrays live and immutable throughout.
+typedef void (*TarnikTransfer)(void*, uint8_t* data, size_t bytes, size_t tokens, bool restore);
+size_t tarnik_swap(TarnikCache*, const int64_t* next, size_t count, const int64_t* saved,
+                   size_t n, size_t bytes, size_t slots, size_t budget, void* ctx, TarnikTransfer);
+
 // IQ cache policy. Each bucket borrows its ascending slot IDs. The callback
 // permutes n entries to order the first keep using the native STL tie order.
 enum { TARNIK_CACHE_MAX_SWAPS = 192 };

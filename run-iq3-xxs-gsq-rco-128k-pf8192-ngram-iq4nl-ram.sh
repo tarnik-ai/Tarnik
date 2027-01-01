@@ -11,15 +11,14 @@ if [[ -f "$mmproj" ]]; then
 fi
 host="${QWEN4_HOST:-127.0.0.1}"
 port="${QWEN4_PORT:-8080}"
-python="${QWEN4_PYTHON:-./.venv/bin/python}"
 
-exec "$python" "./tools/serve.py" \
+exec "${server[@]}" \
     --host "$host" --port "$port" --models-dir "$models" --track iq3_xxs \
     --model-id qwen4-35b-a3b \
     --mode hybrid \
     --thinking-budget 16384 \
     --engine-cmd "
-        './qwen4_fast_iq'
+        '$worker'
         --serve-stdin
         --allow-sampling
         --model '$iq_model'

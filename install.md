@@ -4,7 +4,7 @@
 
 请帮我安装并验证 [Tarnik](https://github.com/tarnik-ai/Tarnik)（独立公开项目，源自 qwen4_fast）。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
 
-本文使用 Tarnik 主线源码和 Python 服务端。[可选 Rust 服务端](rust/README.md)可复用同一套引擎和模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
+本文使用 Tarnik 主线源码。Linux SM86 优先构建 [Rust 服务端和 Rust Host](rust/README.md)。Python 回退路径可复用现有模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
 
 ## 1. 先问我
 
@@ -48,7 +48,9 @@ nvcc --list-gpu-code
 - **CPU**：在 x86-64 上检查 `Flags` 是否同时含有 `avx2`、`fma`、`f16c`。如果要用 CPU 视觉且三项齐全，启用下面的优化编译行。缺少任一项、检测结果不确定或需要分发给未知硬件时，保留空数组，使用通用编译。强行启用可能导致 `Illegal instruction`。
 - **编译器**：若默认 C++ 编译器与 CUDA 不兼容，给 nvcc 添加 `-ccbin` 指定本机已安装的兼容版本。
 
-以下 Bash 命令在仓库根目录执行。先按检测结果设置 `GPU_ARCH`，例如 `export GPU_ARCH=sm_86`。满足上述 CPU 条件时，取消第二个 `cpu_flags` 赋值前的注释。
+Linux SM86 机器有支持 Rust 2024 的工具链及 Cargo 时，在仓库根目录执行 `bash tools/tarnik-linux-sm86.sh build`，需要时设置 `NVCC` 与 `CCBIN`。主线构建通过后，`qwen4` 的 IQ 命令和 `run-*.sh` 默认使用 `rust/target/release/` 的配套程序。`bash deploy.sh --build-from-source` 在相同条件下也会选择这条路径。用 `run-*.sh` 启动 Rust 时请勿设置 `QWEN4_PYTHON`。它显式选择 Python 回退路径。
+
+其他架构或需要 Python 与原生引擎回退时，使用以下 Bash 命令。先按检测结果设置 `GPU_ARCH`，例如 `export GPU_ARCH=sm_86`。满足上述 CPU 条件时，取消第二个 `cpu_flags` 赋值前的注释。
 
 ```bash
 set -e
@@ -63,7 +65,7 @@ nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch="$GPU_ARCH" \
 ./qwen4_fast_iq --version
 ```
 
-交付时记录 CPU 型号、检测到的指令集、GPU 型号、目标架构、CUDA 版本和实际编译命令。确认启动脚本调用本次构建的 `./qwen4_fast_iq`。更新后只重启已获准管理的服务。前台服务用 Ctrl+C 停止。源码安装不会自动注册全局 `qwen4` 命令。需要从另一终端停止已确认的本机实例时，在目标目录执行 `"${QWEN4_PYTHON:-./.venv/bin/python}" tools/scaffold.py stop --port 8080`，端口按实际配置替换。若 PID 与健康接口不符或无法确认身份，先核对端口和进程，勿强制终止。
+交付时记录 CPU 型号、检测到的指令集、GPU 型号、目标架构、CUDA 版本和实际编译命令。确认推理进程版本，Rust Host 版本以 `-rust-host` 结尾。回退时先停止自己的实例，再用 `qwen4 serve --python` 或给示例脚本指定 `QWEN4_PYTHON=./.venv/bin/python`，此时需要根目录的 `./qwen4_fast_iq`。更新后只重启已获准管理的服务。前台服务用 Ctrl+C 停止。源码安装不会自动注册全局 `qwen4` 命令。需要从另一终端停止已确认的本机实例时，在目标目录执行 `"${QWEN4_PYTHON:-./.venv/bin/python}" tools/scaffold.py stop --port 8080`，端口按实际配置替换。若 PID 与健康接口不符或无法确认身份，先核对端口和进程，勿强制终止。
 
 ## 4. 复用或下载模型
 
@@ -89,7 +91,7 @@ models/
 
 ## 5. 启动并验收
 
-IQ3 等低比特模型建议设置 `--thinking-budget 16384`，降低反复思考耗尽总输出的风险。根目录 `run-*.sh` 已设置该值。自定义命令时放在 `tools/serve.py` 的 `--engine-cmd` 之前。服务端默认 `0` 表示不单独限制思考。启动后检查日志中的 `Thinking : budget 16,384`。详见[推荐配置](readme-fork.md)。
+IQ3 等低比特模型建议设置 `--thinking-budget 16384`，降低反复思考耗尽总输出的风险。根目录 `run-*.sh` 已设置该值。自定义命令时将它作为服务端参数，放在 `--engine-cmd` 之前。默认值 `0` 表示不单独限制思考。按示例启动时，Rust 服务端可从 `GET /v1/telemetry` 核对 `reasoning_budget_tokens` 为 `16384`，Python 服务端可查看日志中的 `Thinking : budget 16,384`。详见[推荐配置](readme-fork.md)。
 
 根据我的回答设置环境变量。下列是本机默认示例。脚本自动切换到自身目录，相对路径均以克隆目录为准。可在 [readme-fork.md](readme-fork.md) 查看其他配置。
 
@@ -106,14 +108,14 @@ export QWEN4_PORT=8080
 
 Direct 默认开启预取和 262144 行 FIFO 缓存。完整单块输入从 512 tokens 起可重叠读取。重复长代码较多时，可在脚本副本的 `--engine-cmd` 内试 `--ple-direct-cache 524288`。每个参数只写一次。不要默认启用 `--debug=true`，诊断时只分享脱敏的统计行。
 
-- 等待 `=== Tarnik fastcache ready ===`，核对实际端口、上下文、分块大小和缓存槽位。确认 `GET /health` 的 `max_seq` 与启动日志相符。Direct 模式核对启动日志中的行数和预取状态。
+- 等待 Rust 输出 `[serve] Tarnik listening on` 或 Python 输出 `=== Tarnik fastcache ready ===`，用 `GET /health` 确认 `status` 为 `ok`、`max_seq` 与启动参数相符。核对实际端口、分块大小和缓存槽位。Direct 模式核对启动日志中的行数和预取状态。
 - 用本机地址访问 `GET /v1/models`，用返回的模型 ID 向 `POST /v1/chat/completions` 发送一条短消息，确认得到有效响应。回环连接且 Host 和端口匹配时可免密访问。仅在已选择对外监听时，从获准的远程客户端验证受保护的接口拒绝无密钥请求，并接受有效的 Bearer 密钥。
 - 启用前缀缓存时，在同一进程中重复发送一个超过一块的相同提示，检查第二次日志的 `[prefix-cache] reused` 是否大于 0。固定温度为 0，确认两次回复一致。
 - 报告仓库路径、提交号、模型位置、启动脚本、网页和 API 地址、测试结果及停止方法。前台服务用 Ctrl+C 停止。不要把 `0.0.0.0` 当作客户端访问地址。
 
 ## 6. 可选视觉模式与线程验收
 
-如果我要求识别图片，在第 3 步选择 CPU 或 GPU 视觉方案。确认 `mmproj-F16-Unsloth.gguf` 位置，在服务的 Python 环境中安装 Pillow，按 [视觉输入说明](readme-fork.md#可选视觉输入) 设置引擎参数。
+如果我要求识别图片，在第 3 步选择 CPU 或 GPU 视觉方案。确认 `mmproj-F16-Unsloth.gguf` 位置。使用 Python 服务端时，在对应环境中安装 Pillow。按 [视觉输入说明](readme-fork.md#可选视觉输入) 设置引擎参数。
 
 CPU 视觉先不设置 `Q4_CPU_THREADS`。默认线程数由 C++ 运行库报告的硬件并发数决定，至少为 1。若有 CPU 配额、绑核限制或需要给其他程序留资源，按实际可用资源设置正整数，例如在启动前执行 `export Q4_CPU_THREADS=8`。调整线程数只需重启服务。该变量仅控制视觉编码，独立于 MoE 专家线程池。
 

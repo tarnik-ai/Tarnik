@@ -137,7 +137,8 @@ struct WinMmapUVA {
 #include "tarnik_host.h"
 #endif
 #include "q4iq_file.hpp"
-#include "generation_cancel.hpp"
+// Tarnik modification: drive the CUDA request loop through the shared Host.
+#include "worker.hpp"
 #include "ple_table_iq.hpp"
 #include "kernels_iq_sm86.cuh"
 #include "cpu_moe_iq.hpp"
@@ -591,18 +592,24 @@ struct Qwen4IQEngine {
     int pf_last_vis_matched = 0;         // visual records covered by a hit
     HybridPrefixCache prefix_cache;
     // Tarnik adaptation of renhiyama's qwen4_fast #32. Text-only, one live chain.
+#ifndef TARNIK_RUST_WORKER
     struct Snapshot {
         std::vector<int64_t> ids;
         std::vector<uint8_t> data;
         size_t bytes() const { return data.size() + ids.size() * sizeof(int64_t); }
     };
     std::vector<Snapshot> snapshots; // oldest first, a restored entry becomes the live chain
+#endif
     int swap_slots = 0;
     size_t swap_budget = 0;
     // Persistent incremental 4-gram index (avoids 25-45 ms 128K unordered_map rebuild on follow-up turns)
+#ifdef TARNIK_RUST_WORKER
+    std::unique_ptr<TarnikCache, decltype(&tarnik_cache_free)> host_cache{tarnik_cache_new(), tarnik_cache_free};
+#else
     struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
     std::unordered_map<uint64_t, PosRing> persist_ngram4_pos;
     std::vector<int64_t>                  persist_ngram4_toks;
+#endif
     float* d_gdn_state[30]{};             // [32, 128, 128]
     float* d_gdn_conv_state[30]{};        // [3, 8192]
     float* d_gdn_preconv[30]{};           // [8, 8192]
@@ -2595,6 +2602,32 @@ struct Qwen4IQEngine {
             adapt_dma_pending = false;
         }
         CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto& s = *std::max_element(slots.begin(), slots.end(), [](const auto& a, const auto& b) {
+            return a.pos < b.pos;
+        });
+        const size_t n = s.pos;
+        const size_t size = s.blob_bytes + snapshot_rows(n);
+#ifdef TARNIK_RUST_WORKER
+        auto& chain = prefix_cache.saved_ids;
+        const size_t save = s.vis_recs.empty() && chain.size() >= n ? n : 0;
+        auto transfer = [&](uint8_t* data, size_t bytes, size_t tokens, bool restore) {
+            auto& slot = restore ? slots.front() : s;
+            if (bytes != slot.blob_bytes + snapshot_rows(tokens)) std::abort();
+            if (restore) std::memcpy(slot.h_blob, data, slot.blob_bytes);
+            else std::memcpy(data, slot.h_blob, slot.blob_bytes);
+            snapshot_rows(tokens, data + slot.blob_bytes, restore);
+        };
+        const size_t depth = tarnik_swap(host_cache.get(), ids.data(), ids.size(), chain.data(), save,
+            size, swap_slots, swap_budget, &transfer,
+            [](void* ctx, uint8_t* data, size_t bytes, size_t tokens, bool restore) noexcept {
+                (*static_cast<decltype(transfer)*>(ctx))(data, bytes, tokens, restore);
+            });
+        if (!depth) return -1;
+        prefix_cache.invalidate_all();
+        auto& target = slots.front();
+        target.pos = (int)depth;
+        chain.assign(ids.begin(), ids.begin() + depth);
+#else
         Snapshot incoming;
         auto best = snapshots.end();
         for (auto it = snapshots.begin(); it != snapshots.end(); ++it) {
@@ -2606,11 +2639,6 @@ struct Qwen4IQEngine {
             incoming = std::move(*best);
             snapshots.erase(best);
         }
-        auto& s = *std::max_element(slots.begin(), slots.end(), [](const auto& a, const auto& b) {
-            return a.pos < b.pos;
-        });
-        const size_t n = s.pos;
-        const size_t size = s.blob_bytes + snapshot_rows(n);
         const size_t cost = size + n * sizeof(int64_t);
 #ifdef TARNIK_RUST_HOST
         const auto& chain = prefix_cache.saved_ids;
@@ -2639,8 +2667,6 @@ struct Qwen4IQEngine {
         prefix_cache.invalidate_all();
         auto& target = slots.front();
         target.pos = (int)incoming.ids.size();
-        target.has_df = has_dflash;
-        target.stamp = ++prefix_cache.clock_tick;
 #ifdef TARNIK_RUST_HOST
         prefix_cache.saved_ids = std::move(incoming.ids);
 #else
@@ -2648,6 +2674,9 @@ struct Qwen4IQEngine {
 #endif
         std::memcpy(target.h_blob, incoming.data.data(), target.blob_bytes);
         snapshot_rows(target.pos, incoming.data.data() + target.blob_bytes, true);
+#endif
+        target.has_df = has_dflash;
+        target.stamp = ++prefix_cache.clock_tick;
         return 0; // normal restore also resets PLE, draft, tree and suffix state
     }
 
@@ -4467,6 +4496,9 @@ struct Qwen4IQEngine {
         // Wave 4.5: 4-gram Multi-Slot Context Match + AIMD Adaptive Window (8 -> 16 -> 32 -> 64)!
         // Zero regression on Prose/Code/JSON (starts at T=8, no 3-gram false triggers); 1,100-1,600+ tok/s on Code Edits!
         // Persistent incremental index: on follow-up turns sharing a prefix, only index the newly appended tail.
+#ifdef TARNIK_RUST_WORKER
+        if (use_prompt_lookup) tarnik_index_prompt(host_cache.get(), hist.data(), hist.size() - 1);
+#else
         auto& ngram4_pos = persist_ngram4_pos;
         auto hash4 = [](int64_t a, int64_t b, int64_t c, int64_t d) -> uint64_t {
             uint64_t h = (uint64_t)a * 0x9E3779B97F4A7C15ULL;
@@ -4497,6 +4529,7 @@ struct Qwen4IQEngine {
             for (int i = idx_start; i < target_idx_len; ++i) insert4(i);
             persist_ngram4_toks.assign(hist.begin(), hist.begin() + target_idx_len);
         }
+#endif
 
         double td0 = now_sec();
         PoolGuard _pg(cpu_pool, hybrid_offload);
@@ -4519,6 +4552,10 @@ struct Qwen4IQEngine {
             suf_hint.match_len = 0;
             if (use_prompt_lookup && hist.size() >= 4) {
                 size_t hs = hist.size();
+#ifdef TARNIK_RUST_WORKER
+                const auto match = tarnik_suffix(host_cache.get(), hist.back(), pl_win, 0);
+                const int mpos = match.pos, best_ctx = match.length;
+#else
                 int mpos = -1, best_ctx = -1, best_avail = 0;
                 auto it4 = ngram4_pos.find(hash4(hist[hs-4], hist[hs-3], hist[hs-2], hist[hs-1]));
                 if (it4 != ngram4_pos.end()) {
@@ -4539,6 +4576,7 @@ struct Qwen4IQEngine {
                         }
                     }
                 }
+#endif
                 int avail = (mpos >= 0) ? ((int)hs - 1 - mpos) : 0;
                 if (avail >= 4) {
                     bool do_linear_bypass = !tree_active
@@ -4789,11 +4827,15 @@ struct Qwen4IQEngine {
                 out.push_back(tok);
                 hist.push_back(tok);
                 if (use_prompt_lookup) {
+#ifdef TARNIK_RUST_WORKER
+                    tarnik_index_push(host_cache.get(), hist[hist.size() - 2]);
+#else
                     const int new_idx = (int)hist.size() - 2;
                     if (new_idx >= 3) insert4(new_idx);
                     if (persist_ngram4_toks.size() == (size_t)new_idx) {
                         persist_ngram4_toks.push_back(hist[new_idx]);
                     }
+#endif
                 }
                 if (is_stop(tok)) { stopped = true; break; }
             }
@@ -5319,77 +5361,54 @@ int main(int argc, char** argv) {
         fflush(stdout);
         std::ios::sync_with_stdio(false);
         std::cin.tie(nullptr);
-        std::vector<int64_t> last_prompt_ids;
-        std::string line;
-        while (std::getline(std::cin, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            if (line == "QUIT") break;
-            q4_ipc::Fields fields{line};
-            auto cmd = fields.next();
-            // A rejected command consumes its images, including a delta retried with fresh IMG lines.
+        auto image = [&](std::string_view line) {
             std::vector<Qwen4IQEngine::VGroup> images;
             images.swap(eng.pending_groups);
-            if (cmd == "IMG" || cmd == "IMG2") {
-                const bool two = (cmd == "IMG2");
-                int iw = 0, ih = 0, ipad = 0, inx = 0, iny = 0, ip0 = 0;
-                if (!fields.integer(iw) || !fields.integer(ih) || !fields.integer(ipad) ||
-                    !fields.integer(inx) || !fields.integer(iny) || !fields.integer(ip0)) { printf("ERR bad_image\n"); fflush(stdout); continue; }
-                const std::string b64(fields.next());
-                if (b64.empty()) { printf("ERR bad_image\n"); fflush(stdout); continue; }
-                std::string b64b;
-                if (two) {
-                    b64b = fields.next();
-                    if (b64b.empty()) { printf("ERR bad_image2\n"); fflush(stdout); continue; }
-                }
-                if (iw % 32 || ih % 32 || iw <= 0 || ih <= 0 || (long long)iw * ih > 1024LL * 1024LL) {
-                    printf("ERR bad_image_size %d %d\n", iw, ih); fflush(stdout); continue;
-                }
-                if (inx != iw / 32 || iny != ih / 32 || b64.size() != (size_t)iw * ih * 4 || (two && b64b.size() != b64.size())) {
-                    printf("ERR bad_image_layout\n"); fflush(stdout); continue;
-                }
-                if (eng.vt == nullptr) { printf("ERR no_mmproj\n"); fflush(stdout); continue; }
-                Qwen4IQEngine::VGroup g;
-                g.w = iw; g.h = ih; g.nx = inx; g.ny = iny; g.p0 = ip0;
-                g.rgb0.resize((size_t)iw * ih * 3);
-                if (qvision::b64_decode(b64.c_str(), g.rgb0.data()) != (size_t)iw * ih * 3) { printf("ERR bad_image_b64\n"); fflush(stdout); continue; }
-                if (two) {
-                    g.rgb1.resize((size_t)iw * ih * 3);
-                    if (qvision::b64_decode(b64b.c_str(), g.rgb1.data()) != (size_t)iw * ih * 3) { printf("ERR bad_image_b64b\n"); fflush(stdout); continue; }
-                }
-                g.pad_id = ipad;
-                images.push_back(std::move(g));
-                eng.pending_groups.swap(images);
-                continue;  // silent: GEN line follows and carries the response
+            if (line.empty()) return;
+            q4_ipc::Fields fields{line};
+            auto cmd = fields.next();
+            const bool two = (cmd == "IMG2");
+            int iw = 0, ih = 0, ipad = 0, inx = 0, iny = 0, ip0 = 0;
+            if (!fields.integer(iw) || !fields.integer(ih) || !fields.integer(ipad) ||
+                !fields.integer(inx) || !fields.integer(iny) || !fields.integer(ip0)) { printf("ERR bad_image\n"); fflush(stdout); return; }
+            const std::string b64(fields.next());
+            if (b64.empty()) { printf("ERR bad_image\n"); fflush(stdout); return; }
+            std::string b64b;
+            if (two) {
+                b64b = fields.next();
+                if (b64b.empty()) { printf("ERR bad_image2\n"); fflush(stdout); return; }
             }
-            uint64_t request_id;
-            if (!q4_ipc::cancel.unwrap(cmd, fields, request_id)) {
-                printf("ERR bad_request\n"); fflush(stdout); continue;
+            if (iw % 32 || ih % 32 || iw <= 0 || ih <= 0 || (long long)iw * ih > 1024LL * 1024LL) {
+                printf("ERR bad_image_size %d %d\n", iw, ih); fflush(stdout); return;
             }
-            q4_ipc::GenRequest req;
-            if (const char* err = req.parse(cmd, fields, default_sample, last_prompt_ids, eng.has_dflash, eng.enable_sampling)) {
-                printf("ERR %s\n", err);
-                fflush(stdout);
-                continue;
+            if (inx != iw / 32 || iny != ih / 32 || b64.size() != (size_t)iw * ih * 4 || (two && b64b.size() != b64.size())) {
+                printf("ERR bad_image_layout\n"); fflush(stdout); return;
             }
-            if (req.prompt.size() + 16 >= (size_t)eng.max_seq) {
-                printf("ERR prompt_too_long %zu %d\n", req.prompt.size(), eng.max_seq);
-                fflush(stdout);
-                continue;
+            if (eng.vt == nullptr) { printf("ERR no_mmproj\n"); fflush(stdout); return; }
+            Qwen4IQEngine::VGroup g;
+            g.w = iw; g.h = ih; g.nx = inx; g.ny = iny; g.p0 = ip0;
+            g.rgb0.resize((size_t)iw * ih * 3);
+            if (qvision::b64_decode(b64.c_str(), g.rgb0.data()) != (size_t)iw * ih * 3) { printf("ERR bad_image_b64\n"); fflush(stdout); return; }
+            if (two) {
+                g.rgb1.resize((size_t)iw * ih * 3);
+                if (qvision::b64_decode(b64b.c_str(), g.rgb1.data()) != (size_t)iw * ih * 3) { printf("ERR bad_image_b64b\n"); fflush(stdout); return; }
             }
-            const int avail = eng.max_seq - (int)req.prompt.size() - 16;
-            req.max_new = std::clamp(req.max_new, 1, avail);
+            g.pad_id = ipad;
+            images.push_back(std::move(g));
+            eng.pending_groups.swap(images);
+        };
+        auto generate = [&](q4_ipc::GenRequest& req, uint64_t request_id) {
 #ifdef __linux__
             // The verify tree can write a full batch even on the final step.
             if (eng.growth.limit && !eng.growth.grow(req.prompt.size() + req.max_new + eng.max_verify_T)) {
-                printf("ERR kv_host_growth_failed\n"); fflush(stdout); continue;
+                eng.pending_groups.clear();
+                printf("ERR kv_host_growth_failed\n"); fflush(stdout);
+                return q4_ipc::Result::rejected;
             }
 #endif
-            last_prompt_ids = req.prompt;
             eng.sample_cfg = req.sample;
-            if (!images.empty()) {
-                eng.vt->pad_id = eng.img_pad_id = images.back().pad_id;
-                eng.pending_groups.swap(images);
+            if (!eng.pending_groups.empty()) {
+                eng.vt->pad_id = eng.img_pad_id = eng.pending_groups.back().pad_id;
             }
             const auto& req_stops = req.default_stops ? stop_ids : req.stops;
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
@@ -5401,7 +5420,8 @@ int main(int argc, char** argv) {
                 bool use_pl = (req.mode == "hybrid");
                 out = eng.generate_spec(req.prompt, req.max_new, req_stops, use_pl, pf_s, dec_s, avg_acc, true);
             }
-            if (q4_ipc::cancel.pending()) {
+            const bool cancelled = q4_ipc::cancel.pending();
+            if (cancelled) {
                 CUDA_CHECK(cudaDeviceSynchronize());
                 if (request_id && !out.empty()) {
                     double pf_eff = std::max(1e-9, pf_s - eng.vis_encode_s);
@@ -5412,19 +5432,22 @@ int main(int argc, char** argv) {
                            pf_eff * 1000.0, dec_s * 1000.0);
                 }
                 eng.reset_state();
+#ifdef TARNIK_RUST_WORKER
+                eng.host_cache.reset(tarnik_cache_new());
+#else
                 eng.snapshots.clear();
                 eng.persist_ngram4_pos.clear();
                 eng.persist_ngram4_toks.clear();
+#endif
                 eng.pending_groups.clear();
                 eng.cur_groups.clear();
                 eng.vis_splice_active = false;
                 eng.img_pad_id = -1;
                 eng.vis_cache_hits = eng.vis_cache_miss = 0;
-                last_prompt_ids.clear();
                 if (request_id) {
                     printf("CANCELLED %llu\n", (unsigned long long)request_id);
                     fflush(stdout);
-                    continue;
+                    return q4_ipc::Result::cancelled;
                 }
             }
             eng.log_ple_stats();
@@ -5452,8 +5475,9 @@ int main(int argc, char** argv) {
                    eng.vis_encode_s, eng.vis_cache_hits, eng.vis_cache_miss);
             eng.vis_cache_hits = 0; eng.vis_cache_miss = 0;
             fflush(stdout);
-        }
-        return 0;
+            return cancelled ? q4_ipc::Result::cancelled : q4_ipc::Result::done;
+        };
+        return q4_ipc::serve(default_sample, eng.max_seq, eng.has_dflash, eng.enable_sampling, true, image, generate);
     }
 
     bool output_failed = false;

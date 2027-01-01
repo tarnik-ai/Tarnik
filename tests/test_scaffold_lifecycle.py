@@ -31,10 +31,35 @@ class ForegroundTests(unittest.TestCase):
         for args, code in ((["--help"], 0), (["--port", "bad value"], 2), (["--dry-run", "--rust"], 2)):
             with self.subTest(args=args):
                 direct = subprocess.run([sys.executable, tools / "serve.py", *args], capture_output=True, timeout=15)
-                cli = subprocess.run([sys.executable, tools / "scaffold.py", "serve", *args], capture_output=True, timeout=15)
+                cli = subprocess.run([sys.executable, tools / "scaffold.py", "serve", "--python", *args], capture_output=True, timeout=15)
                 self.assertEqual(cli.returncode, code, cli.stderr)
                 self.assertEqual(cli.stdout, direct.stdout)
                 self.assertEqual(cli.stderr, direct.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux source build")
+    def test_sm86_default_requires_matching_build_and_allows_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = scaffold._rust_server(root)
+            server.parent.mkdir(parents=True)
+            server.touch(mode=0o700)
+            (root / "VERSION").write_text("1.0.0")
+            stamp = server.with_name(".tarnik-sm86")
+            stamp.write_text("0.9.0")
+            self.assertFalse(scaffold._sm86_default(root, "auto"))
+            stamp.write_text("1.0.0")
+            with self.assertRaisesRegex(scaffold.ConfigError, "qwen4_fast_iq"):
+                scaffold._sm86_default(root, "auto")
+            server.with_name("qwen4_fast_iq").touch(mode=0o700)
+            self.assertFalse(scaffold._sm86_default(root, "nvfp4"))
+            for flags, program in (([], str(server)), (["--python"], sys.executable)):
+                with patch.object(scaffold, "__file__", str(root / "tools/scaffold.py")), \
+                        patch.object(sys, "argv", ["qwen4", "serve", *flags, "--track=iq3_xxs"]), \
+                        patch.object(os, "execv", side_effect=SystemExit) as start, self.assertRaises(SystemExit):
+                    scaffold.main()
+                self.assertEqual(start.call_args.args[0], program)
+                if not flags:
+                    self.assertNotIn("--engine-dir", start.call_args.args[1])
 
     def test_rust_serve_execs_local_release_and_preserves_arguments(self):
         root = Path(scaffold.__file__).resolve().parents[1]
@@ -43,7 +68,7 @@ class ForegroundTests(unittest.TestCase):
         for override in ([], ["--engine-dir", "my engines"], ["--engine-dir=my engines"]):
             argv = ["qwen4", "serve", "--rust", *flags, *override]
             with self.subTest(override=override), patch.object(sys, "argv", argv), \
-                    patch.object(scaffold, "os") as system:
+                    patch.object(scaffold, "os") as system, patch.object(scaffold, "_sm86_default", return_value=False):
                 system.name = "posix"
                 system.execv.side_effect = SystemExit(0)
                 with self.assertRaises(SystemExit):
@@ -60,7 +85,7 @@ class ForegroundTests(unittest.TestCase):
                 scaffold.main()
             message = str(err.exception)
             for detail in ("not executable", "cargo build --manifest-path rust/Cargo.toml",
-                           "tarnik-server", "without --rust"):
+                           "tarnik-server", "--python"):
                 self.assertIn(detail, message)
             self.assertNotIn("private", message)
 
@@ -68,7 +93,8 @@ class ForegroundTests(unittest.TestCase):
         root = Path(scaffold.__file__).resolve().parents[1]
         server = str(root / "rust" / "target" / "release" / "tarnik-server.exe")
         with patch.object(sys, "argv", ["qwen4", "serve", "--rust", "--port", "18080"]), \
-                patch.object(scaffold, "os") as system, patch.object(subprocess, "Popen") as spawn:
+                patch.object(scaffold, "os") as system, patch.object(subprocess, "Popen") as spawn, \
+                patch.object(scaffold, "_sm86_default", return_value=False):
             system.name = "nt"
             spawn.return_value.wait.side_effect = [KeyboardInterrupt, 17]
             with self.assertRaises(SystemExit) as exit:
@@ -193,6 +219,18 @@ class LauncherTests(unittest.TestCase):
                          "--port", "8080", "--fp6"])
         self.assertEqual(json.loads(self.server.read_text())["pid"], self.proc.pid)
         self.assertNotIn("rust", json.loads(self.state.read_text()))
+
+    def test_sm86_daemon_selects_the_paired_worker_without_nvfp4_flags(self):
+        health = {**self.health, "server": "rust", "track": "iq3_xxs", "precision": None}
+        self.probe.side_effect = [("free", {}), ("qwen4_fast", health)]
+        server = self.root / "tarnik-server"
+        with patch.object(scaffold, "_sm86_default", return_value=True), \
+             patch.object(scaffold, "_rust_server", return_value=server), \
+             patch.object(scaffold, "install_qwen4_cli_shim"), patch.object(scaffold, "launch_harness_session"):
+            self.run_main("api", "--models-dir", str(self.models), "--track", "iq3_xxs")
+        cmd = self.spawn.call_args.args[0]
+        self.assertEqual(cmd[:3], [str(server), "--engine-dir", str(server.parent)])
+        self.assertNotIn("--fp6", cmd)
 
     def test_unbuilt_rust_does_not_start_setup_or_fall_back(self):
         with patch.object(sys, "argv", ["qwen4", "opencode", "--rust"]), \

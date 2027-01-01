@@ -1,5 +1,6 @@
 // CPU stdin fixture: drive the production sampler with fixed distributions.
-#include "generation_cancel.hpp"
+// Tarnik modification: exercise the same stdin driver as the CUDA worker.
+#include "worker.hpp"
 #include <chrono>
 #include <thread>
 #include <iostream>
@@ -7,31 +8,18 @@
 int main() {
     std::cout << "CAPS delta_prompt sample_penalties sample_history sample_rng_resume"
               << q4_ipc::cancel.configure() << "\nREADY" << std::endl;
-    std::vector<int64_t> previous;
-    std::string line;
-    while (std::getline(std::cin, line) && line != "QUIT") {
-        q4_ipc::Fields fields{line};
-        auto cmd = fields.next();
-        uint64_t id;
-        if (!q4_ipc::cancel.unwrap(cmd, fields, id)) return 2;
-        q4_ipc::GenRequest req;
-        if (const char* err = req.parse(cmd, fields, {}, previous, true, true)) {
-            std::cout << "ERR " << err << std::endl;
-            continue;
-        }
+    auto generate = [](q4_ipc::GenRequest& req, uint64_t id) {
         q4_ipc::cancel.begin(id);
         // Sentinel prompt simulates a slow prefill before the first token.
         if (req.prompt.front() == 88 && id) {
             for (int i = 0; i < 200 && !q4_ipc::cancel.pending(); ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            if (!q4_ipc::cancel.pending()) return 3;
+            if (!q4_ipc::cancel.pending()) std::exit(3);
         }
         if (q4_ipc::cancel.pending()) {
-            previous.clear();
             std::cout << "CANCELLED " << id << std::endl;
-            continue;
+            return q4_ipc::Result::cancelled;
         }
-        previous = req.prompt;
         q4_sample::SamplingRng rng(req.sample);
         std::vector<int64_t> ids;
         for (int i = 0; i < req.max_new; ++i) {
@@ -42,5 +30,7 @@ int main() {
         }
         rng.emit(ids.data(), ids.size());
         std::cout << "DONE " << ids.size() << " 1 1 1" << std::endl;
-    }
+        return q4_ipc::Result::done;
+    };
+    return q4_ipc::serve({}, 1048576, true, true, true, [](std::string_view) {}, generate);
 }

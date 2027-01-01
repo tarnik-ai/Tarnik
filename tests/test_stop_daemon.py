@@ -1,8 +1,9 @@
-# Tarnik modifications: verify Windows process probes never signal a PID.
+# Tarnik modifications: verify Windows process probes and Linux foreground server identity.
 import contextlib
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -114,31 +115,48 @@ class StopDaemonTests(unittest.TestCase):
         self.assertTrue(self.server_file.exists())
         self.assertNotIn("✓ Stopped", out)
 
+    listener = ("import socket, signal\n"
+                "with socket.create_server(('127.0.0.1', 0)) as sock:\n"
+                "    print(sock.getsockname()[1], flush=True)\n"
+                "    signal.pause()\n")
+
     @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                          "Linux pidfd required")
     def test_stop_manual_server_in_shared_process_group(self):
         root = self.server_file.parent / "tools"
         root.mkdir()
         (root / "scaffold.py").write_bytes(Path(scaffold.__file__).read_bytes())
-        (root / "serve.py").write_text(
-            "import socket, signal\n"
-            "with socket.create_server(('127.0.0.1', 0)) as sock:\n"
-            "    print(sock.getsockname()[1], flush=True)\n"
-            "    signal.pause()\n", encoding="utf-8")
+        (root / "serve.py").write_text(self.listener, encoding="utf-8")
         for args in (["./serve.py"], ["-u", "./serve.py"], ["./scaffold.py", "serve"]):
             with self.subTest(args=args):
                 self._check_manual_stop(root, args)
 
-    def _check_manual_stop(self, root, args):
-        with subprocess.Popen([sys.executable, *args], cwd=root,
+    @unittest.skipUnless(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
+                         "Linux pidfd required")
+    def test_manual_rust_stop_requires_this_installations_executable(self):
+        root = self.server_file.parent / "tools"
+        root.mkdir()
+        binary = scaffold._rust_server(root.parent)
+        binary.parent.mkdir(parents=True)
+        # A real executable gives /proc/<pid>/exe a distinct path without a Rust build.
+        shutil.copy(sys.executable, binary)
+        self._check_manual_stop(root, ["-c", self.listener], binary)
+
+    def _check_manual_stop(self, root, args, binary=None):
+        with subprocess.Popen([binary or sys.executable, *args], cwd=root,
                               stdout=subprocess.PIPE, text=True) as server:
             try:
                 port = int(server.stdout.readline())
-                health = ("qwen4_fast", {"pid": server.pid})
+                health = ("qwen4_fast", {"pid": server.pid, "server": "rust" if binary else "python"})
                 with patch.object(scaffold, "__file__", str(root / "scaffold.py")), \
                      patch.object(scaffold, "probe_qwen4_health", return_value=health), \
                      patch.object(scaffold.os, "killpg") as killpg:
-                    # Even a real serve.py PID must own the port reported by /health.
+                    if binary:
+                        other = root / binary.name
+                        shutil.copy(binary, other)
+                        with patch.object(scaffold, "_rust_server", return_value=other):
+                            self.assertFalse(scaffold.stop_daemon(allow_manual=True, port_override=port))
+                    # Even the correct executable must own the port reported by /health.
                     with patch.object(sys, "argv", ["qwen4", "stop", "--port", "1"]):
                         with self.assertRaisesRegex(SystemExit, "1"):
                             scaffold.main()

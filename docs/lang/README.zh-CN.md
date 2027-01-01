@@ -4,7 +4,7 @@
 
 ### 为你的机器原生编译的 Qwen4-35B-A3B。
 
-Tarnik 保留了 qwen4_fast 的命令和缓存路径。默认使用 Python 服务端与 CUDA 或 Metal 原生引擎。下方性能数据来自原项目的历史测试。
+Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码构建默认使用 Rust 服务端、Rust Host 和原生 CUDA 内核。已发布的 v0.6.1 保留原来的启动方式。下方性能数据来自原项目的历史测试。
 
 [![Release](https://img.shields.io/github/v/release/tarnik-ai/Tarnik?include_prereleases&label=release&color=0ea5e9)](https://github.com/tarnik-ai/Tarnik/releases)
 [![License](https://img.shields.io/badge/license-Apache%202.0-22c55e)](../../LICENSE)
@@ -60,9 +60,11 @@ irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex
 | `qwen4 connect <tool>` / `qwen4 doctor` | 一键接入 Claude Code、Codex、Pi、Hermes、Cline（`--write` / `--check`）；环境自检 |
 | `qwen4 update` / `qwen4 stop` | 仅更新有对应平台安装包的预编译引擎，服务脚本需另行匹配版本。停止后台守护进程并释放显存 |
 
-### 可选的 Rust 服务端
+### Rust 服务端与回退
 
-在源码根目录构建服务端和命令行工具。以下步骤无需模型或 GPU。
+在 Linux SM86 机器上执行 `bash tools/tarnik-linux-sm86.sh build`。主线脚本完成构建和检查后，`qwen4` 的 IQ 启动命令和 `run-*.sh` 会选择配套的 Rust 服务端和推理进程。构建不会覆盖已有的根目录原生引擎。需要另行构建回退引擎时执行 `bash tools/build_iq.sh`。
+
+仅构建服务端和命令行工具可用以下命令，无需模型或 GPU。
 
 ```bash
 cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server -p tarnik-cli
@@ -72,7 +74,7 @@ rust/target/release/tarnik --help
 
 `tarnik preview --config 文件.toml --validate-models` 可检查启动参数和模型头。将 `preview` 换成 `serve` 即可前台启动。配置文件中的相对路径以该文件所在目录为基准。
 
-已有匹配的原生引擎、权重和分词器时，先停止自己启动的实例。若 `qwen4` 绑定当前目录，使用 `qwen4 serve --rust` 在前台启动，`--rust` 紧跟 `serve`。按 Ctrl+C 退出，省略 `--rust` 即可切回 Python。手动安装可按 [Rust 服务端说明](../../rust/README.md#build-and-preview)直接运行可执行文件。
+已有匹配的原生引擎、权重和分词器时，先停止自己启动的实例。若 `qwen4` 绑定当前目录，使用 `qwen4 serve --rust` 在前台启动，`--rust` 紧跟 `serve`。按 Ctrl+C 退出。已准备好原生引擎和 Python 环境时，使用 `qwen4 serve --python` 切回 Python。示例脚本可显式设置 `QWEN4_PYTHON=./.venv/bin/python`。手动安装可按 [Rust 服务端说明](../../rust/README.md#build-and-preview)直接运行可执行文件。
 
 暂无 GPU 时可做 [Linux CPU 验证](../../rust/README.md#reproduce-on-linux-without-a-gpu)。[EXLR8 文本示例](../../rust/exlr8/README.md)覆盖 Qwen4 和 Mistral 5 Nano 的实验路径。验证使用合成张量，真实权重的生成质量与 GPU 性能仍待测试。
 
@@ -199,7 +201,7 @@ IQ3 等低比特模型在部分任务中可能反复思考并耗尽输出额度�
 
 ## 文档
 
-- **[原生引擎与格式兼容表](../native-compatibility.md)** · **[可选 Linux Rust Host](../../rust/host/README.md)** · **[Tekken 文本分词](../../rust/tekken/README.md)**
+- **[原生引擎与格式兼容表](../native-compatibility.md)** · **[Linux Rust Host](../../rust/host/README.md)** · **[Tekken 文本分词](../../rust/tekken/README.md)**
 - **[完整性能与精度评测 (`docs/BENCHMARKS.md`)](../BENCHMARKS.md)**
 - **[第三方 UI 接入指南 (`docs/THIRD_PARTY_UIS.md`)](../THIRD_PARTY_UIS.md)**
 - **[常见问题排查 (`docs/TROUBLESHOOTING.md`)](../TROUBLESHOOTING.md)**

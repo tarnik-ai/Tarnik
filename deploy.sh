@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Fast, resumable one-command deploy for Tarnik (Linux CUDA + macOS Apple Silicon Metal).
 # Tarnik is the independent public project derived from qwen4_fast (see README).
-# Tarnik modifications: pin release assets and use the CLI's verified, reversible binary swap.
+# Tarnik modifications: verify release swaps and select the Linux SM86 source pair.
 # Flow:
 #   1. Instant hardware/RAM/VRAM & shared-cache preflight (zero double-downloads across clones).
 #   2. Up-front interactive choices (~8s): client/harness, project folder, CLI install, phone QR.
@@ -67,9 +67,9 @@ Usage: bash deploy.sh [options]
   --fp6 | --fp4           Blackwell precision preset (default: --fp6)
   --bench                 Run full 0-diff parity + step profile benchmark
   --skip-run              Install binary & weights only
+  --build-from-source     Build locally. Linux SM86 IQ uses Rust when Cargo is available.
   --force-upgrade         Re-download the prebuilt engine even if already installed
   QWEN4_RELEASE_TAG       Exact prebuilt release tag (default: latest stable)
-  --build-from-source     Compile C++/CUDA/Metal locally instead of using prebuilt GitHub Release
   --host / --port         Server bind host & port (default: 127.0.0.1:8080)
 EOF
       exit 0 ;;
@@ -236,24 +236,11 @@ else
   fi
   # Respect CUDA_VISIBLE_DEVICES; otherwise pick the highest-VRAM NVIDIA GPU
   GPU_INFO=$(python3 - <<'PY'
-import os, subprocess
-lines = subprocess.check_output(
-    ["nvidia-smi", "--query-gpu=index,name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
-    text=True
-).strip().splitlines()
-gpus = []
-for ln in lines:
-    p = [x.strip() for x in ln.split(",")]
-    if len(p) >= 4:
-        gpus.append((p[0], p[1], int(float(p[2])), p[3]))
-cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-pick = None
-if cvd and cvd not in ("all", "-1"):
-    fid = cvd.split(",")[0].strip()
-    pick = next((g for g in gpus if g[0] == fid), None)
-if pick is None:
-    pick = max(gpus, key=lambda g: (g[2], float(g[3])))
-print(f"{pick[0]}|{pick[1]}|{pick[2]}|{pick[3]}")
+from tools.scaffold import _detect_doctor_gpu
+gpu = _detect_doctor_gpu()
+if gpu["kind"] != "cuda":
+    raise SystemExit("ERROR: No unambiguous visible CUDA GPU. Check CUDA_VISIBLE_DEVICES and nvidia-smi.")
+print(f"{gpu['index']}|{gpu['name']}|{gpu['vram_total_mb']}|{gpu['cc_raw']}")
 PY
   )
   IFS='|' read -r GPU_IDX GPU_NAME VRAM_MB CC_RAW <<< "${GPU_INFO}"
@@ -358,7 +345,11 @@ if (( BUILD_FROM_SOURCE == 0 )); then
   fi
 fi
 
-if (( BUILD_FROM_SOURCE == 1 )); then
+if [[ $BUILD_FROM_SOURCE == 1 && $OSTYPE == linux* && ${SM_NUM:-} == 86 && $TARGET_BIN == qwen4_fast_iq ]] && command -v cargo >/dev/null; then
+  echo "  Building the Rust server and SM86 IQ worker..."
+  NVCC="${NVCC:-nvcc}" CCBIN="${CCBIN:-g++}" bash tools/tarnik-linux-sm86.sh build
+  TARGET_BIN=rust/target/release/qwen4_fast_iq
+elif (( BUILD_FROM_SOURCE == 1 )); then
   echo "  Compiling Tarnik ${TARGET_BIN} locally..."
   if (( IS_MAC_ARM == 1 )); then
     xcode-select -p >/dev/null 2>&1 || { echo "ERROR: Run xcode-select --install." >&2; exit 1; }
@@ -479,7 +470,7 @@ if (( SKIP_RUN == 0 || RUN_BENCH == 1 )); then
       fi
     fi
     "${PY_BIN}" tools/bench_iq_3090_4070.py \
-      --bin ./qwen4_fast_iq \
+      --bin "./${TARGET_BIN}" \
       --model "${MODEL_FILE}" \
       --ple-gguf "${MODELS_DIR}/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf" \
       --dflash "${MODELS_DIR}/iq3_xxs/dflash2_q4.q4iq" \

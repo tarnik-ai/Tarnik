@@ -1,6 +1,10 @@
 //! Synchronous host operations called by the optional Rust-linked native engine.
 #[cfg(target_os = "linux")]
 mod adapt;
+#[cfg(target_os = "linux")]
+mod cache;
+#[cfg(target_os = "linux")]
+mod growth;
 mod history;
 mod kv;
 mod placement;
@@ -13,3 +17,5 @@ mod prefix;
 mod q4b;
 #[cfg(target_os = "linux")]
 mod rows;
+#[cfg(target_os = "linux")]
+mod worker;

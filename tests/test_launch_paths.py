@@ -5,6 +5,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -52,6 +53,25 @@ class LaunchPathsTest(unittest.TestCase):
                     self.assertNotIn("--mmproj", args)
                 self.assertNotIn("--mtp", args)
                 self.assertTrue(Path(args[args.index("--model") + 1]).is_relative_to(shared))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux source build")
+    def test_paired_launch_and_explicit_python_fallback(self):
+        directory = self.tmp / "rust/target/release"
+        directory.mkdir(parents=True)
+        for name in ("tarnik-server", "qwen4_fast_iq"):
+            (directory / name).symlink_to(shutil.which("echo"))
+        (self.tmp / "VERSION").write_text("1.0.0")
+        (directory / ".tarnik-sm86").write_text("1.0.0")
+        env = dict(HOME=str(self.tmp), PATH=os.environ["PATH"])
+        for script in self.root.glob("run-*.sh"):
+            with self.subTest(script=script.name):
+                path = shutil.copy(script, self.tmp)
+                output = subprocess.check_output(["bash", path], env=env, text=True)
+                self.assertIn("'./rust/target/release/qwen4_fast_iq'", output)
+                self.assertNotIn("serve.py", output)
+                output = subprocess.check_output(["bash", path], env=dict(env, QWEN4_PYTHON="echo"), text=True)
+                self.assertIn("'./qwen4_fast_iq'", output)
+                self.assertIn("serve.py", output)
 
     def test_model_overrides(self):
         with self.subTest(layout="legacy"):

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -98,7 +99,7 @@ class InstallerTests(unittest.TestCase):
             (root / ".venv/bin").mkdir(parents=True)
             for name, script in {
                 ".venv/bin/python": '[[ "$1" == "-c" ]] && exit 0\nexec python3 "$@"',
-                "nvidia-smi": 'echo "0, Fake GPU, 16000, 8.6"',
+                "nvidia-smi": 'echo "0, Fake GPU, 10, 16000, 8.6, 555, GPU-abc"',
                 "uname": 'if [[ "$1" == "-m" ]]; then echo x86_64; else echo Linux; fi',
                 "curl": '''
 while (( $# )); do
@@ -167,6 +168,21 @@ cp "$HOME/${url##*/}" "$out" && printf 200
             stored["binary_release_target"] = target.name
             state.write_text(json.dumps(stored))
             self.assertEqual(deploy().returncode, 0)
+            for mask in ("", "-1", "GPU-missing"):
+                env["CUDA_VISIBLE_DEVICES"] = mask
+                blocked = deploy()
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn("CUDA_VISIBLE_DEVICES", blocked.stderr)
+            env["CUDA_VISIBLE_DEVICES"] = "GPU-ab"
+            if sys.platform.startswith("linux"):
+                (root / "cargo").write_text("#!/bin/sh\nexit 1\n")
+                (root / "cargo").chmod(0o755)
+                (root / "tools/tarnik-linux-sm86.sh").write_text('test "$1" = build && echo BUILT_RUST_PAIR\n')
+                result = subprocess.run(["bash", "deploy.sh", "--skip-run", "--build-from-source"],
+                                        cwd=root, env=env, text=True, capture_output=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("BUILT_RUST_PAIR", result.stdout)
+                self.assertEqual(target.read_bytes(), b"new")
 
     @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell required")
     def test_windows_release_launcher_sync_uses_tag_and_preserves_files(self):

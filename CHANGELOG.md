@@ -1,5 +1,10 @@
 # Tarnik Changelog / 更新记录
 
+## Unreleased / 尚未发布
+
+- The Linux SM86 source helper selects the Rust server and Rust Host for IQ after a successful build. CUDA workers linked with the Linux Rust Host now use Rust for the stdin request loop, delta prompt state and hybrid suffix index. Rust also owns IQ text snapshots and growing host KV mappings. CUDA kernels and the native build remain available. Use `qwen4 serve --python` with the original engine to roll back.
+- Linux SM86 源码脚本构建成功后，IQ 默认使用 Rust 服务端与 Rust Host。链接 Linux Rust Host 的 CUDA 推理进程由 Rust 处理标准输入请求循环、增量提示和混合解码后缀索引。IQ 的文本快照及按需增长的 KV 主存映射也由 Rust 管理。保留 CUDA 内核和原生构建，配合原生引擎使用 `qwen4 serve --python` 可回退。
+
 ## Tarnik Community 0.6.1 · 2027-01-02
 
 [Release / 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1) · [Changes since 0.6.0 / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.6.0...v0.6.1)

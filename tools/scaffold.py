@@ -831,19 +831,26 @@ def _is_pid_alive(pid: int) -> Optional[bool]:
         return False
 
 
-def _stop_manual_server(pid: int, port: int) -> bool:
-    """Signal only this checkout's Linux listener, never its shell or pipeline."""
+def _stop_manual_server(pid: int, port: int, *, rust: bool) -> bool:
+    """Signal only this installation's Linux listener, never its shell or pipeline."""
     try:
         fd = os.pidfd_open(pid)
         try:
             proc = Path("/proc") / str(pid)
-            argv = (proc / "cmdline").read_bytes().split(b"\0")
-            script = Path(__file__).with_name("serve.py")
-            script_index = 2 if len(argv) > 1 and argv[1] == b"-u" else 1
-            if (proc.stat().st_uid != os.getuid() or len(argv) <= script_index
-                    or not argv[script_index]
-                    or not (proc / "cwd" / os.fsdecode(argv[script_index])).samefile(script)):
-                print(f"Refusing to stop PID {pid}: not this user's {script}.")
+            if proc.stat().st_uid != os.getuid():
+                print(f"Refusing to stop PID {pid}: different owner.")
+                return False
+            if rust:
+                expected = _rust_server(Path(__file__).resolve().parents[1])
+                matches = (proc / "exe").readlink() == expected
+            else:
+                expected = Path(__file__).with_name("serve.py")
+                argv = (proc / "cmdline").read_bytes().split(b"\0")
+                index = 2 if len(argv) > 1 and argv[1] == b"-u" else 1
+                matches = (len(argv) > index and argv[index]
+                           and (proc / "cwd" / os.fsdecode(argv[index])).samefile(expected))
+            if not matches:
+                print(f"Refusing to stop PID {pid}: expected {expected}.")
                 return False
             # A /health PID alone is untrusted. Match the listening socket to an open fd.
             addresses = {f"00000000:{port:04X}", f"{socket.htonl(0x7F000001):08X}:{port:04X}"}
@@ -888,7 +895,7 @@ def stop_daemon(*, allow_manual: bool = False, port_override: Optional[int] = No
             health_pid = 0
         if (allow_manual and not pid and health_pid > 0
                 and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
-            return _stop_manual_server(health_pid, port)
+            return _stop_manual_server(health_pid, port, rust=data.get("server") == "rust")
         # Group signals are reserved for a recorded daemon launched with start_new_session.
         if not pid or health_pid != pid:
             print(f"Refusing to stop: recorded PID {pid or 'none'} does not match live qwen4_fast PID {health_pid or 'none'} on port {port} (possible PID reuse); state unchanged.")
@@ -1166,7 +1173,9 @@ def start_or_reuse_daemon(
     # Rust can resolve localhost to ::1 first. All harness URLs use IPv4 loopback.
     if rust_server and host.lower() == "localhost":
         host = "127.0.0.1"
-    serve_cmd = ([str(rust_server), "--engine-dir", str(serve_script.parent.parent)]
+    repo_root = serve_script.parent.parent
+    engine_dir = rust_server.parent if rust_server and _sm86_default(repo_root, track) else repo_root
+    serve_cmd = ([str(rust_server), "--engine-dir", str(engine_dir)]
                  if rust_server else [sys.executable, str(serve_script)])
     serve_cmd.extend([
         "--models-dir", models_dir,
@@ -1174,7 +1183,9 @@ def start_or_reuse_daemon(
         "--host", host,
         "--port", str(port),
     ])
-    if prec_flag in ("--fp4", "--fp6"):
+    # Rust rejects NVFP4 options on IQ. Its default for a detected NVFP4 worker is FP6.
+    use_precision = not rust_server or track == "nvfp4" or (track == "auto" and prec_flag == "--fp4")
+    if use_precision and prec_flag in ("--fp4", "--fp6"):
         serve_cmd.append(prec_flag)
     if max_seq is not None:
         serve_cmd.extend(["--max-seq", str(max_seq)])
@@ -1876,15 +1887,20 @@ def _detect_doctor_gpu() -> Dict[str, Any]:
         lines = subprocess.check_output(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,memory.used,memory.total,compute_cap,driver_version",
+                "--query-gpu=index,name,memory.used,memory.total,compute_cap,driver_version,uuid",
                 "--format=csv,noheader,nounits",
             ],
             text=True, stderr=subprocess.DEVNULL, timeout=3,
         ).strip().splitlines()
+        cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "all").strip()
+        first = cvd.split(",")[0].strip()
         gpus = []
         for ln in lines:
             p = [x.strip() for x in ln.split(",")]
             if len(p) >= 5:
+                if cvd != "all" and p[0] != first and not (
+                        first.startswith("GPU-") and len(p) > 6 and p[6].startswith(first)):
+                    continue
                 gpus.append({
                     "index": p[0],
                     "name": p[1],
@@ -1894,14 +1910,8 @@ def _detect_doctor_gpu() -> Dict[str, Any]:
                     "cc_major": int(p[4].split(".")[0]),
                     "driver": p[5] if len(p) > 5 else "",
                 })
-        if gpus:
-            cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
-            pick = None
-            if cvd and cvd not in ("all", "-1"):
-                fid = cvd.split(",")[0].strip()
-                pick = next((g for g in gpus if g["index"] == fid), None)
-            if pick is None:
-                pick = max(gpus, key=lambda g: (g["vram_total_mb"], g["cc_major"]))
+        if gpus and (cvd == "all" or len(gpus) == 1):
+            pick = max(gpus, key=lambda g: (g["vram_total_mb"], g["cc_major"]))
             pick["kind"] = "cuda"
             return pick
     except Exception:
@@ -2046,10 +2056,13 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
         rows.append(("Weights Cache", f"! {w_track} not downloaded yet (run `bash deploy.sh` or `qwen4`)"))
 
     # 6. Engine Binary + GEN_S + release tag
+    if _sm86_default(repo_root, w_track):
+        expected_bins.insert(0, _rust_server(repo_root).with_name("qwen4_fast_iq"))
     found_bins = [b for b in expected_bins if b.is_file()]
     if found_bins:
         primary_bin = found_bins[0]
-        rel_tag = _installed_tag(repo_root, st_data.get("binary_release_repo", ""), primary_bin.name) or "untracked"
+        rel_tag = ("local Rust Host" if primary_bin.parent != repo_root else
+                   _installed_tag(repo_root, st_data.get("binary_release_repo", ""), primary_bin.name) or "untracked")
         sz_mb = primary_bin.stat().st_size / (1024 * 1024)
         gen_s = _binary_supports_sampling(primary_bin)
         samp_lbl = "GEN_S sampling ✓" if gen_s else "legacy greedy only (run `qwen4 update`)"
@@ -2484,20 +2497,50 @@ def _rust_server(repo_root: Path) -> Path:
     return repo_root / "rust/target/release" / ("tarnik-server.exe" if os.name == "nt" else "tarnik-server")
 
 
+def _sm86_default(repo_root: Path, track: str) -> bool:
+    """Select the Rust pair only after the Linux SM86 build succeeds."""
+    if not sys.platform.startswith("linux") or track not in ("auto", "iq3_xxs", "ud_iq4_xs"):
+        return False
+    server = _rust_server(repo_root)
+    stamp = server.with_name(".tarnik-sm86")
+    if not stamp.is_file() or not (repo_root / "VERSION").is_file():
+        return False
+    if not stamp.stat().st_size or stamp.read_bytes() != (repo_root / "VERSION").read_bytes():
+        return False
+    for program in (server, server.with_name("qwen4_fast_iq")):
+        if not program.is_file() or not os.access(program, os.X_OK):
+            raise ConfigError(f"Missing {program}. Rebuild with bash tools/tarnik-linux-sm86.sh build or use --python.")
+    return True
+
+
 def _rust_start_error(server: Path, detail: str) -> ConfigError:
     return ConfigError(
         f"Cannot start {server} ({detail}).\n"
         "From the Tarnik source root, build the executable and place it at the path above.\n"
         "  cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server\n"
-        "Repeat the command without --rust to use Python."
+        "Repeat the command with --python to use Python."
     )
+
+
+def _serve_track(argv: List[str]) -> str:
+    for i, arg in enumerate(argv):
+        if arg == "--track" and i + 1 < len(argv):
+            return argv[i + 1]
+        if arg.startswith("--track="):
+            return arg.split("=", 1)[1]
+    return "auto"
 
 
 def _serve_rust(repo_root: Path, argv: List[str]) -> None:
     server = _rust_server(repo_root)
-    # Match serve.py's checkout-relative default for the engine and profiles.
-    if not any(arg == "--engine-dir" or arg.startswith("--engine-dir=") for arg in argv):
-        argv = ["--engine-dir", str(repo_root), *argv]
+    # A CLI default would override engine_dir in TOML. Keep the launcher's
+    # project root as the fallback even when invoked from another directory.
+    options = {arg.partition("=")[0] for arg in argv}
+    if "--engine-dir" not in options:
+        if options.intersection(("--config", "--profile", "--user-config")):
+            os.environ["_TARNIK_LAUNCHER_ROOT"] = str(repo_root)
+        elif not _sm86_default(repo_root, _serve_track(argv)):
+            argv = ["--engine-dir", str(repo_root), *argv]
     cmd = [str(server), *argv]
     try:
         if os.name == "posix":
@@ -2528,6 +2571,11 @@ def main() -> None:
         if sub == "serve":
             if rest[:1] == ["--rust"]:
                 return _serve_rust(repo_root, rest[1:])
+            if rest[:1] == ["--python"]:
+                rest = rest[1:]
+                argv = [sub, *rest]
+            elif _sm86_default(repo_root, _serve_track(rest)):
+                return _serve_rust(repo_root, rest)
             script = str(repo_root / "tools" / "serve.py")
             if os.name == "posix":
                 # Keep the PID and the exact script identity checked by "qwen4 stop".
@@ -2573,10 +2621,10 @@ def main() -> None:
             "  qwen4                         Launch interactive picker (OpenCode / Browser Chat / API)\n"
             "  qwen4 opencode                Start/reuse daemon and launch OpenCode\n"
             "  qwen4 chat                    Start/reuse daemon and open Browser Chat UI\n"
-            "  qwen4 api --rust              Start/reuse the Rust preview in the background\n"
-            "  qwen4 serve [options]         Run Python in the foreground (qwen4 serve --help)\n"
-            "  qwen4 serve --rust [options]  Run the local Rust preview (qwen4 serve --rust --help)\n"
-            "                                --engine-dir defaults to this launcher's project root\n"
+            "  qwen4 api [--rust|--python]   Start/reuse a daemon in the background\n"
+            "  qwen4 serve [options]         Run in the foreground (qwen4 serve --help)\n"
+            "  qwen4 serve --rust [options]  Require the local Rust server\n"
+            "  qwen4 serve --python [opts]   Use the Python reference and original engine\n"
             "  qwen4 --phone                 Expose over Tailscale/LAN with Bearer token + QR code\n"
             "  qwen4 connect <tool> [opts]   Preview/write/smoke-check client configs\n"
             "                                (opencode, claude, codex, pi, hermes, openclaude, cline)\n"
@@ -2596,7 +2644,9 @@ def main() -> None:
     kv_modes = ("bf16", "fp8", "int8", "int4", "k8v4")
     ap.add_argument("--max-seq", type=int)
     ap.add_argument("--kv", choices=kv_modes)
-    ap.add_argument("--rust", action="store_true", help="Use the local Rust daemon for this launch (default: Python)")
+    runtime = ap.add_mutually_exclusive_group()
+    runtime.add_argument("--rust", action="store_true", help="Require the local Rust daemon")
+    runtime.add_argument("--python", action="store_true", help="Use Python even after a Linux SM86 source build")
     ap.add_argument("--project", default="", help="Project folder name or path")
     ap.add_argument("--phone", "--lan", dest="phone", action="store_true", help="Expose on Tailscale/LAN with Bearer token + QR code")
     ap.add_argument("--collect-choices", default="", help="Collect interactive choices up front and write JSON to this path")
@@ -2608,9 +2658,9 @@ def main() -> None:
     args = ap.parse_args(argv)
 
     rust_server = None
+    if (args.rust or args.python) and (args.stop or args.status or args.install_shim or args.collect_choices or args.dry_run):
+        ap.error("--rust and --python are only for starting or reusing a daemon")
     if args.rust:
-        if args.stop or args.status or args.install_shim or args.collect_choices or args.dry_run:
-            ap.error("--rust is only for starting or reusing a daemon")
         rust_server = _rust_server(repo_root)
         if not rust_server.is_file() or not os.access(rust_server, os.X_OK):
             raise _rust_start_error(rust_server, "missing or not executable")
@@ -2691,6 +2741,8 @@ def main() -> None:
     bind_host = "0.0.0.0" if phone else args.host
     api_key = _ensure_api_token(persist=False) if (phone or bind_host not in ("127.0.0.1", "localhost")) else ""
 
+    if not args.python and _sm86_default(repo_root, track):
+        rust_server = _rust_server(repo_root)
     serve_script = repo_root / "tools" / "serve.py"
     active_port, health_data, _ = start_or_reuse_daemon(
         serve_script=serve_script,

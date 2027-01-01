@@ -10,15 +10,19 @@ case ${1:-} in
     build)
         export ARCH=sm_86 CARGO_TARGET_DIR="$PWD/rust/target"
         cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-server -p tarnik-cli
-        bash tools/build_iq.sh --rust-host
+        bash tools/build_iq.sh --rust-host "$bin/qwen4_fast_iq.new"
         "$bin/tarnik" --version
         "$bin/tarnik-server" --version
-        "$bin/qwen4_fast_iq" --version
+        "$bin/qwen4_fast_iq.new" --version
+        LC_ALL=C grep -aqF -- 'GEN_S' "$bin/qwen4_fast_iq.new"
+        mv -f "$bin/qwen4_fast_iq.new" "$bin/qwen4_fast_iq"
+        cp VERSION "$bin/.tarnik-sm86.new"
+        mv -f "$bin/.tarnik-sm86.new" "$bin/.tarnik-sm86"
         ;;
     preview|serve)
         action=$1
         shift
-        exec "$bin/tarnik" "$action" --engine-dir "$bin" --host 127.0.0.1 \
+        exec "$bin/tarnik" "$action" --host 127.0.0.1 \
             --port "${QWEN4_PORT:-18080}" "$@"
         ;;
     *)

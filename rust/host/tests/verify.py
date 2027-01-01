@@ -95,6 +95,20 @@ def check(tmp):
                     "--ignored", "--nocapture"], env=dict(os.environ, TARNIK_FIXTURES=str(tmp)), check=True)
 
     records = []
+    streams = []
+    # Drive both production dispatchers, including rejection, retry and framing.
+    requests = b"\r\nGEN hybrid 4 - 7,8,7\r\nGEN_D nospec 1 - 3 0 -\nGEN_D hybrid 2 - 3 eb0f6b01 -\n"
+    for suffix in ("", "D", "S", "DS", "SP", "DSP", "SPC", "DSPC", "SPCR", "DSPCR"):
+        args = " 0.7 0.95 40 42" if "S" in suffix else ""
+        args += " -0.5 0.5 1.1 0.1" if "P" in suffix else ""
+        args += " 2" if "C" in suffix else ""
+        args += " 1" if "R" in suffix else ""
+        ids = "3 eb0f6b01 -" if "D" in suffix else "7,8,7"
+        cmd = "GEN_" + suffix if suffix else "GEN"
+        requests += f"{cmd} nospec 9{args} 1,2 {ids}\n".encode()
+    requests += (b"REQ 0 GEN nospec 1 - 7\nGEN invalid 1 - 7\nGEN nospec +1 - 7\n"
+                 b"GEN_S nospec 2 nan 1 1 1 - 7\nGEN nospec 1 - 248320\nGEN nospec 1 - ,,\n"
+                 b"GEN nospec -1 - 3\nQUIT\nGEN nospec 1 - 1\n")
     for variant, flags in [("cpp", []), ("rust", ["-DTARNIK_RUST_HOST", *link])]:
         resolver = build("ple-rows-" + variant, "tests/ple_row_check.cpp", ["-I.", *flags])
         subprocess.run([resolver, tmp / "ple"], check=True)
@@ -125,9 +139,14 @@ def check(tmp):
         cli = build("cli-" + variant, "tests/test_cli_prompts_harness.cpp", flags)
         records.append(subprocess.check_output([cli, tmp / "ids.txt"], stderr=subprocess.STDOUT))
         subprocess.run([build("cancel-" + variant, "tests/test_generation_cancel.cpp", flags)], check=True)
+        worker = build("sample-" + variant, "tests/sample_stream_fixture.cpp", flags)
+        if variant == "rust" and b"GEN_S" not in worker.read_bytes():
+            raise AssertionError("legacy launchers cannot discover sampling support")
+        streams.append(subprocess.check_output([worker], input=requests, timeout=10))
+    if streams[0] != streams[1] or streams[0].count(b"DONE ") != 13 or streams[0].count(b"ERR ") != 7:
+        raise AssertionError(f"generation protocol mismatch: {streams!r}")
     if records[0] != records[1]:
         raise AssertionError("CLI and generation request checks differ between native builds")
-    worker = build("sample", "tests/sample_stream_fixture.cpp", ["-DTARNIK_RUST_HOST", *link])
     subprocess.run(["cargo", "test", *cargo, "-p", "tarnik-server", "--lib", "engine::tests::cpp_sample_stream",
                     "--", "--ignored"], env=dict(os.environ, TARNIK_SAMPLE_WORKER=str(worker)), check=True)
 

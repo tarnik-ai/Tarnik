@@ -1,4 +1,4 @@
-# Optional Rust Host for Linux CUDA engines
+# Rust Host for Linux CUDA engines
 
 The existing engine build is the fallback. Add `--rust-host` to link a Rust
 static library and stamp the version with `-rust-host`. The engine protocol
@@ -50,12 +50,57 @@ candidate or at the original engine directory to roll back. Specify the
 same `--models-dir` and, if used, `--expert-profile` so a directory change
 does not change the inputs. For Python, pass the full worker command through
 `--engine-cmd` with `--serve-stdin` and the same native options. Use one
-worker at a time. The installer and release assets still use the native build.
+worker at a time. The Linux SM86 source helper and `deploy.sh --build-from-source`
+with Cargo on SM86 build the Rust pair. A plain `bash tools/build_iq.sh`
+still builds the native reference at the repository root.
+
+## Compare IQ workers on one GPU
+
+Build the native reference with `bash tools/build_iq.sh` in a separate copy of
+[v0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1). Set `BASELINE`
+to that executable's absolute path and `MODEL`, `PLE`, `DRAFT` to the same IQ
+trunk, direct-readable PLE GGUF and DFlash2 files for both builds. Run from
+the current source root with the `tokenizers` Python package installed and
+no other inference job on the device. On SM86 use the following commands.
+
+```bash
+bash tools/tarnik-linux-sm86.sh build
+pair=(python3 tools/compare_iq_workers.py --baseline "$BASELINE"
+      --candidate rust/target/release/qwen4_fast_iq --tokenizer models/tokenizer-compat
+      --model "$MODEL" --ple "$PLE" --draft "$DRAFT")
+"${pair[@]}" --rounds 2 --tokens 64
+"${pair[@]}" --quality --rounds 1 --tokens 32
+"${pair[@]}" --repeat 1050 --rounds 1 --tokens 32 --expect-resume 8192 \
+  --candidate-args --kv-swap-slots 2 --kv-swap-mb 512
+```
+
+Each command runs the two workers in sequence with INT8 KV, 4096-token
+chunks and a 16384-token context. The first round warms the worker. Check
+`different` for token mismatches in each mode. Inspect `passed` separately
+for strict answers. Identical outputs can both fail the answer check.
+The snapshot test expects the reference to reuse zero tokens on returning
+to A after B and the candidate to restore two full chunks.
 
 ## Ownership and scope
 
 All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
 
+* Rust reads the persistent CUDA stdin stream and parses all ten generation
+  commands. It validates delta prefixes, sampling history, RNG offsets and
+  output limits. A rejected request consumes pending images and preserves
+  the previous delta base. Cancellation clears that base, the suffix index and
+  all text snapshots after the native backend synchronizes. Native callbacks
+  decode image data, poll cancellation between batches, execute the kernels
+  and emit token and timing records. C++ exceptions cannot cross the callback.
+* Rust indexes the last four occurrences of each four-token sequence for hybrid
+  drafting. Only committed tokens before the current anchor enter the index.
+  IQ and Blackwell retain their different match thresholds and tie rules.
+* With `--kv-swap-slots`, Rust owns the bounded IQ snapshot queue and selects
+  the longest strict text prefix. The incoming allocation counts against the
+  budget until the CUDA stream finishes its restore. With `--kv-grow`, Rust
+  reserves the virtual addresses and rolls back partial registration failures.
+  CUDA callbacks check address identity and synchronize before teardown. A DMA
+  transfer is split at registration boundaries. Neither feature is enabled by default.
 * Rust plans KV sizes in both engines and initial IQ expert placement with
   optional Q4EP counts. It also updates the IQ moving averages and chooses
   equal-capacity replacements for the hybrid cache. A synchronous callback
@@ -98,6 +143,6 @@ All calls in [the C header](../../csrc/tarnik_host.h) are synchronous.
   same open file handles, with up to 16 scoped threads. C++ owns the buffer
   and releases it on a read error or when the table is destroyed.
 
-CUDA kernels, Metal and the Windows mapped-file paths remain native. Device
-placement, memory pressure, numerical quality and inference timings require a
-separate hardware run before selecting this build by default.
+CUDA kernels and graph capture, Metal and Windows mapped-file paths remain
+native. Verify device placement, memory pressure, numerical quality and
+inference timings on the intended GPU before deploying.

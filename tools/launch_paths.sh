@@ -1,6 +1,19 @@
 #!/usr/bin/env bash
 # Tarnik modification: shared Qwen4 resources for the run-*.sh examples.
 # shellcheck disable=SC2034  # Paths are consumed by the calling launchers.
+# A completed Linux SM86 build selects the pair. QWEN4_PYTHON requests the original stack.
+bin=./rust/target/release
+if [[ -z ${QWEN4_PYTHON:-} && $OSTYPE == linux* && -s $bin/.tarnik-sm86 ]] && cmp -s VERSION "$bin/.tarnik-sm86"; then
+    server=("$bin/tarnik-server")
+    worker="$bin/qwen4_fast_iq"
+    if [[ ! -x ${server[0]} || ! -x $worker ]]; then
+        echo 'Incomplete SM86 build. Rebuild with bash tools/tarnik-linux-sm86.sh build or set QWEN4_PYTHON.' >&2
+        exit 1
+    fi
+else
+    server=("${QWEN4_PYTHON:-./.venv/bin/python}" -u ./tools/serve.py)
+    worker=./qwen4_fast_iq
+fi
 models=${QWEN4_MODELS_DIR:-./models}
 gguf=${QWEN4_GGUF_DIR:-$models}
 iq="$models/iq3_xxs"

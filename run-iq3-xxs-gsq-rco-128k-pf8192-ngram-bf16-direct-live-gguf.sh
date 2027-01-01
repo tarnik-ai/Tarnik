@@ -12,19 +12,18 @@ fi
 source ./tools/launch_paths.sh
 host="${QWEN4_HOST:-127.0.0.1}"
 port="${QWEN4_PORT:-8080}"
-python="${QWEN4_PYTHON:-./.venv/bin/python}"
 
 logdir="./logs"
 mkdir -p "$logdir"
 logfile="$logdir/$(basename "$0" .sh)_$(date +%Y%m%d_%H%M%S).log"
 
-exec "$python" -u "./tools/serve.py" \
+exec "${server[@]}" \
     --host "$host" --port "$port" --models-dir "$models" --track iq3_xxs \
     --model-id qwen4-35b-a3b \
     --mode hybrid \
     --thinking-budget 16384 \
     --engine-cmd "
-        './qwen4_fast_iq'
+        '$worker'
         --serve-stdin
         --allow-sampling
         --model '$uncensored_dir/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf'

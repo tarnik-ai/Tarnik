@@ -76,6 +76,8 @@ pub struct Args {
     #[arg(
         long,
         default_value = ".",
+        env = "_TARNIK_LAUNCHER_ROOT",
+        hide_env = true,
         help = "Directory with native executables and profiles"
     )]
     pub engine_dir: PathBuf,
@@ -368,26 +370,37 @@ impl Args {
         T: Into<std::ffi::OsString> + Clone,
     {
         let mut argv: Vec<_> = input.into_iter().map(Into::into).collect();
-        let matches = Self::command().try_get_matches_from(&argv)?;
-        let args = Self::from_arg_matches(&matches)?;
-        if args.profile.is_none()
-            && (args.no_config || (!args.user_config && args.config.is_none()))
+        let mut matches = Self::command().try_get_matches_from(&argv)?;
+        let mut args = Self::from_arg_matches(&matches)?;
+        if args.profile.is_some()
+            || (!args.no_config && (args.user_config || args.config.is_some()))
         {
-            return Ok(args);
+            let defaults = Config::load_stack(
+                args.config.as_deref(),
+                args.profile.as_deref(),
+                !args.no_config,
+            )
+            .map_err(|e| clap::Error::raw(clap::error::ErrorKind::ValueValidation, e))?
+            .defaults_for(&matches);
+            if !defaults.is_empty() {
+                // Revalidate the combined argv, including conflicts across layers.
+                argv.extend(defaults.into_iter().map(std::ffi::OsString::from));
+                matches = Self::command().try_get_matches_from(argv)?;
+                args = Self::from_arg_matches(&matches)?;
+            }
         }
-        let defaults = Config::load_stack(
-            args.config.as_deref(),
-            args.profile.as_deref(),
-            !args.no_config,
-        )
-        .map_err(|e| clap::Error::raw(clap::error::ErrorKind::ValueValidation, e))?
-        .defaults_for(&matches);
-        if defaults.is_empty() {
-            return Ok(args);
+        if cfg!(target_os = "linux")
+            && matches.value_source("engine_dir") != Some(clap::parser::ValueSource::CommandLine)
+            && args.engine_cmd.is_none()
+            && matches!(args.track.as_str(), "auto" | "iq3_xxs" | "ud_iq4_xs")
+            && let Ok(server) = std::env::current_exe()
+            && let Some(bin) = server.parent()
+            && std::fs::read_to_string(bin.join(".tarnik-sm86"))
+                .is_ok_and(|s| s.trim() == env!("CARGO_PKG_VERSION"))
+        {
+            args.engine_dir = bin.to_owned();
         }
-        // Revalidate the combined argv, including conflicts across layers.
-        argv.extend(defaults.into_iter().map(std::ffi::OsString::from));
-        Self::try_parse_from(argv)
+        Ok(args)
     }
 
     pub async fn bind_ip(&self) -> Result<std::net::IpAddr, String> {
@@ -434,6 +447,14 @@ impl Args {
             return Err("--kv-swap-mb requires --kv-swap-slots".into());
         }
         let root = self.engine_dir.canonicalize().map_err(|e| e.to_string())?;
+        // The paired SM86 build keeps its binaries separate from models and profiles.
+        let resources = root
+            .ancestors()
+            .nth(3)
+            .filter(|project| {
+                root.ends_with("rust/target/release") && project.join("rust/Cargo.toml").is_file()
+            })
+            .unwrap_or(&root);
         let nv = exe(&root, "qwen4_fast");
         let iq = exe(&root, "qwen4_fast_iq");
         let custom = self.engine_cmd.is_some();
@@ -470,7 +491,7 @@ impl Args {
                     return adjacent.to_owned();
                 }
             }
-            let local = root.join("models");
+            let local = resources.join("models");
             let Some(home) = std::env::home_dir() else {
                 return local;
             };
@@ -698,7 +719,7 @@ impl Args {
                 }
                 let auto = metal || (1..if wide { 22000 } else { 15000 }).contains(&gpu.mib);
                 let profile = self.expert_profile.clone().or_else(|| {
-                    [root.join("profiles"), folder]
+                    [resources.join("profiles"), folder]
                         .iter()
                         .map(|p| p.join("expert_profile_q4ep.bin"))
                         .find(|p| auto && p.is_file())
@@ -919,6 +940,44 @@ mod tests {
             args.recommendation(gpu((12, 0))).unwrap(),
             ("nvfp4".into(), 262144, "fp8".into())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sm86_source_build_keeps_project_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = root.join("rust/target/release");
+        for path in [
+            &bin,
+            &root.join("models/tokenizer-compat"),
+            &root.join("profiles"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(root.join("rust/Cargo.toml"), b"").unwrap();
+        std::fs::write(exe(&bin, "qwen4_fast_iq"), b"GEN_S").unwrap();
+        let profile = root.join("profiles/expert_profile_q4ep.bin");
+        std::fs::write(&profile, b"").unwrap();
+        let args = Args::try_parse_from([
+            "server",
+            "--engine-dir",
+            bin.to_str().unwrap(),
+            "--models-dir",
+            root.join("models").to_str().unwrap(),
+            "--track",
+            "iq3_xxs",
+        ])
+        .unwrap();
+        let launch = args
+            .resolve_for(Device {
+                mib: 12000,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(launch.models, root.join("models"));
+        assert_eq!(param(&launch.argv, "--expert-profile"), profile.to_str());
+        assert!(launch.sampling);
     }
 
     #[test]
