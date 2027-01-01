@@ -52,7 +52,7 @@ def generate(tmp):
 def generate_placement(tmp):
     iq = source("engine_iq.cu")
     fmt = source("model_format_iq.hpp")
-    (tmp / "adapt.inc").write_text(section(iq, "void maybe_adapt_vram_cache(", "void reset_state()"))
+    (tmp / "adapt.inc").write_text(section(iq, "void maybe_adapt_vram_cache(", "size_t snapshot_rows("))
     (tmp / "placement_constants.inc").write_text("\n".join([
         section(fmt, "static constexpr int NUM_LAYERS ", "\n"),
         section(fmt, "static constexpr int NUM_EXPERTS ", "\n"),

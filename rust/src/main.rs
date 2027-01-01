@@ -9,6 +9,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header, uri::Authority},
     response::{Html, IntoResponse, Response},
 };
+use clap::CommandFactory;
 use cors::{Cors, Origin};
 use futures_util::stream;
 use serde_json::{Value, json};
@@ -708,9 +709,41 @@ async fn serve(args: Args) -> Result<(), String> {
     result.map_err(|e| e.to_string())
 }
 
+fn preview_error(code: &str, message: &str) {
+    // Never echo values from clap, TOML, or an opaque worker command.
+    let command = Args::command();
+    let option = message.split_whitespace().find_map(|word| {
+        let flag = word.trim_start_matches(['\'', '"']).strip_prefix("--")?;
+        let name = flag
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .next()?;
+        command
+            .get_arguments()
+            .any(|arg| arg.get_long() == Some(name))
+            .then(|| format!("--{name}"))
+    });
+    let message = if message.starts_with("model validation failed: --model") {
+        "model validation failed: --model"
+    } else {
+        "Invalid launch configuration"
+    };
+    eprintln!(
+        "{}",
+        json!({"schema_version":1,"error":{"code":code,"option":option,"message":message}})
+    );
+}
+
 #[tokio::main]
 async fn main() {
-    let args = Args::parse_with_config();
+    let argv: Vec<_> = std::env::args_os().collect();
+    let preview = argv.iter().any(|v| v == "--dry-run") && argv.iter().any(|v| v == "--json");
+    let args = Args::try_parse_with_config_from(argv).unwrap_or_else(|e| {
+        if preview && e.use_stderr() {
+            preview_error("arguments", &e.to_string());
+            std::process::exit(2);
+        }
+        e.exit()
+    });
     if !args.dry_run
         && !args.no_log_file
         && !args.log_file.is_empty()
@@ -721,7 +754,11 @@ async fn main() {
         ));
     }
     if let Err(e) = serve(args).await {
-        diagnostics::line(format_args!("Tarnik: {e}"));
+        if preview {
+            preview_error("resolution", &e);
+        } else {
+            diagnostics::line(format_args!("Tarnik: {e}"));
+        }
         std::process::exit(1);
     }
 }

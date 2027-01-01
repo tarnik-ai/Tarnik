@@ -27,6 +27,7 @@ static_assert(sizeof(float) == 4 && sizeof(int) == 4);
 
 struct Trace {
     int kv_mode, max_groups = 0, kv_resident_tokens = 0;
+    int swap_slots = 0, prefix_cache_slots = 0;
     int kv_resident_slots = 0, kv_resident_miss_cap = 0;
     bool kv_resident = false;
     std::vector<std::pair<std::string_view, size_t>> sizes;
@@ -112,7 +113,9 @@ int main() {
     // Invalid direct ABI requests, including the original NVFP4 signed overflow.
     for (int n : {INT_MIN, -1, 0})
         assert(tarnik_kv_plan(0, n, -1, -1, 0).status == TARNIK_KV_INVALID);
-    for (int mode : {-2, 3, INT_MAX})
+    compare(TARNIK_KV_IQ, 65536, 3, -1, 12ULL << 30);
+    compare(TARNIK_KV_IQ, 65536, 3, 4, 12ULL << 30);
+    for (int mode : {-2, 4, INT_MAX})
         assert(tarnik_kv_plan(0, 4, mode, -1, 0).status == TARNIK_KV_INVALID);
     for (int diff = 0; diff < 4; ++diff)
         assert(tarnik_kv_plan(1, INT_MAX - diff, 1, -1, 0).status == TARNIK_KV_INVALID);

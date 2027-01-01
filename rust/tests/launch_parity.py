@@ -64,9 +64,20 @@ esac
                     cmd = subprocess.run([binary, *flags], cwd=root, capture_output=True, text=True, timeout=10)
                     assert cmd.returncode == 0 and "private" not in cmd.stdout + cmd.stderr, cmd.stderr
                     actual = json.loads(cmd.stdout)
+                    assert actual["schema_version"] == 1
+                    if "--engine-cmd" in flags:
+                        assert all(actual[f] is None for f in ("model", "ple", "draft", "kv", "argv"))
+                    else:
+                        assert actual["model"] and actual["ple"] and actual["draft"] and actual["kv"]
                     assert actual == expected, (mib, capability, markers, flags, actual, expected)
                     checked += 1
         print(f"{checked} launch previews matched")
+        bad = [*args, "--engine-cmd", "private-worker --credential=value", "--max-seq", "bad"]
+        for cmd in ([binary], [sys.executable, str(Path(serve.__file__).resolve())]):
+            result = subprocess.run([*cmd, *bad], capture_output=True, text=True, timeout=10)
+            assert result.returncode and not result.stdout and "private" not in result.stderr
+            failure = json.loads(result.stderr)
+            assert failure["schema_version"] == 1 and failure["error"]["option"] == "--max-seq", failure
         env.update(CUDA_VISIBLE_DEVICES="")
         if launcher:
             config_dir = root / '.config/tarnik'
@@ -101,6 +112,9 @@ esac
             cli('preview', '--json', '--cors', 'none')
             rejected = subprocess.run([launcher, 'preview'], env=env, cwd=root, capture_output=True, timeout=10)
             assert rejected.returncode and b'--cors' in rejected.stderr
+            config.write_text("track = 'iq3_xxs'\nkv = 'int8'\nkv_resident = 0\nkv_swap_slots = 2\nkv_swap_mb = 256\n")
+            preview = json.loads(cli('preview', '--json', '--kv-swap-mb', '512'))
+            assert preview['argv'][-4:] == ['--kv-swap-slots', '2', '--kv-swap-mb', '512']
             print('CLI, profile import, isolation and server preview matched')
         # Configuration errors must precede model I/O, including with header validation.
         with patch.dict(os.environ, env, clear=True):
@@ -117,6 +131,7 @@ esac
                 result = subprocess.run([binary, *flags, "--validate-models"], cwd=root,
                                         capture_output=True, text=True, timeout=10)
                 assert result.returncode and not result.stdout and flag in result.stderr, result
+                assert json.loads(result.stderr)["error"]["option"] == flag
                 with contextlib.redirect_stderr(io.StringIO()):
                     try:
                         reference(root, flags)
@@ -124,6 +139,36 @@ esac
                         assert e.code == 2
                     else:
                         raise AssertionError(flags)
+            for track, option, extra in (
+                ("metal", "--kv", ["--kv", "k8v4"]),
+                ("nvfp4", "--kv", ["--kv", "k8v4"]),
+                ("iq3_xxs", "--kv-resident", ["--kv", "k8v4", "--kv-resident", "4"]),
+                ("iq3_xxs", "--kv-grow", ["--kv", "int8", "--kv-grow"]),
+                ("iq3_xxs", "--kv-swap-mb", ["--kv-swap-mb", "512"]),
+                ("iq3_xxs", "--kv-swap-slots", ["--kv", "int8", "--kv-resident", "4", "--kv-swap-slots", "1"]),
+                ("iq3_xxs", "--kv-swap-slots", ["--kv", "int8", "--kv-resident", "0", "--prefix-cache-slots", "0",
+                                                "--kv-swap-slots", "1"]),
+            ):
+                flags = args + ["--track", track, *extra]
+                result = subprocess.run([binary, *flags], cwd=root, capture_output=True, text=True, timeout=10)
+                assert result.returncode and not result.stdout, result
+                assert json.loads(result.stderr)["error"]["option"] == option, result
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    try:
+                        reference(root, flags)
+                    except SystemExit as exc:
+                        assert exc.code == 2 and json.loads(errors.getvalue())["error"]["option"] == option
+                    else:
+                        raise AssertionError(flags)
+            for flags in (["--kv", "k8v4"], ["--kv", "int8", "--kv-resident", "0", "--kv-swap-slots", "2"],
+                          ["--kv", "int8", "--kv-resident", "4096", "--kv-grow"]):
+                preview_args = args + ["--track", "iq3_xxs", *flags]
+                preview = json.loads(subprocess.check_output([binary, *preview_args], cwd=root, timeout=10))
+                assert preview == reference(root, preview_args) and preview["kv"] == flags[1]
+                if "--kv-grow" in flags:
+                    assert preview["argv"][-1] == "--kv-grow"
+                elif flags[1] == "int8":
+                    assert preview["argv"][-4:] == ["--kv-swap-slots", "2", "--kv-swap-mb", "1024"]
             for track, slots in (("ud_iq4_xs", "32"), ("nvfp4", "33")):
                 flags = args + ["--track", track, "--prefix-cache-slots", slots]
                 if track != "nvfp4":

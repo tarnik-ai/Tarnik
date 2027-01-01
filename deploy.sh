@@ -100,22 +100,23 @@ fi
 # ----------------------------------------------------------------------------
 setup_python_env() {
   local sys_py="python3"
+  local check="import tokenizers, jinja2, huggingface_hub, hf_xet; t=tokenizers.Tokenizer(tokenizers.models.BPE({'x':0}, [])); t=t.compile() if hasattr(t,'compile') else t; import sys; sys.exit(0 if t.token_to_id('x') == 0 and list(t.encode('x').ids) == [0] and t.decode([0]) == 'x' else 1)"
   if ! command -v "${sys_py}" >/dev/null 2>&1; then
     echo "ERROR: python3 is required. Please install Python 3.9+ first." >&2
     exit 1
   fi
   # Reuse repo .venv if already populated, else create ~/.qwen4_fast/venv
   local venv_dir="${HOME}/.qwen4_fast/venv"
-  if [[ -x "./.venv/bin/python" ]] && "./.venv/bin/python" -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>/dev/null; then
+  if [[ -x "./.venv/bin/python" ]] && "./.venv/bin/python" -c "$check" 2>/dev/null; then
     PY_BIN="./.venv/bin/python"
     return 0
   fi
-  if [[ -x "${venv_dir}/bin/python" ]] && "${venv_dir}/bin/python" -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>/dev/null; then
+  if [[ -x "${venv_dir}/bin/python" ]] && "${venv_dir}/bin/python" -c "$check" 2>/dev/null; then
     PY_BIN="${venv_dir}/bin/python"
     return 0
   fi
   # If system python already has all packages, use it directly with zero pip wait
-  if "${sys_py}" -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>/dev/null; then
+  if "${sys_py}" -c "$check" 2>/dev/null; then
     PY_BIN="${sys_py}"
     return 0
   fi
@@ -131,6 +132,7 @@ setup_python_env() {
       "${PY_BIN}" -m pip install -q --prefer-binary --break-system-packages tokenizers jinja2 huggingface_hub hf-xet 2>/dev/null || \
       "${PY_BIN}" -m pip install -q --prefer-binary tokenizers jinja2 huggingface_hub hf-xet
   fi
+  "${PY_BIN}" -c "$check" || { echo "Tokenizer inference check failed" >&2; exit 1; }
 }
 
 # ----------------------------------------------------------------------------

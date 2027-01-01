@@ -3518,6 +3518,7 @@
       updateComposerState();
       renderSidebar();
       if (curConv() === c) { renderThread(); scrollToBottom(true); }
+      teleSeq++;
       renderPill('busy', null);
 
       const view = () => (curConv() === c ? nodeEls.get(a.id) : null);
@@ -4793,9 +4794,10 @@
       telePill.hidden = false;
       telePill.classList.remove('idle', 'busy', 'offline');
       telePill.classList.add(mode);
-      telePill.querySelector('.u').hidden = mode !== 'idle';
-      telePill.title = mode === 'idle' ? 'Last decode rate' : '';
-      teleVal.textContent = mode === 'busy' ? 'generating' : mode === 'offline' ? 'offline' : tps.toFixed(1);
+      const live = mode === 'busy' && tps > 0;
+      telePill.querySelector('.u').hidden = mode !== 'idle' && !live;
+      telePill.title = live ? 'Current worker decode rate' : mode === 'idle' ? 'Last decode rate' : '';
+      teleVal.textContent = mode === 'busy' && !live ? 'generating' : mode === 'offline' ? 'offline' : tps.toFixed(1);
     }
     async function fetchHealth() {
       try {
@@ -4853,7 +4855,11 @@
         const busy = Number(d.active_requests ?? 0) > 0 || d.busy === true;
         setStatus(busy || isBusy() ? 'busy' : 'online');
         updateContext();
-        if (isBusy()) return;
+        if (busy || isBusy()) {
+          renderPill('busy', Number(d.live_decode_tps));
+          if (d.live_tokens > 0) telePill.title = d.live_tokens + ' tokens received from the worker';
+          return;
+        }
         const tps = Number(d.last_decode_tps ?? d.decode_tps ?? 0);
         if (tps > 0) { state.lastTps = tps; renderPill('idle', tps); }
         else if (state.lastTps) renderPill('idle', state.lastTps);
@@ -4862,7 +4868,13 @@
         if (++teleFails >= 3 && !isBusy()) { setStatus('offline'); backendBadge.textContent = 'offline · retrying'; if (!telePill.hidden) renderPill('offline'); }
       }
     }
-    setInterval(() => { if (state.online === false) fetchHealth(); pollTelemetry(); }, 5000);
+    let teleTick = 0;
+    setInterval(() => {
+      teleTick = (teleTick + 1) % 5;
+      if (teleTick && !isBusy()) return;
+      if (state.online === false) fetchHealth();
+      pollTelemetry();
+    }, 1000);
     document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') pollTelemetry(); });
 
     /* =====================================================================

@@ -4,7 +4,8 @@
 // Tarnik modification: align decode and prefill positions after a final image or video grid.
 // Tarnik modification: check FP16 Q4LG row counts, writes and final close before reporting success.
 // Tarnik modification: cap simulated VRAM at physical capacity and honor explicit expert reserves.
-// Tarnik modification: announce effective IQ settings once in the worker handshake.
+// Tarnik modification: announce effective IQ settings and support adikira’s K8V4 mode (#55).
+// Optional CUDA fusions adapted from antondziuin, qwen4_fast #44 (0de8842).
 // Tarnik modification: report initialized drafter, reserve, profile and PLE separately from V1.
 //
 // Build (multi-arch fatbin):
@@ -165,6 +166,9 @@ using namespace q4iq;
     } \
 } while(0)
 
+#ifdef __linux__
+#include "kv_host_growth.hpp"
+#endif
 #include "prefix_cache.cuh"  // after CUDA_CHECK so its memcpys are checked; PR #8/#6 (see header)
 
 static inline size_t align256(size_t x) { return (x + 255ULL) & ~255ULL; }
@@ -298,6 +302,35 @@ struct DFlashLayerIQ {
 
 // (GGUF parsing/validation for the external PLE table moved to csrc/ple_table_iq.hpp)
 
+#if defined(_WIN32) && defined(TARNIK_WIN_REGISTER)
+// Tarnik adaptation of qwen4_fast #9. Keep the allocation owner alive until
+// after the hybrid pool has joined, even when full-host placement falls back.
+struct WinMappedBuffers {
+    std::vector<void*> registered, pinned;
+    bool allocate(uint8_t** out, size_t bytes) {
+        void* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (p) {
+            if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                registered.push_back(p);
+                *out = static_cast<uint8_t*>(p);
+                return true;
+            }
+            cudaGetLastError();
+            VirtualFree(p, 0, MEM_RELEASE);
+        }
+        if (cudaHostAlloc(out, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
+        pinned.push_back(*out);
+        return true;
+    }
+    ~WinMappedBuffers() {
+        if (cudaDeviceSynchronize() != cudaSuccess) return;
+        for (void* p : registered) {
+            if (cudaHostUnregister(p) == cudaSuccess) VirtualFree(p, 0, MEM_RELEASE);
+        }
+        for (void* p : pinned) cudaFreeHost(p);
+    }
+};
+#else
 static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
 #if defined(__linux__)
     void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -335,11 +368,18 @@ static inline bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t byte
 #endif
     return cudaHostAlloc(out_host, bytes, cudaHostAllocMapped) == cudaSuccess;
 }
+#endif
 
 // ============================================================================
 // Main Multi-Arch Qwen4 IQ Engine
 // ============================================================================
 struct Qwen4IQEngine {
+#if defined(_WIN32) && defined(TARNIK_WIN_REGISTER)
+    WinMappedBuffers host_buffers;
+    bool alloc_numa_interleaved_mapped(uint8_t** out_host, size_t bytes) {
+        return host_buffers.allocate(out_host, bytes);
+    }
+#endif
     cudaStream_t stream      = nullptr;
     cudaStream_t stream_aux  = nullptr;
     cudaStream_t stream_copy = nullptr;
@@ -363,7 +403,10 @@ struct Qwen4IQEngine {
     int max_groups = 16384;
     bool gdn_defer_round = false;
     bool qsa_packed_i8_prefill = false;
-    int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4
+    int kv_mode = 1; // 0=BF16, 1=INT8, 2=INT4, 3=K8V4
+#ifdef __linux__
+    KvHostGrowth growth;
+#endif
     uint32_t gguf_file_type = UINT32_MAX;
     cudaDeviceProp gpu{};
 #ifdef TARNIK_RUST_HOST
@@ -547,6 +590,15 @@ struct Qwen4IQEngine {
     const char* pf_last_reason = "off";  // why the prefix cache did / did not resume
     int pf_last_vis_matched = 0;         // visual records covered by a hit
     HybridPrefixCache prefix_cache;
+    // Tarnik adaptation of renhiyama's qwen4_fast #32. Text-only, one live chain.
+    struct Snapshot {
+        std::vector<int64_t> ids;
+        std::vector<uint8_t> data;
+        size_t bytes() const { return data.size() + ids.size() * sizeof(int64_t); }
+    };
+    std::vector<Snapshot> snapshots; // oldest first, a restored entry becomes the live chain
+    int swap_slots = 0;
+    size_t swap_budget = 0;
     // Persistent incremental 4-gram index (avoids 25-45 ms 128K unordered_map rebuild on follow-up turns)
     struct PosRing { int p[4] = {-1, -1, -1, -1}; int n = 0; };
     std::unordered_map<uint64_t, PosRing> persist_ngram4_pos;
@@ -984,7 +1036,7 @@ struct Qwen4IQEngine {
         const std::string& cvec_path,
         const std::string& exp_prof_path,
         int req_max_seq,
-        int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4
+        int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4, 3=k8v4
         int vram_reserve_mb,
         int force_vram_mb, // >0 to simulate smaller VRAM card (e.g., 12288 for 4070!)
         float cvec_scale,
@@ -1432,7 +1484,11 @@ struct Qwen4IQEngine {
                     std::exit(1);
                 }
                 ple_prefetch = prefetch_ple;
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(TARNIK_WIN_DIRECT)
+                printf("PLE %s table via Windows %s, block %u B, cache %zu rows\n",
+                       ple_fmt_name(ple_fmt), ple_direct.use_direct ? "unbuffered I/O" : "mmap",
+                       ple_direct.alg, ple_cache_rows);
+#elif defined(_WIN32)
                 printf("PLE %s table (%.2f GiB on disk) via Windows unpinned mmap: "
                        "staging %.1f MiB/batch, 0.00 GiB pinned RAM (%.2fs)\n",
                        ple_fmt_name(ple_fmt), pinfo.table_bytes / 1073741824.0,
@@ -1557,6 +1613,10 @@ struct Qwen4IQEngine {
         }
 #endif
         kv_resident = kv_resident_tokens > 0;
+        if (swap_slots && (!prefix_cache_slots || kv_mode != 1 || kv_resident)) {
+            fprintf(stderr, "ERROR: --kv-swap-slots requires prefix caching, --kv int8 and --kv-resident 0\n");
+            std::exit(1);
+        }
         kv_resident_slots = kv_resident ? kv_resident_tokens / 4 : 0;
         kv_resident_miss_cap = kv_resident_slots;  // one task per slot; overflow stays unresident
         if (kv_resident && kv_mode != 1) {
@@ -1685,7 +1745,14 @@ struct Qwen4IQEngine {
             }
         }
         if (!hybrid_offload && uva_exp_bytes > 0) {
+#if defined(_WIN32) && defined(TARNIK_WIN_REGISTER)
+            if (!host_buffers.allocate(&h_exp_uva, uva_exp_bytes)) {
+                fprintf(stderr, "ERROR: could not allocate mapped cold experts\n");
+                std::exit(1);
+            }
+#else
             CUDA_CHECK(cudaHostAlloc(&h_exp_uva, uva_exp_bytes, cudaHostAllocMapped));
+#endif
             void* dp = nullptr;
             CUDA_CHECK(cudaHostGetDevicePointer(&dp, h_exp_uva, 0));
             d_exp_uva_dev = reinterpret_cast<uint8_t*>(dp);
@@ -1836,7 +1903,7 @@ struct Qwen4IQEngine {
         }
 
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : "INT4");
+        const char* kv_str = (kv_mode == 0) ? "BF16" : (kv_mode == 1 ? "INT8" : kv_mode == 3 ? "K8V4" : "INT4");
         reserve_mib = vram_reserve_mb;
         profile_loaded = loaded_prof;
         printf("Experts resident: %d/%d (%.1f%% VRAM = %.2f GiB, %s RAM = %.2f GiB, profile=%s%s) loaded in %.2fs\n",
@@ -1946,9 +2013,28 @@ struct Qwen4IQEngine {
             CUDA_CHECK(cudaMalloc(&d_stream_ctx, NUM_QSA_LAYERS * sizeof(QsaStreamCtx)));
             QsaStreamCtx h_ctx[NUM_QSA_LAYERS];
             double host_total = 0.0;
+#ifdef __linux__
+            if (growth.limit) {
+                growth.limit = kb_r / 512;
+                for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+                    if (!growth.map(&h_stream_k[q], 512) || !growth.map(&h_stream_v[q], 512) ||
+                        !growth.map(&h_stream_ks[q], 32) || !growth.map(&h_stream_vs[q], 32)) {
+                        fprintf(stderr, "ERROR: could not reserve host KV addresses\n");
+                        std::exit(1);
+                    }
+                }
+                if (!growth.grow(1)) std::exit(1); // one warm-up token before graph capture
+            }
+#endif
             for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
                 host_total += (double)(2 * kb_r + 2 * sb_r);
                 uint8_t* hk = nullptr; uint8_t* hv = nullptr; uint8_t* hks = nullptr; uint8_t* hvs = nullptr;
+#ifdef __linux__
+                if (growth.limit) {
+                    hk = static_cast<uint8_t*>(h_stream_k[q]); hv = static_cast<uint8_t*>(h_stream_v[q]);
+                    hks = static_cast<uint8_t*>(h_stream_ks[q]); hvs = static_cast<uint8_t*>(h_stream_vs[q]);
+                } else
+#endif
                 if (!alloc_numa_interleaved_mapped(&hk, kb_r) ||
                     !alloc_numa_interleaved_mapped(&hv, kb_r) ||
                     !alloc_numa_interleaved_mapped(&hks, sb_r) ||
@@ -1990,7 +2076,7 @@ struct Qwen4IQEngine {
                 };
             }
             CUDA_CHECK(cudaMemcpy(d_stream_ctx, h_ctx, NUM_QSA_LAYERS * sizeof(QsaStreamCtx), cudaMemcpyHostToDevice));
-            printf("--kv-resident ON: %d slots/layer (%d tokens/layer, %.1f MB/layer VRAM), host KV pools %.2f GiB pinned, page=%dB "
+            printf("--kv-resident ON: %d slots/layer (%d tokens/layer, %.1f MB/layer VRAM), host KV capacity %.2f GiB, page=%dB "
                    "(adapted from OrpheusFei #11 e80d1dc, INT8 only)\n",
                    kv_resident_slots, kv_resident_tokens,
                    (double)((size_t)kv_resident_slots * page_bytes) / 1048576.0,
@@ -2011,7 +2097,7 @@ struct Qwen4IQEngine {
 #ifdef TARNIK_RUST_HOST
             if (!kv_resident) {
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kv_plan.data_bytes));
-                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kv_plan.data_bytes));
+                CUDA_CHECK(cudaMalloc(&d_v_cache[q], kv_mode == 3 ? kv_plan.data_bytes / 2 : kv_plan.data_bytes));
                 if (kv_plan.scale_bytes) {
                     CUDA_CHECK(cudaMalloc(&d_k_scales[q], kv_plan.scale_bytes));
                     CUDA_CHECK(cudaMalloc(&d_v_scales[q], kv_plan.scale_bytes));
@@ -2029,6 +2115,15 @@ struct Qwen4IQEngine {
                 size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
                 CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
                 CUDA_CHECK(cudaMalloc(&d_v_cache[q], kb));
+                CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
+                CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
+            } else if (kv_mode == 3) {
+                // K8V4: K stays INT8 (256 B per row-head), V packs to INT4 nibbles (128 B); both keep the 8-half scale layout.
+                size_t kb = (size_t)max_seq * 2 * 256 * sizeof(int8_t);
+                size_t vb = (size_t)max_seq * 2 * 128 * sizeof(uint8_t);
+                size_t sb = (size_t)max_seq * 2 * 8 * sizeof(half);
+                CUDA_CHECK(cudaMalloc(&d_k_cache[q], kb));
+                CUDA_CHECK(cudaMalloc(&d_v_cache[q], vb));
                 CUDA_CHECK(cudaMalloc(&d_k_scales[q], sb));
                 CUDA_CHECK(cudaMalloc(&d_v_scales[q], sb));
             } else {
@@ -2470,6 +2565,92 @@ struct Qwen4IQEngine {
         }
     }
 
+    // One layout for sizing, capture and restore. Only aligned, committed INT8 rows.
+    size_t snapshot_rows(size_t n, uint8_t* host = nullptr, bool restore = false) {
+        size_t offset = 0;
+        auto copy = [&](void* device, size_t bytes) {
+            if (host) {
+                if (restore) CUDA_CHECK(cudaMemcpyAsync(device, host + offset, bytes, cudaMemcpyHostToDevice, stream));
+                else CUDA_CHECK(cudaMemcpyAsync(host + offset, device, bytes, cudaMemcpyDeviceToHost, stream));
+            }
+            offset += bytes;
+        };
+        for (int q = 0; q < NUM_QSA_LAYERS; ++q) {
+            copy(d_k_cache[q], n * 512);
+            copy(d_v_cache[q], n * 512);
+            copy(d_k_scales[q], n * 32);
+            copy(d_v_scales[q], n * 32);
+            copy(d_idx_k_grp[q], n / 4 * 128);
+            copy(d_idx_k_sc[q], n / 4 * sizeof(float));
+        }
+        if (host) CUDA_CHECK(cudaStreamSynchronize(stream));
+        return offset;
+    }
+
+    int swap_text_chain(const std::vector<int64_t>& ids) {
+        auto& slots = prefix_cache.slots;
+        if (slots.empty()) return -1;
+        if (adapt_dma_pending) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_copy));
+            adapt_dma_pending = false;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        Snapshot incoming;
+        auto best = snapshots.end();
+        for (auto it = snapshots.begin(); it != snapshots.end(); ++it) {
+            const auto& key = it->ids;
+            if (key.size() >= ids.size() || (best != snapshots.end() && key.size() <= best->ids.size())) continue;
+            if (std::equal(key.begin(), key.end(), ids.begin())) best = it;
+        }
+        if (best != snapshots.end()) {
+            incoming = std::move(*best);
+            snapshots.erase(best);
+        }
+        auto& s = *std::max_element(slots.begin(), slots.end(), [](const auto& a, const auto& b) {
+            return a.pos < b.pos;
+        });
+        const size_t n = s.pos;
+        const size_t size = s.blob_bytes + snapshot_rows(n);
+        const size_t cost = size + n * sizeof(int64_t);
+#ifdef TARNIK_RUST_HOST
+        const auto& chain = prefix_cache.saved_ids;
+#else
+        const auto& chain = s.prefix_ids;
+#endif
+        if (n && s.vis_recs.empty() && chain.size() >= n && cost <= swap_budget - incoming.bytes()) {
+            size_t used = incoming.bytes();
+            for (const auto& item : snapshots) used += item.bytes();
+            while (!snapshots.empty() && ((int)snapshots.size() >= swap_slots || used + cost > swap_budget)) {
+                used -= snapshots.front().bytes();
+                snapshots.erase(snapshots.begin());
+            }
+            try {
+                Snapshot out;
+                out.ids.assign(chain.begin(), chain.begin() + n);
+                out.data.resize(size);
+                std::memcpy(out.data.data(), s.h_blob, s.blob_bytes);
+                snapshot_rows(n, out.data.data() + s.blob_bytes);
+                snapshots.push_back(std::move(out));
+            } catch (const std::bad_alloc&) {
+                fprintf(stderr, "[kv-swap] allocation failed, skipped capture\n");
+            }
+        }
+        if (incoming.ids.empty()) return -1;
+        prefix_cache.invalidate_all();
+        auto& target = slots.front();
+        target.pos = (int)incoming.ids.size();
+        target.has_df = has_dflash;
+        target.stamp = ++prefix_cache.clock_tick;
+#ifdef TARNIK_RUST_HOST
+        prefix_cache.saved_ids = std::move(incoming.ids);
+#else
+        target.prefix_ids = std::move(incoming.ids);
+#endif
+        std::memcpy(target.h_blob, incoming.data.data(), target.blob_bytes);
+        snapshot_rows(target.pos, incoming.data.data() + target.blob_bytes, true);
+        return 0; // normal restore also resets PLE, draft, tree and suffix state
+    }
+
     void reset_state() {
         // NOTE: must NOT clear vis flags / pending material (cur_groups, pending_groups,
         // vis_splice_active, d_vis_map, img_pad_id) -- prefill calls this on a prefix-cache
@@ -2895,14 +3076,29 @@ struct Qwen4IQEngine {
                 if (stage_kv) {
                     // Stores keep host KV and resident slots fresh. Copy the valid prefix while the indexer runs.
                     const size_t tokens = (size_t)pos_imm + B;
-                    const size_t code_bytes = tokens * 2 * 256 * sizeof(int8_t);
-                    const size_t scale_bytes = tokens * 2 * 8 * sizeof(half);
                     CUDA_CHECK(cudaEventRecord(ev_stage_fork, stream));
                     CUDA_CHECK(cudaStreamWaitEvent(stream_copy, ev_stage_fork, 0));
-                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_k, h_stream_k[qi], code_bytes, cudaMemcpyHostToDevice, stream_copy));
-                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_v, h_stream_v[qi], code_bytes, cudaMemcpyHostToDevice, stream_copy));
-                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_ks, h_stream_ks[qi], scale_bytes, cudaMemcpyHostToDevice, stream_copy));
-                    CUDA_CHECK(cudaMemcpyAsync(d_stream_pf_vs, h_stream_vs[qi], scale_bytes, cudaMemcpyHostToDevice, stream_copy));
+                    auto stage = [&](void* dst, void* src, size_t stride) {
+                        size_t offset = 0;
+                        auto copy_to = [&](size_t end) {
+                            CUDA_CHECK(cudaMemcpyAsync(static_cast<uint8_t*>(dst) + offset,
+                                static_cast<uint8_t*>(src) + offset, end * stride - offset,
+                                cudaMemcpyHostToDevice, stream_copy));
+                            offset = end * stride;
+                        };
+#ifdef __linux__
+                        // One CUDA DMA must not span separate cudaHostRegister regions.
+                        for (size_t end : growth.ends) {
+                            if (end >= tokens) break;
+                            copy_to(end);
+                        }
+#endif
+                        copy_to(tokens);
+                    };
+                    stage(d_stream_pf_k, h_stream_k[qi], 512);
+                    stage(d_stream_pf_v, h_stream_v[qi], 512);
+                    stage(d_stream_pf_ks, h_stream_ks[qi], 32);
+                    stage(d_stream_pf_vs, h_stream_vs[qi], 32);
                     CUDA_CHECK(cudaEventRecord(ev_stage_join, stream_copy));
                 }
                 if (!is_verify) {
@@ -2974,6 +3170,10 @@ struct Qwen4IQEngine {
                             d_q_rot, k, v, ks, vs, topk_arg,
                             d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts, attn_ctx);
                     }
+                } else if (kv_mode == 3) {
+                    k_qsa_gqa8_f16tc_iq<3><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
+                        d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
+                        d_part_O, d_part_m, d_part_l, pos_ptr, pos_imm, n_splits, ts);
                 } else {
                     k_qsa_gqa8_f16tc_iq<2><<<dim3(B, 2, n_splits), 128, 0, stream>>>(
                         d_q_rot, d_k_cache[qi], d_v_cache[qi], d_k_scales[qi], d_v_scales[qi], topk_arg,
@@ -3004,7 +3204,9 @@ struct Qwen4IQEngine {
                 CUDA_CHECK(cudaEventRecord(ev_fork, stream));
                 CUDA_CHECK(cudaStreamWaitEvent(stream_aux, ev_fork, 0));
             }
+#if !(TARNIK_IQ_FUSIONS & 1)
             k_sh_gate_dot_f32<<<B, 256, 0, sh_st>>>(lw.moe_sh_gate, d_mixed, d_sh_gate_f32);
+#endif
             if (exact_path && lw.moe_sh_g.is_s8tc && lw.moe_sh_u.is_s8tc
                 && lw.moe_sh_g.gtype == lw.moe_sh_u.gtype && lw.moe_sh_g.N == lw.moe_sh_u.N && lw.moe_sh_g.K == lw.moe_sh_u.K) {
                 int dual_g = 2 * ((lw.moe_sh_g.N + 15) >> 4); // 64 blocks = 78% SM in 1 launch!
@@ -3022,7 +3224,13 @@ struct Qwen4IQEngine {
                 matmul_iq(lw.moe_sh_g, d_mixed, d_q8_2048, d_sh_g, B, false, false, exact_path, sh_st);
                 matmul_iq(lw.moe_sh_u, d_mixed, d_q8_2048, d_sh_u, B, false, false, exact_path, sh_st);
             }
+#if TARNIK_IQ_FUSIONS & 1
+            k_swiglu_512_shgate_q8<<<B, 256, 0, sh_st>>>(
+                lw.moe_sh_gate, d_mixed, d_sh_gate_f32, d_sh_g, d_sh_u, d_sh_act,
+                need_dense_q8 ? d_q8_512 : nullptr);
+#else
             k_swiglu_512_to_q8<<<dim3(B, 16), 32, 0, sh_st>>>(d_sh_g, d_sh_u, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr);
+#endif
             matmul_iq(lw.moe_sh_d, d_sh_act, need_dense_q8 ? d_q8_512 : nullptr, d_sh_out, B, false, false, exact_path, sh_st);
             if (par_shared) {
                 CUDA_CHECK(cudaEventRecord(ev_join, stream_aux));
@@ -3501,8 +3709,12 @@ struct Qwen4IQEngine {
     }
 
     void dflash2_draft_body(const int* ctx_len_ptr, int ctx_len_imm) {
+#if TARNIK_IQ_FUSIONS & 2
+        k_df_embed_block_rmsnorm_iq<<<8, 256, 0, stream>>>(d_df_anchor, d_embed, df_layers[0].in_norm, d_df_x, d_df_xn);
+#else
         k_df_embed_block_iq<<<dim3(8, 8), 256, 0, stream>>>(d_df_anchor, d_embed, d_df_x);
         k_df_plain_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_x, df_layers[0].in_norm, d_df_xn, nullptr);
+#endif
 
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& dl = df_layers[l];
@@ -3522,19 +3734,31 @@ struct Qwen4IQEngine {
             k_quantize_bf16_to_q8_1<<<dim3(8, 2048 / 128), 128, 0, stream>>>(d_df_attn, d_df_q8_2048, 2048);
             matmul_iq(dl.o, d_df_attn, d_df_q8_2048, d_df_o, 8, false, true);
 
+#if TARNIK_IQ_FUSIONS & 4
+            k_df_grouped_conv_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_x, dl.post_norm, d_df_xn, nullptr);
+#else
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_o, d_df_coeffs, dl.aconv_base, d_df_c1, nullptr, 1);
             k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, dl.post_norm, d_df_xn, nullptr);
+#endif
 
             GMat mc_m{reinterpret_cast<const uint8_t*>(dl.mconv_proj), GGML_TYPE_BF16, 512, 2048, 4096, 512*4096, false};
             matmul_iq(mc_m, d_df_xn, nullptr, d_df_coeffs, 8, false);
             k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_xn, d_df_coeffs, dl.mconv_base, d_df_c1, d_df_q8_2048, 0);
             matmul_iq(dl.gu, d_df_c1, d_df_q8_2048, d_df_gu, 8, false, true);
+#if TARNIK_IQ_FUSIONS & 8
+            k_df_swiglu_6144_q8<<<dim3(8, 24), 256, 0, stream>>>(d_df_gu, d_df_q8_6144);
+#else
             k_df_swiglu_6144_q8<<<dim3(8, 192), 32, 0, stream>>>(d_df_gu, d_df_q8_6144);
+#endif
             matmul_iq(dl.dn, nullptr, d_df_q8_6144, d_df_dn, 8, false, true);
 
-            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
             const __nv_bfloat16* next_n = (l + 1 < DF_NUM_LAYERS) ? df_layers[l + 1].in_norm : df_norm;
+#if TARNIK_IQ_FUSIONS & 4
+            k_df_grouped_conv_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
+#else
+            k_df_grouped_conv_q8<<<8, 256, 0, stream>>>(d_df_dn, d_df_coeffs, dl.mconv_base, d_df_c1, nullptr, 1);
             k_df_add_rmsnorm_q8<<<8, 256, 0, stream>>>(d_df_c1, d_df_x, next_n, d_df_xn, (l + 1 == DF_NUM_LAYERS) ? d_df_q8_2048 : nullptr);
+#endif
         }
 
         // Wave 4/8: 8-Warp High-Occupancy Coalesced INT8-TC DFlash2 Top-16 LM-Head (~0.16 ms @ 98K vocab!)
@@ -3861,6 +4085,8 @@ struct Qwen4IQEngine {
         const bool cache_save = prefix_cache.enabled && vis_layout_ok;
         const bool cache_lookup = cache_save;
         int slot_idx = cache_lookup ? prefix_cache.find_best_slot(ids, vis_recs) : -1;
+        const bool swap = slot_idx < 0 && swap_slots && cache_lookup && vis_recs.empty();
+        if (swap) slot_idx = swap_text_chain(ids);
         if (slot_idx >= 0) {
             if (adapt_dma_pending) {  // adaptive-DMA safety: never restore over in-flight swaps
                 CUDA_CHECK(cudaStreamSynchronize(stream_copy));
@@ -3886,7 +4112,7 @@ struct Qwen4IQEngine {
             for (const auto& r : vis_recs) {
                 if (r.first < start_pos) ++pf_last_vis_matched;
             }
-            pf_last_reason = "hit";
+            pf_last_reason = swap ? "swap-hit" : "hit";
         } else {
             reset_state();
             pf_last_reason = !prefix_cache.enabled ? "disabled"
@@ -4188,6 +4414,9 @@ struct Qwen4IQEngine {
                 k_qsa_kv_compact_commit_iq<1><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
                     d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc,
                     kv_resident ? d_stream_ctx : nullptr);
+            } else if (kv_mode == 3) {
+                k_qsa_kv_compact_commit_iq<3><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
+                    d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
             } else {
                 k_qsa_kv_compact_commit_iq<2><<<dim3(NUM_QSA_LAYERS, 2), 256, 0, stream>>>(
                     d_k_cache_ptrs, d_v_cache_ptrs, d_k_scales_ptrs, d_v_scales_ptrs, pos_ptr, base_pos_imm, cpath, n_acc);
@@ -4765,6 +4994,7 @@ int main(int argc, char** argv) {
     int max_seq = 65536, max_new = 128, kv_mode = -1, vram_res = -1, force_vram = 0, df_vocab = 98304; // automatic
 #endif
     int prefix_cache_slots = 0;  // PR #8/#6 opt-in (default off)
+    int swap_slots = 0, swap_mb = 1024;
     std::optional<unsigned int> kv_resident;  // explicit 0 disables the INT8 default
     std::optional<int> pf_chunk_cli;
     float cvec_scale = 1.0f, df_conf = -1.0f;
@@ -4775,6 +5005,7 @@ int main(int argc, char** argv) {
     bool no_wy = false;
     bool embed_uva = false;
     bool serve_stdin = false;
+    bool grow_kv = false;
     bool debug = false;
     bool allow_sampling = false;
     q4_sample::SampleConfig sample_cfg;
@@ -4838,6 +5069,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-wy")           no_wy        = true;
         else if (a == "--embed-uva")       embed_uva    = true;
         else if (a == "--serve-stdin")     serve_stdin  = true;
+        else if (a == "--kv-grow") grow_kv = true;
         else if (a == "--prefix-cache-slots") {
             const std::string value = next();
             const auto end = value.data() + value.size();
@@ -4850,6 +5082,18 @@ int main(int argc, char** argv) {
             prefix_cache_slots = (int)n;
         }
         else if (a == "--no-prefix-cache") prefix_cache_slots = 0;
+        else if (a == "--kv-swap-slots" || a == "--kv-swap-mb") {
+            const auto value = next();
+            const auto end = value.data() + value.size();
+            const bool slots = a == "--kv-swap-slots";
+            int n = 0;
+            const auto result = std::from_chars(value.data(), end, n);
+            if (result.ec != std::errc{} || result.ptr != end || n < (slots ? 0 : 1) || (slots && n > 32)) {
+                fprintf(stderr, "ERROR: invalid %s\n", a.c_str());
+                return 1;
+            }
+            (slots ? swap_slots : swap_mb) = n;
+        }
         else if (a == "--pf-chunk") {
             const std::string value = next();
             const auto end = value.data() + value.size();
@@ -4897,7 +5141,7 @@ int main(int argc, char** argv) {
             (reserve ? vram_res : force_vram) = (int)mb;
         }
         else if (flag == "--kv") {
-            if (!q4_cli::parse_kv(flag_value(), q4_cli::Backend::IQ, kv_mode)) return 1;
+            if (!q4_cli::parse_kv(flag_value(), q4_cli::Backend::IQ, kv_mode, true)) return 1;
         }
         else if (a == "--kv-stream" || a == "--kv-stream-slots" ||
                  a.rfind("--kv-stream=", 0) == 0 || a.rfind("--kv-stream-slots=", 0) == 0 ||
@@ -4979,6 +5223,18 @@ int main(int argc, char** argv) {
     if (!parse_token_ids(stop_str, stop_ids)) return 1;
     if (!q4_cli::resolve_mode(mode, q4_cli::Backend::IQ, dflash_path)) return 1;
     Qwen4IQEngine eng;
+    if (grow_kv) {
+#ifdef __linux__
+        if (!serve_stdin || kv_mode != 1 || !kv_resident.value_or(0) || swap_slots) {
+            fprintf(stderr, "ERROR: --kv-grow requires --serve-stdin --kv int8 and explicit positive --kv-resident without swap\n");
+            return 1;
+        }
+        eng.growth.limit = max_seq;
+#else
+        fprintf(stderr, "ERROR: --kv-grow requires Linux\n");
+        return 1;
+#endif
+    }
     eng.df_vocab_limit = df_vocab;
     eng.use_tree = use_tree && (tree_temp > 0.0f);
     eng.tree_temp = tree_temp;
@@ -4991,6 +5247,8 @@ int main(int argc, char** argv) {
     if (eng.df_conf_thresh > 0.0f) eng.use_tree = false;
     eng.disable_wy = no_wy;
     eng.prefix_cache_slots = prefix_cache_slots;
+    eng.swap_slots = swap_slots;
+    eng.swap_budget = (size_t)swap_mb << 20;
     eng.pf_chunk_override = pf_chunk_cli.value_or(0);
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
@@ -5050,7 +5308,7 @@ int main(int argc, char** argv) {
         const char* quant = eng.gguf_file_type == 23 ? "IQ3_XXS" : eng.gguf_file_type == 30 ? "IQ4_XS" : "-";
         printf("TARNIK_IQ_V1 %s %s %s %s %s %d %d %zu %s %d %d.%d ",
                host_runtime, TARNIK_GIT_COMMIT, TARNIK_GIT_DIRTY, quant,
-               eng.kv_mode == 0 ? "bf16" : eng.kv_mode == 1 ? "int8" : "int4",
+               eng.kv_mode == 0 ? "bf16" : eng.kv_mode == 1 ? "int8" : eng.kv_mode == 3 ? "k8v4" : "int4",
                eng.kv_resident_tokens, eng.pf_chunk, eng.prefix_cache.slots.size(),
                !eng.vt ? "off" : eng.vision_cpu ? "cpu" : "cuda", int(eng.has_dflash),
                eng.gpu.major, eng.gpu.minor);
@@ -5120,13 +5378,19 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int avail = eng.max_seq - (int)req.prompt.size() - 16;
+            req.max_new = std::clamp(req.max_new, 1, avail);
+#ifdef __linux__
+            // The verify tree can write a full batch even on the final step.
+            if (eng.growth.limit && !eng.growth.grow(req.prompt.size() + req.max_new + eng.max_verify_T)) {
+                printf("ERR kv_host_growth_failed\n"); fflush(stdout); continue;
+            }
+#endif
             last_prompt_ids = req.prompt;
             eng.sample_cfg = req.sample;
             if (!images.empty()) {
                 eng.vt->pad_id = eng.img_pad_id = images.back().pad_id;
                 eng.pending_groups.swap(images);
             }
-            req.max_new = std::clamp(req.max_new, 1, avail);
             const auto& req_stops = req.default_stops ? stop_ids : req.stops;
             double pf_s = 1e-9, dec_s = 1e-9, avg_acc = 1.0;
             std::vector<int64_t> out;
@@ -5148,6 +5412,7 @@ int main(int argc, char** argv) {
                            pf_eff * 1000.0, dec_s * 1000.0);
                 }
                 eng.reset_state();
+                eng.snapshots.clear();
                 eng.persist_ngram4_pos.clear();
                 eng.persist_ngram4_toks.clear();
                 eng.pending_groups.clear();

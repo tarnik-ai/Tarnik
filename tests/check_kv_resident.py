@@ -122,6 +122,8 @@ def run(args, engine, log_dir):
     common = [engine, *args.engine_args, "--kv", "int8", "--pf-chunk", str(CHUNK),
               "--prefix-cache-slots", "1", "--temp", "0", "--stop-ids", "", "--serve-stdin"]
     commands = {n: [*common, "--kv-resident", str(n)] for n in (0, RESIDENT)}
+    if args.grow:
+        commands[RESIDENT].append("--kv-grow")
     (log_dir / "run.json").write_text(json.dumps({
         "cwd": str(Path.cwd()), "argv": commands, "requests": labels,
         "max_new": args.max_new, "timeout_seconds": args.timeout,
@@ -142,7 +144,12 @@ def run(args, engine, log_dir):
             startup, tokens = parse_tokens(out_text, labels, args.max_new)
             if any(mode != "nospec" for mode in args.modes) and "Loaded DFlash2 drafter" not in startup:
                 raise ValueError("DFlash2 did not load. Pass --dflash DRAFT or select --modes nospec.")
-            check_counts(stderr.read_text(errors="replace"), requests)
+            diagnostics = stderr.read_text(errors="replace")
+            check_counts(diagnostics, requests)
+            if args.grow and resident:
+                pins = [int(n) for n in re.findall(r"\[kv-grow\] pinned (\d+)/", diagnostics)]
+                if not pins or pins[0] != CHUNK or pins != sorted(set(pins)) or pins[-1] < max(args.prompt_lengths):
+                    raise ValueError(f"unexpected KV growth {pins}")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ValueError(f"--kv-resident {resident}: {exc} (see {stdout} and {stderr})") from exc
         results[resident] = dict(zip(labels, tokens))
@@ -203,6 +210,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--self-check", action="store_true", help="check fixtures and parsers on CPU")
+    parser.add_argument("--grow", action="store_true", help="check Linux on-demand host KV registration")
     parser.add_argument("--prompt-lengths", default="1024,32832", metavar="N[,N...]",
                         help="comma-separated prompt lengths (default: %(default)s)")
     parser.add_argument("--max-new", type=int, default=16,

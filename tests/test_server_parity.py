@@ -118,6 +118,13 @@ def worker(trace):
                 raise AssertionError("No cancellation on QWEN4_CANCEL_FD")
             print("CANCELLED", request_id)
             continue
+        if prompt == "live-speed":
+            print("T 111", flush=True)
+            time.sleep(0.06)
+            print("T 107,107,107", flush=True)
+            time.sleep(0.5)
+            print("DONE 4 100 10 1")
+            continue
         if prompt == "stall":
             print("T 111", end="", flush=True)  # timeout must include partial lines
             time.sleep(5)
@@ -151,6 +158,11 @@ def worker(trace):
             reply = [ord("x")] * 96 + tail
         elif prompt == "eos":
             reply = [ord("!"), serve.STOP_TOKEN_EOS]
+        elif prompt in ("stop-tool", "bad-tool"):
+            prefix = list(map(ord, "okSTOP" if prompt == "stop-tool" else "okpre"))
+            if prompt == "bad-tool":
+                prefix.extend([serve.TOK_TOOL_CALL_START, ord("?"), serve.TOK_TOOL_CALL_END])
+            reply = prefix + [serve.TOK_TOOL_CALL_START, *map(ord, CALL), serve.TOK_TOOL_CALL_END]
         elif prompt == "tool":
             reply = [serve.TOK_TOOL_CALL_START, *map(ord, CALL),
                      serve.TOK_TOOL_CALL_END, serve.STOP_TOKEN_IM_END]
@@ -173,7 +185,8 @@ def worker(trace):
             print(f"DONE {len(reply)} 100 0 1")
             continue
         ms = 20 if "</think>" in prompt else 10
-        print(f"DONE {len(reply)} 100 10 1 reused=0 prefilled={len(ids)} prefill_ms={ms} decode_ms={ms}")
+        cached = 3 if prompt == "cached" else 0
+        print(f"DONE {len(reply)} 100 10 1 reused={cached} prefilled={len(ids)-cached} prefill_ms={ms} decode_ms={ms}")
 
 
 def chat(text, **kwargs):
@@ -363,6 +376,17 @@ class WildcardBrowser(_ServerCase):
         self.assertEqual(len(self.commands()), 1)
 
 
+class LoopEdges(_ServerCase):
+    options = ("--thinking-answer-reserve", "0")
+
+    def test_loop_budget_edges(self):
+        for limit, expected in ((95, 95), (96, 96), (97, 96), (98, 98)):
+            before = len(self.commands())
+            result = self.request(CHAT, chat("loop", reasoning_effort="high", max_tokens=limit))
+            self.assertEqual(result["usage"]["completion_tokens"], expected)
+            self.assertEqual([row[2] for row in self.commands()[before:]], [limit] + ([1] if limit == 98 else []))
+
+
 class ServerParity(_ServerCase):
     def test_discovery(self):
         self.assertEqual(self.request("/version")["version"], "parity-worker")
@@ -526,6 +550,54 @@ class ServerParity(_ServerCase):
         events = self.request(MESSAGES, dict(body, stream=True))
         self.assertEqual([e["content_block"]["type"] for e in events if e["type"] == "content_block_start"],
                          ["thinking", "tool_use", "thinking"])
+
+    def test_budget_aliases_reach_worker(self):
+        for options, expected in [({"reasoning_budget_tokens": 7}, 7),
+                                  ({"chat_template_kwargs": {"reasoning_budget_tokens": 8}}, 8),
+                                  ({"reasoning_budget_tokens": 9, "thinking_budget": 6}, 6)]:
+            self.request(CHAT, chat("think", reasoning_effort="high", max_tokens=40, **options))
+            self.assertEqual(self.commands()[-1][2], expected)
+
+    def test_stop_precedes_tool_in_same_record(self):
+        for prompt, stop in (("stop-tool", "STOP"), ("bad-tool", "pre<to")):
+            body = chat(prompt, stop=[stop], tools=[{"type":"function", "function":{"name":"demo"}}])
+            choice = self.request(CHAT, body)["choices"][0]
+            self.assertEqual((choice["finish_reason"], choice["message"]["content"]), ("stop", "ok"))
+            chunks = self.request(CHAT, dict(body, stream=True))
+            deltas = [e["choices"][0]["delta"] for e in chunks if e.get("choices")]
+            self.assertFalse(any(d.get("tool_calls") for d in deltas))
+            self.assertEqual("".join(d.get("content", "") for d in deltas), "ok")
+
+    def test_live_speed_counts_worker_tokens_and_clears(self):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job = pool.submit(self.request, CHAT, chat("live-speed"))
+            while not job.done():
+                current = self.request("/v1/telemetry")
+                if current.get("live_tokens") == 4:
+                    self.assertGreater(current["live_decode_tps"], 0)
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail("no live token sample")
+            job.result()
+        self.assertNotIn("live_tokens", self.request("/v1/telemetry"))
+
+    def test_cache_accounting_and_responses_order(self):
+        result = self.request(CHAT, chat("cached"))
+        self.assertEqual(result["usage"]["prompt_tokens_details"]["cached_tokens"], 3)
+        self.assertEqual((result["timings"]["cache_n"], result["timings"]["prompt_n"]), (3, 3))
+        body = dict(input="late-think", reasoning={"effort":"none"}, max_output_tokens=6)
+        result = self.request(RESPONSES, body)
+        end = self.request(RESPONSES, dict(body, stream=True))[-1]["response"]
+        self.assertEqual(result["status"], "incomplete")
+        for item in (result, end):
+            self.assertEqual([event["type"] for event in item["output"]], ["message", "reasoning", "message"])
+
+    def test_messages_last_three_tokens(self):
+        body = chat("echo" + "z" * (65536 - 19 - 4), max_tokens=20, thinking={"type":"disabled"})
+        self.assertEqual(self.request(MESSAGES, body)["stop_reason"], "max_tokens")
+        self.assertEqual(self.commands()[-1][2], 3)
+        self.assertEqual(self.request(MESSAGES, dict(body, stream=True))[-2]["delta"]["stop_reason"], "max_tokens")
 
     def test_thinking_limits_on_wire(self):
         for options, expected in [({}, 32256), (dict(max_tokens=512), 342),

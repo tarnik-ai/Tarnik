@@ -43,8 +43,12 @@ Built-in launch plans can query device information.
 "$server" --engine-dir . --models-dir ./models --track iq3_xxs --dry-run --json
 ```
 
-The preview resolves the command without
-starting a worker. It cannot establish model or device compatibility.
+The preview resolves the command without starting a worker. It cannot verify
+model or device compatibility. Both servers
+emit `schema_version: 1` with the resolved backend, model, PLE, draft,
+KV type and arguments. Custom worker commands and their parameters stay hidden.
+With `--dry-run --json` a configuration failure returns a nonzero exit code
+and writes a JSON error with `code`, `option` and `message` to stderr.
 Add `--validate-models` to inspect [model headers and tensor ranges](hostio/README.md)
 before a preview or launch. This optional check applies only to built-in
 commands. Use `--dry-run --json --validate-models` for a read-only check.
@@ -110,9 +114,12 @@ on the next launch to return to Python.
 * Chat, Responses and Messages support synchronous JSON and SSE. See the
   [tool contract](../docs/tool-call-contract.md). The Qwen template preserves
   integer tool arguments up to 4,300 decimal digits, including nested values.
-  Beyond 128 bits they support rendering only. Image and video data URLs
-  are for Chat with an actual `--mmproj` worker. Video needs FFmpeg with the
-  `fd` protocol. JPEG decoder rounding can affect RGB bytes.
+  Beyond 128 bits they support rendering only. With an actual `--mmproj` worker,
+  the last user turn may include inline images. Use `input_image` with a data URL
+  in Responses or an `image` block with a base64 source in Messages. The latter
+  also works in `/v1/messages/count_tokens`. Remote URLs and nested tool media
+  are unsupported. Video data URLs remain Chat-only and require FFmpeg with
+  the `fd` protocol. JPEG decoder rounding can affect RGB bytes.
 * Use `max_tokens` or the API-specific completion limit. With thinking enabled,
   the defaults request up to 32,768 tokens, reserving 512 for the answer on
   long generations. A smaller request, context or explicit thinking budget

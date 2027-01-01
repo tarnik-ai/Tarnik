@@ -18,6 +18,16 @@ query parameter follows the same rules as `model`. An unknown name yields
 multiple servers should bind by server and unique loaded instance, never
 by case-folding an alias or choosing the first GPU.
 
+## Live generation
+
+During an active worker call the Python and Rust servers report `live_tokens`
+for received native token IDs. After at least two IDs and 50 ms,
+`live_decode_tps` estimates (count − 1) / seconds since the first token.
+Both fields disappear when the worker call ends and start over for a new
+phase. The estimate includes delivery delays and can change between batches.
+Use the final engine timings for benchmarking. Neither SSE event counts nor
+visible characters measure generated tokens.
+
 ## Runtime fields
 
 These fields extend the existing build, device, cache, sampling, vision and

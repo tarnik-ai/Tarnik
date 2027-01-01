@@ -55,6 +55,10 @@ def cases(root):
     yield "malformed inline data", [media("image", "png", b"bad")], 400
     yield "remote image", [{"type": "image_url", "image_url": {"url": "https://example.invalid"}}], 400
     yield "after errors", [png, text], 200
+    url = png["image_url"]["url"]
+    yield "responses", [{"type": "input_image", "image_url": url}, dict(text, type="input_text")], 200
+    yield "messages", [{"type": "image", "source": {"type": "base64", "media_type": "image/png",
+                       "data": url.split(",", 1)[1]}}, text], 200
 
 
 def run(root, tokenizer, inputs, server=None):
@@ -80,8 +84,19 @@ def run(root, tokenizer, inputs, server=None):
             with trace.open("rb") as handle:
                 for name, parts, status in inputs:
                     body = dict(messages=[dict(role="user", content=parts)], reasoning_effort="off", max_tokens=8)
+                    path = "/v1/chat/completions"
+                    if name == "responses":
+                        path = "/v1/responses"
+                        body["input"] = body.pop("messages")
+                    if name == "messages":
+                        path = "/v1/messages"
+                        body["thinking"] = {"type": "disabled"}
+                        with closing(HTTPConnection("127.0.0.1", port, timeout=20)) as conn:
+                            conn.request("POST", path + "/count_tokens", json.dumps(body), {"Content-Type": "application/json"})
+                            count = json.loads(conn.getresponse().read())["input_tokens"]
+                        assert not handle.readlines()
                     with closing(HTTPConnection("127.0.0.1", port, timeout=20)) as conn:
-                        conn.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+                        conn.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
                         response = conn.getresponse()
                         reply = json.loads(response.read())
                     assert response.status == status, (name, response.status, reply.get("error"))
@@ -93,7 +108,14 @@ def run(root, tokenizer, inputs, server=None):
                     assert len(records) >= 2 and records[-1].startswith(b"GEN ")
                     if "video" in name:
                         assert any(s.startswith(b"IMG2 ") for s in records)
-                    result[name] = (reply["choices"][0]["message"], reply["usage"]), records
+                    if name in ("messages", "responses"):
+                        assert records[0].startswith(b"IMG ")
+                        assert reply["usage"]["input_tokens"] == len(records[-1].split()[-1].split(b","))
+                        if name == "messages":
+                            assert count == reply["usage"]["input_tokens"]
+                        result[name] = reply["usage"], records
+                    else:
+                        result[name] = (reply["choices"][0]["message"], reply["usage"]), records
         finally:
             proc.terminate()
             try:

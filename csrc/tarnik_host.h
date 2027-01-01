@@ -16,7 +16,8 @@ enum {
     TARNIK_KV_REQUIRES_INT8 = 3
 };
 
-// Bytes for one K or one V in one layer. Resident pools include a full last page.
+// Bytes per key per layer. Mode 3 uses half data_bytes for V, with the same scales.
+// Resident pools include a full last page.
 typedef struct TarnikKvPlan {
     int32_t status, mode, groups, resident_tokens;
     uint64_t data_bytes, scale_bytes;

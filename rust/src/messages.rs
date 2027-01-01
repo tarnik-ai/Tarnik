@@ -7,7 +7,18 @@ use crate::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const MEDIA_ERROR: &str = "media input is supported only on /v1/chat/completions";
+const MEDIA_ERROR: &str = "unsupported media type or location";
+
+fn invalid_images(item: &Value, kind: &str) -> bool {
+    has_media(item)
+        && (item.get("type").is_some_and(|v| v != "message")
+            || item.get("role").is_some_and(|v| v != "user")
+            || !item["content"].as_array().is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    !has_media(part) || (part["type"] == kind && !has_media(&part["content"]))
+                })
+            }))
+}
 
 fn check_blocks(blocks: &[Value], nested: bool) -> Result<(), String> {
     for part in blocks {
@@ -190,7 +201,7 @@ fn anthropic(body: &mut Value, kind: &str) -> Result<Vec<Value>, String> {
         Value::Null | Value::String(_) => {}
         _ => return Err("system must be a string or list".into()),
     }
-    if has_media(&body["messages"]) || has_media(system) {
+    if messages.iter().any(|item| invalid_images(item, "image")) || has_media(system) {
         return Err(MEDIA_ERROR.into());
     }
     if kind == "anthropic"
@@ -254,7 +265,13 @@ fn anthropic(body: &mut Value, kind: &str) -> Result<Vec<Value>, String> {
                 _ => {}
             }
         }
-        if !text.is_empty() || before == out.len() {
+        if has_media(m) {
+            let parts: Vec<_> = blocks
+                .iter()
+                .filter(|part| part["type"] != "tool_result")
+                .collect();
+            out.push(json!({"role":role,"content":parts}));
+        } else if !text.is_empty() || before == out.len() {
             let mut msg = json!({"role":role,"content":text.join("\n")});
             if !calls.is_empty() {
                 msg["tool_calls"] = calls.into();
@@ -325,7 +342,7 @@ fn responses(body: &Value) -> Result<Vec<Value>, String> {
             }
         }
     }
-    if has_media(&body["input"]) {
+    if items.iter().any(|item| invalid_images(item, "input_image")) {
         return Err(MEDIA_ERROR.into());
     }
     for item in items.iter().filter(|v| v.is_object()) {
@@ -369,6 +386,10 @@ fn responses(body: &Value) -> Result<Vec<Value>, String> {
                 "content":history_text(&item["output"])?})),
             _ => {
                 let role = item.get("role").cloned().unwrap_or_else(|| "user".into());
+                if has_media(item) {
+                    out.push(json!({"role":role,"content":item["content"]}));
+                    continue;
+                }
                 let text = history_text(&item["content"])?;
                 if role == "assistant" {
                     assistant(&mut out, true)["content"] = text.into();
@@ -653,7 +674,13 @@ for kind,body in cases:
         for line in stdout.lines() {
             let (kind, mut body, expected): (String, Value, Value) =
                 serde_json::from_str(line).unwrap();
-            let actual = match convert(&kind, &mut body) {
+            // The non-Chat reference handlers prepare media before encode_chat.
+            let actual = match convert(&kind, &mut body).and_then(|(mut messages, tools)| {
+                if kind != "chat" {
+                    crate::media::prepare(&mut messages, false)?;
+                }
+                Ok((messages, tools))
+            }) {
                 Ok((messages, tools)) => {
                     let normalized = normalize(messages.clone()).unwrap();
                     json!([messages, tools, normalized, body["reasoning_effort"]])

@@ -1,7 +1,8 @@
 // ple_table_iq.hpp — external PLE n-gram GGUF table: metadata parse/validation, CPU row
 // resolution (exact mirror of k_ple_lookup_iq's GPU hash), CPU dequant, and Linux O_DIRECT
 // reader with bounded staging. Pure C++ (no CUDA), shared by qwen4_fast_iq and CPU tests.
-// Tarnik modification: optional Rust FIFO index, ordering and direct I/O on Linux.
+// Tarnik modification: optional Rust FIFO index and opt-in Windows overlapped reads (#55).
+// Windows shares the Linux block scheduler, row cache and crossing-row assembly.
 // Tarnik modification: define 64-bit wraparound for the PLE hash.
 // Tarnik modification: optionally resolve linear and tree PLE rows in Rust.
 //
@@ -37,6 +38,12 @@
 #include <cerrno>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <malloc.h>
 #endif
 
 namespace q4iq {
@@ -344,14 +351,92 @@ static constexpr size_t PLE_DIRECT_CACHE_DEFAULT = 262144;
 static constexpr size_t PLE_DIRECT_CACHE_MAX = 524288;
 
 // ============================================================================
-// Linux O_DIRECT reader: one fd, persistent pread worker pool, bounded staging
+// Direct I/O with a persistent worker pool and bounded staging.
 // ============================================================================
-#if defined(__linux__)
+#ifdef _WIN32
+// Windows unpinned NVMe-mmap reader for `--ple-io direct`:
+// Maps the PLE GGUF read-only via CreateFileMappingA / MapViewOfFile WITHOUT cudaHostRegister,
+// keeping pinned host RAM usage at 0 GiB (avoids WDDM GART / pinned-RAM OOM on 32 GiB Windows hosts
+// while leveraging the OS standby file cache for hot rows).
+struct WinPleMapping {
+    int            fd         = -1;
+    uint32_t       alg        = 4096;
+    uint64_t       rows_total = 0;
+    uint32_t       row_bytes  = 0;
+    HANDLE         h_file     = INVALID_HANDLE_VALUE;
+    HANDLE         h_map      = nullptr;
+    const uint8_t* map_base   = nullptr;
+    const uint8_t* tbl_base   = nullptr;
+    PleReadStats*  stats      = nullptr;
+
+    ~WinPleMapping() { close(); }
+
+    bool open(const std::string& p, const PleGgufInfo& info, std::string& err) {
+        close();
+        h_file = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        if (h_file == INVALID_HANDLE_VALUE) {
+            err = "CreateFileA failed for PLE file: " + p;
+            return false;
+        }
+        h_map = CreateFileMappingA(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!h_map) {
+            close();
+            err = "CreateFileMappingA failed for PLE file: " + p;
+            return false;
+        }
+        map_base = reinterpret_cast<const uint8_t*>(MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0));
+        if (!map_base) {
+            close();
+            err = "MapViewOfFile failed for PLE file: " + p;
+            return false;
+        }
+        rows_total = info.rows;
+        row_bytes  = info.row_bytes;
+        tbl_base   = map_base + info.data_off;
+        return true;
+    }
+
+    bool set_row_cache(size_t, std::string&) { return true; }
+    size_t row_cache_rows() const { return 0; }
+
+    void close() {
+        if (map_base) { UnmapViewOfFile(map_base); map_base = nullptr; tbl_base = nullptr; }
+        if (h_map)    { CloseHandle(h_map); h_map = nullptr; }
+        if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
+    }
+
+    bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool count_stats = true) {
+        if (!tbl_base) { err = "PLE mmap not open"; return false; }
+        for (size_t i = 0; i < n; ++i) {
+            const int64_t r = rows[i];
+            if (r < 0 || (uint64_t)r >= rows_total) {
+                err = "PLE row out of bounds";
+                return false;
+            }
+            memcpy(dst + i * row_bytes, tbl_base + (size_t)r * row_bytes, row_bytes);
+        }
+        if (count_stats && stats) {
+            stats->rows += n;
+            stats->bytes += n * row_bytes;
+        }
+        return true;
+    }
+};
+#endif
+
+#if defined(__linux__) || (defined(_WIN32) && defined(TARNIK_WIN_DIRECT))
 
 struct PleDirect {
     std::string path;
+#ifdef _WIN32
+    WinPleMapping mapped;
+    HANDLE direct = INVALID_HANDLE_VALUE;
+    std::atomic<bool> use_direct{false};
+#else
     int      fd = -1;      // O_DIRECT
     int      fd_buf = -1;  // plain buffered fd for the file-tail partial block (O_DIRECT needs full blocks)
+#endif
     uint64_t tensor_off = 0;
     uint64_t rows_total = 0;
     uint64_t file_size = 0;
@@ -393,6 +478,23 @@ struct PleDirect {
         file_size = info.file_size;
         row_bytes = info.row_bytes;
         fmt = ple_fmt_of_type(info.ggml_type);
+#ifdef _WIN32
+        if (!mapped.open(p, info, err)) return false;
+        // Keep the mapped handle open for partial EOF blocks and unsupported volumes.
+        direct = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+        FILE_STORAGE_INFO storage{};
+        if (direct != INVALID_HANDLE_VALUE &&
+            GetFileInformationByHandleEx(direct, FileStorageInfo, &storage, sizeof(storage))) {
+            alg = std::max<DWORD>(alg, std::max(storage.LogicalBytesPerSector,
+                                               storage.PhysicalBytesPerSectorForPerformance));
+            use_direct = alg <= 65536 && !(alg & (alg - 1));
+        }
+        if (!use_direct) {
+            alg = 4096;
+            fprintf(stderr, "[ple] unbuffered reads unavailable, using mapped blocks\n");
+        }
+#else
         fd = ::open(p.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
         if (fd < 0) {
             err = "open(O_DIRECT) failed for " + p + ": " + strerror(errno) +
@@ -423,6 +525,7 @@ struct PleDirect {
             }
         }
 #endif
+#endif
         if (row_bytes == 0 || row_bytes > alg) {
             err = "PLE row size does not fit direct-I/O block size " + std::to_string(alg);
             return false;
@@ -431,11 +534,13 @@ struct PleDirect {
             err = "PLE table exceeds direct-I/O block index range: " + p;
             return false;
         }
+#ifndef _WIN32
         fd_buf = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_buf < 0) {
             err = "cannot open buffered PLE tail reader for " + p + ": " + strerror(errno);
             return false;
         }
+#endif
         small_workers = std::min<size_t>(8, std::max<size_t>(2, std::thread::hardware_concurrency() / 2));
         for (size_t i = 0; i < 4 * small_workers; ++i) {
             workers.emplace_back([this, bulk_only = i >= small_workers]() { worker_loop(bulk_only); });
@@ -452,14 +557,28 @@ struct PleDirect {
         cv_bulk.notify_all();
         for (auto& t : workers) t.join();
         workers.clear();
-        free(arena); arena = nullptr; arena_blocks = 0;
+#ifdef _WIN32
+        _aligned_free(arena);
+        if (direct != INVALID_HANDLE_VALUE) CloseHandle(direct);
+        direct = INVALID_HANDLE_VALUE;
+        mapped.close();
+#else
+        free(arena);
         if (fd >= 0) { ::close(fd); fd = -1; }
         if (fd_buf >= 0) { ::close(fd_buf); fd_buf = -1; }
+#endif
+        arena = nullptr; arena_blocks = 0;
     }
 
     ~PleDirect() { close(); }
 
     void worker_loop(bool bulk_only) {
+#ifdef _WIN32
+        struct ReadEvent {
+            HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ~ReadEvent() { if (event) CloseHandle(event); }
+        } completion;
+#endif
         auto& wake = bulk_only ? cv_bulk : cv_work;
         uint64_t seen = 0;
         for (;;) {
@@ -477,6 +596,22 @@ struct PleDirect {
                 uint64_t off = (uint64_t)(*my)[i] * alg;  // absolute alg-aligned file offset
                 uint8_t* dst = arena + i * alg;
                 size_t want = (off >= file_size) ? 0 : std::min<size_t>(alg, (size_t)std::min<uint64_t>(alg, file_size - off));
+#ifdef _WIN32
+                bool copied = false;
+                if (want == alg && use_direct && completion.event) {
+                    OVERLAPPED ov{};
+                    ov.Offset = (DWORD)off;
+                    ov.OffsetHigh = (DWORD)(off >> 32);
+                    ov.hEvent = completion.event;
+                    DWORD got = 0;
+                    if (ReadFile(direct, dst, alg, &got, &ov) || GetLastError() == ERROR_IO_PENDING)
+                        copied = GetOverlappedResult(direct, &ov, &got, TRUE) && got == alg;
+                    if (!copied && use_direct.exchange(false))
+                        fprintf(stderr, "[ple] unbuffered read failed, switching to mapped blocks\n");
+                }
+                if (!copied && want) memcpy(dst, mapped.map_base + off, want);
+                if (want < alg) memset(dst + want, 0, alg - want);
+#else
                 int rfd = (want < alg) ? fd_buf : fd;  // partial tail block: buffered fd (O_DIRECT length must be block-aligned)
 #ifdef TARNIK_RUST_HOST
                 const int status = tarnik_pread_exact(rfd, off, dst, want);
@@ -496,6 +631,7 @@ struct PleDirect {
                         std::string("pread failed at block ") + std::to_string((*my)[i]) + ": " + strerror(status);
                     next_idx.store(my->size());
                 }
+#endif
             }
             {
                 std::lock_guard<std::mutex> lk(mu);  // predicate under mu: no lost wakeup
@@ -506,7 +642,7 @@ struct PleDirect {
     }
 
     bool set_row_cache(size_t cap_rows, std::string& err) {
-        if (cap_rows > PLE_DIRECT_CACHE_MAX || (cap_rows && (fd < 0 || rows_total > UINT32_MAX))) {
+        if (cap_rows > PLE_DIRECT_CACHE_MAX || (cap_rows && (workers.empty() || rows_total > UINT32_MAX))) {
             err = "unsupported PLE row cache capacity or table";
             return false;
         }
@@ -599,9 +735,15 @@ struct PleDirect {
         if (!blocks_v.empty()) {
             // 2. ensure arena
             if (arena_blocks < blocks_v.size()) {
-                free(arena);
                 arena_blocks = blocks_v.size();
+#ifdef _WIN32
+                _aligned_free(arena);
+                arena = static_cast<uint8_t*>(_aligned_malloc(arena_blocks * (size_t)alg, alg));
+                if (!arena) {
+#else
+                free(arena);
                 if (posix_memalign((void**)&arena, alg, arena_blocks * (size_t)alg) != 0) {
+#endif
                     arena = nullptr; arena_blocks = 0;
                     err = "failed to allocate direct-I/O arena";
                     return false;
@@ -695,84 +837,7 @@ struct PleDirect {
 
 
 #elif defined(_WIN32)
-
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-
-// Windows unpinned NVMe-mmap reader for `--ple-io direct`:
-// Maps the PLE GGUF read-only via CreateFileMappingA / MapViewOfFile WITHOUT cudaHostRegister,
-// keeping pinned host RAM usage at 0 GiB (avoids WDDM GART / pinned-RAM OOM on 32 GiB Windows hosts
-// while leveraging the OS standby file cache for hot rows).
-struct PleDirect {
-    int            fd         = -1;
-    uint32_t       alg        = 4096;
-    uint64_t       rows_total = 0;
-    uint32_t       row_bytes  = 0;
-    HANDLE         h_file     = INVALID_HANDLE_VALUE;
-    HANDLE         h_map      = nullptr;
-    const uint8_t* map_base   = nullptr;
-    const uint8_t* tbl_base   = nullptr;
-    PleReadStats*  stats      = nullptr;
-
-    ~PleDirect() { close(); }
-
-    bool open(const std::string& p, const PleGgufInfo& info, std::string& err) {
-        close();
-        h_file = CreateFileA(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-        if (h_file == INVALID_HANDLE_VALUE) {
-            err = "CreateFileA failed for PLE file: " + p;
-            return false;
-        }
-        h_map = CreateFileMappingA(h_file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!h_map) {
-            close();
-            err = "CreateFileMappingA failed for PLE file: " + p;
-            return false;
-        }
-        map_base = reinterpret_cast<const uint8_t*>(MapViewOfFile(h_map, FILE_MAP_READ, 0, 0, 0));
-        if (!map_base) {
-            close();
-            err = "MapViewOfFile failed for PLE file: " + p;
-            return false;
-        }
-        rows_total = info.rows;
-        row_bytes  = info.row_bytes;
-        tbl_base   = map_base + info.data_off;
-        return true;
-    }
-
-    bool set_row_cache(size_t, std::string&) { return true; }
-    size_t row_cache_rows() const { return 0; }
-
-    void close() {
-        if (map_base) { UnmapViewOfFile(map_base); map_base = nullptr; tbl_base = nullptr; }
-        if (h_map)    { CloseHandle(h_map); h_map = nullptr; }
-        if (h_file != INVALID_HANDLE_VALUE) { CloseHandle(h_file); h_file = INVALID_HANDLE_VALUE; }
-    }
-
-    bool read_rows(const int64_t* rows, size_t n, uint8_t* dst, std::string& err, bool count_stats = true) {
-        if (!tbl_base) { err = "PLE mmap not open"; return false; }
-        for (size_t i = 0; i < n; ++i) {
-            const int64_t r = rows[i];
-            if (r < 0 || (uint64_t)r >= rows_total) {
-                err = "PLE row out of bounds";
-                return false;
-            }
-            memcpy(dst + i * row_bytes, tbl_base + (size_t)r * row_bytes, row_bytes);
-        }
-        if (count_stats && stats) {
-            stats->rows += n;
-            stats->bytes += n * row_bytes;
-        }
-        return true;
-    }
-};
+using PleDirect = WinPleMapping;
 
 #else  // !__linux__ && !_WIN32
 

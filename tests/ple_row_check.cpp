@@ -9,6 +9,11 @@
 //   4. O_DIRECT reader vs buffered pread: byte-identical rows incl. block-boundary rows
 //
 // Build+run via tests/run_ple_row_check.sh (writes fixtures with the Python tool first).
+// Tarnik modification: exercise the optional Windows reader and its mapping fallback.
+#ifdef _WIN32
+#define fseeko _fseeki64
+#define ftello _ftelli64
+#endif
 #include "csrc/ple_table_iq.hpp"
 
 #include <algorithm>
@@ -308,8 +313,8 @@ int main(int argc, char** argv) {
         }
         fclose(rf);
 
-#if defined(__linux__)
-        // O_DIRECT rows byte-identical to buffered pread (rows 0,1,2,tail + block-boundary rows)
+#if defined(__linux__) || (defined(_WIN32) && defined(TARNIK_WIN_DIRECT))
+        // Direct reads must match buffered reads at block boundaries and EOF.
         PleDirect pd;
         std::string err;
         if (!pd.open(fx(dir, g.gguf), info, err)) {
@@ -352,6 +357,13 @@ int main(int argc, char** argv) {
                 const bool identical = staged == ref;
                 check(identical, std::string("direct-vs-buffered row bytes ") + fmts[fi]);
                 if (identical) direct_ref = staged;
+#ifdef _WIN32
+                check(pd.use_direct, "Windows unbuffered reads fell back to mapping");
+                pd.use_direct = false;
+                std::fill(staged.begin(), staged.end(), 0);
+                check(pd.read_rows(probe.data(), probe.size(), staged.data(), err) && staged == ref,
+                      std::string("mapped fallback row bytes ") + fmts[fi]);
+#endif
                 if (g.fmt == PLE_FMT_BF16) {
                     // Alternate >256 distinct blocks with single-row reads on the same pool.
                     for (int pass = 0; pass < 12; ++pass) {

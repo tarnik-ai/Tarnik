@@ -109,10 +109,18 @@ pub struct Args {
     pub expert_profile: Option<PathBuf>,
     #[arg(long, visible_alias = "ctx-size", value_parser = context_size)]
     pub max_seq: Option<u32>,
-    #[arg(long,value_parser=["bf16","fp8","int8","int4"])]
+    #[arg(long,value_parser=["bf16","fp8","int8","int4","k8v4"])]
     pub kv: Option<String>,
     #[arg(long)]
     pub kv_resident: Option<u32>,
+    /// Register host KV pages as requests grow (Linux CUDA IQ streaming only).
+    #[arg(long, conflicts_with = "engine_cmd")]
+    pub kv_grow: bool,
+    /// Experimental host snapshots for interleaved text conversations (CUDA IQ only).
+    #[arg(long, value_parser=clap::value_parser!(u32).range(..=32), conflicts_with="engine_cmd")]
+    pub kv_swap_slots: Option<u32>,
+    #[arg(long, value_parser=clap::value_parser!(u32).range(1..=2147483647))]
+    pub kv_swap_mb: Option<u32>,
     #[arg(long,value_parser=["4096","8192"])]
     pub pf_chunk: Option<String>,
     #[arg(long,value_parser=clap::value_parser!(u32).range(..=2147483391))]
@@ -211,8 +219,21 @@ impl Launch {
         Ok(())
     }
 
+    pub fn kv(&self) -> Option<&str> {
+        param(&self.argv, "--kv")
+    }
+
     pub fn preview(&self, custom: bool) -> Value {
-        json!({"backend": if custom {"custom"} else {&self.track}, "tokenizer": self.tokenizer,
+        let field = |name| {
+            if custom {
+                None
+            } else {
+                param(&self.argv, name)
+            }
+        };
+        json!({"schema_version":1,"backend": if custom {"custom"} else {&self.track}, "tokenizer": self.tokenizer,
+            "model":field("--model"), "ple":field("--ple-gguf").or_else(|| field("--ple-dir")),
+            "draft":field("--dflash"), "kv":field("--kv"),
             "max_seq": self.max_seq, "sampling": self.sampling, "prefix_cache_slots": self.slots,
             "argv": (!custom).then_some(&self.argv)})
     }
@@ -408,6 +429,10 @@ impl Args {
     }
 
     fn resolve_for(&self, gpu: Device) -> Result<Launch, String> {
+        // The slot count and budget can come from different configuration layers.
+        if self.kv_swap_mb.is_some() && self.kv_swap_slots.is_none() {
+            return Err("--kv-swap-mb requires --kv-swap-slots".into());
+        }
         let root = self.engine_dir.canonicalize().map_err(|e| e.to_string())?;
         let nv = exe(&root, "qwen4_fast");
         let iq = exe(&root, "qwen4_fast_iq");
@@ -583,11 +608,14 @@ impl Args {
             } else {
                 "int8"
             });
-            if (black && kv == "int8")
+            if ((black || metal) && kv == "k8v4")
+                || (black && kv == "int8")
                 || (!black && kv == "fp8")
-                || (self.kv_resident.unwrap_or_default() != 0 && kv != "int8")
             {
-                return Err(format!("unsupported KV settings for {track}"));
+                return Err(format!("unsupported --kv mode for {track}"));
+            }
+            if self.kv_resident.unwrap_or_default() != 0 && kv != "int8" {
+                return Err("--kv-resident requires --kv int8".into());
             }
             let seq = self.max_seq.unwrap_or(if black {
                 262144
@@ -763,6 +791,31 @@ impl Args {
             argv.extend(["--prefix-cache-slots".into(), n.to_string()]);
         }
         let (max_seq, slots) = worker_limits(&argv, custom)?;
+        if self.kv_grow {
+            if !cfg!(target_os = "linux")
+                || !matches!(track, "iq3_xxs" | "ud_iq4_xs")
+                || self.kv_resident.unwrap_or(0) == 0
+                || param(&argv, "--kv") != Some("int8")
+            {
+                return Err("--kv-grow requires Linux CUDA IQ, --kv int8 and explicit positive --kv-resident".into());
+            }
+            argv.push("--kv-grow".into());
+        }
+        if let Some(n) = self.kv_swap_slots.filter(|n| *n > 0) {
+            if !matches!(track, "iq3_xxs" | "ud_iq4_xs")
+                || slots == 0
+                || param(&argv, "--kv") != Some("int8")
+                || self.kv_resident.unwrap_or(u32::from(max_seq >= 65536)) != 0
+            {
+                return Err("--kv-swap-slots requires CUDA IQ prefix caching, --kv int8 and --kv-resident 0".into());
+            }
+            argv.extend([
+                "--kv-swap-slots".into(),
+                n.to_string(),
+                "--kv-swap-mb".into(),
+                self.kv_swap_mb.unwrap_or(1024).to_string(),
+            ]);
+        }
         Ok(Launch {
             vision: argv.iter().any(|arg| arg == "--mmproj"),
             argv,

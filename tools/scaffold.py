@@ -1137,6 +1137,8 @@ def start_or_reuse_daemon(
     api_key: str,
     *,
     rust_server: Optional[Path] = None,
+    max_seq: Optional[int] = None,
+    kv: Optional[str] = None,
 ) -> Tuple[int, Dict[str, Any], bool]:
     """
     Reuse an already-warm qwen4_fast server if present; otherwise spawn a detached daemon
@@ -1149,6 +1151,10 @@ def start_or_reuse_daemon(
     st, data = probe_qwen4_health(host, port, api_key=api_key)
     if st == "qwen4_fast":
         _check_daemon_identity(data, track, prec_flag, models_dir, host, port, api_key, server=server)
+        for name, value in (("max_seq", max_seq), ("kv", kv)):
+            if value is not None and value != data.get(name):
+                print(f"Warning: warm server {name}={data.get(name, 'unknown')}, requested {value}. "
+                      "Keeping the running server. Stop it explicitly to change settings.", file=sys.stderr)
         print(f"  ✓ Reusing warm qwen4_fast server on http://127.0.0.1:{port} ({data.get('backend', 'ready')})", flush=True)
         return port, data, False
 
@@ -1170,6 +1176,10 @@ def start_or_reuse_daemon(
     ])
     if prec_flag in ("--fp4", "--fp6"):
         serve_cmd.append(prec_flag)
+    if max_seq is not None:
+        serve_cmd.extend(["--max-seq", str(max_seq)])
+    if kv is not None:
+        serve_cmd.extend(["--kv", kv])
 
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     popen_kw: Dict[str, Any] = {
@@ -2583,6 +2593,9 @@ def main() -> None:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int)
     ap.add_argument("--harness", choices=sorted(ALL_HARNESSES), default="auto")
+    kv_modes = ("bf16", "fp8", "int8", "int4", "k8v4")
+    ap.add_argument("--max-seq", type=int)
+    ap.add_argument("--kv", choices=kv_modes)
     ap.add_argument("--rust", action="store_true", help="Use the local Rust daemon for this launch (default: Python)")
     ap.add_argument("--project", default="", help="Project folder name or path")
     ap.add_argument("--phone", "--lan", dest="phone", action="store_true", help="Expose on Tailscale/LAN with Bearer token + QR code")
@@ -2648,9 +2661,15 @@ def main() -> None:
 
     track = args.track if args.track != "auto" else prev.get("track", "auto")
     prec_flag = "--fp4" if args.fp4 else ("--fp6" if args.fp6 else prev.get("prec_flag", "--fp6"))
+    max_seq = args.max_seq if args.max_seq is not None else choices.get("max_seq", prev.get("max_seq"))
+    kv = args.kv or choices.get("kv", prev.get("kv"))
+    if max_seq is not None and (type(max_seq) is not int or not 17 <= max_seq <= 2147483647):
+        ap.error("--max-seq must be between 17 and 2147483647")
+    if kv is not None and kv not in kv_modes:
+        ap.error("unsupported --kv mode")
     project_dir = resolve_project_dir(project_raw, repo_root)
     if args.dry_run:
-        ctx_win = 262144 if track == "nvfp4" else (16384 if track == "metal" else 65536)
+        ctx_win = max_seq or (262144 if track == "nvfp4" else (16384 if track == "metal" else 65536))
         base_url = f"http://127.0.0.1:{args.port}/v1"
         created = scaffold_project_files(project_dir, harness, base_url, ctx_win, project_only=True)
         print(f"[dry-run] harness={harness} project={project_dir} ctx={ctx_win} created={created}")
@@ -2676,6 +2695,7 @@ def main() -> None:
     active_port, health_data, _ = start_or_reuse_daemon(
         serve_script=serve_script,
         rust_server=rust_server,
+        max_seq=max_seq, kv=kv,
         models_dir=str(models_dir),
         track=track,
         prec_flag=prec_flag,
@@ -2691,6 +2711,7 @@ def main() -> None:
         "models_dir": models_dir,
         "track": health_data["track"],
         "prec_flag": prec_flag,
+        "max_seq": max_seq, "kv": kv,
         "port": active_port,
         "phone": phone,
     })

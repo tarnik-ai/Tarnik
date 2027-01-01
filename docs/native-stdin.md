@@ -50,3 +50,12 @@ IQ and Metal default to `nospec` without `--dflash` and `both` with it. Explicit
 `both` compares `dflash2` to `nospec`. IQ and Metal also support `hybrid-both`, which compares `hybrid` to `nospec`. Blackwell supports `all`, which compares both speculative outputs to `nospec`. A mismatch or missing output for any prompt gives a nonzero exit status.
 
 All engines accept `--kv auto`, `bf16`, and `int4`. The 8-bit option is `int8` on IQ and Metal and `fp8` on Blackwell. Only CUDA IQ supports `--kv-resident`.
+
+## Experimental CUDA IQ settings
+
+* `--kv k8v4` stores INT8 keys and packed INT4 values. This lossy option can change generated text. Use non-streaming KV. Auto selection never chooses it.
+* `--kv int8 --kv-resident 0 --prefix-cache-slots 4 --kv-swap-slots 2 --kv-swap-mb 512` keeps up to two inactive text checkpoints in host RAM. The snapshot budget covers payloads and token IDs, in addition to the live prefix cache. Default is off, with a 1024 MiB budget when enabled. Up to 32 slots are accepted. Oversized snapshots are skipped. The worker processes one request at a time. Cancellation drops stored snapshots. Avoid this option when retaining prior prompts in RAM is inappropriate.
+* Linux `--serve-stdin --kv int8 --kv-resident 16384 --kv-grow` reserves addresses for the entire context and pins host KV in 4096-token increments up to the padded context size. The request limit and speculative scratch space count toward growth. Memory stays pinned until worker exit. This option requires identical host and mapped device addresses. It cannot be combined with swap.
+* `QWEN4_CPU_PCORES=1` requests performance-core placement for the hybrid CPU pool on supported Linux and Windows systems. An explicit positive `QWEN4_CPU_THREADS` takes precedence.
+
+Rebuild the worker before using these options. See the [acceptance notes](../upstream-assets-research-report.md) for platform and quality limits.

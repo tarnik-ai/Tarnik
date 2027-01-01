@@ -115,6 +115,7 @@ fn csv(line: &mut String, ids: &[u32]) {
 pub struct WorkerInfo {
     pub version: String,
     pub gpu_uuid: Option<String>,
+    pub live: std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, usize)>>>,
     pub fields: Value,
 }
 
@@ -145,7 +146,7 @@ impl WorkerInfo {
     fn iq(record: &str) -> Option<Self> {
         let pattern = regex::Regex::new(concat!(
             r"^(rust|cpp) ([a-f0-9]{40}|-) (true|false|-) (IQ3_XXS|IQ4_XS|-) ",
-            r"(bf16|int8|int4) ([0-9]{1,9}) ([1-9][0-9]{0,8}) ([0-9]{1,2}) ",
+            r"(bf16|int8|int4|k8v4) ([0-9]{1,9}) ([1-9][0-9]{0,8}) ([0-9]{1,2}) ",
             r"(off|cpu|cuda) ([01]) ([0-9]{1,2}\.[0-9]) ([0-9a-f]{32})$"
         ))
         .unwrap();
@@ -645,6 +646,7 @@ impl Worker {
             let result = self
                 .receive(&mut process, request.max_new, resume, cancel, &mut on_token)
                 .await;
+            *self.info.borrow().live.lock().unwrap() = None;
             if result.is_err() {
                 self.previous.clear();
             }
@@ -761,10 +763,15 @@ impl Worker {
                         return Err(bad());
                     }
                     let accepted = ids.len().min(max_new - count);
+                    let received = std::time::Instant::now();
                     for (index, id) in ids.into_iter().enumerate() {
                         let drew = resume && mask.as_bytes()[index] == b'1';
                         let keep = if count < max_new {
                             count += 1;
+                            if index + 1 == accepted {
+                                let info = self.info.borrow();
+                                info.live.lock().unwrap().get_or_insert((received, 0)).1 = count;
+                            }
                             tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => false,

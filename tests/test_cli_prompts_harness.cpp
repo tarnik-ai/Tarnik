@@ -22,6 +22,8 @@ static bool parse_ok(const std::string& s, std::vector<int64_t> want) {
 static void check_generation() {
     using q4_cli::Backend;
     int kv = -2;
+    CHECK(q4_cli::parse_kv("k8v4", Backend::IQ, kv, true) && kv == 3, "CUDA IQ mixed KV");
+    CHECK(!q4_cli::parse_kv("k8v4", Backend::IQ, kv), "no Metal mixed KV");
     for (auto backend : {Backend::IQ, Backend::Blackwell}) {
         CHECK(q4_cli::parse_kv("auto", backend, kv) && kv == -1, "auto KV");
         CHECK(q4_cli::parse_kv("bf16", backend, kv) && kv == 0, "BF16 KV");

@@ -1,4 +1,4 @@
-//! QSA cache planning for the IQ and NVFP4 engines. Sizes are per K or V per layer.
+//! QSA cache planning for the IQ and NVFP4 engines. Sizes are per K per layer. K8V4 halves the V data allocation.
 
 const IQ: u32 = 0;
 const NVFP4: u32 = 1;
@@ -35,7 +35,8 @@ pub extern "C" fn tarnik_kv_plan(
     };
     if !matches!(backend, IQ | NVFP4)
         || max_seq <= 0
-        || !(-1..=2).contains(&requested_mode)
+        || !(-1..=3).contains(&requested_mode)
+        || (requested_mode == 3 && backend != IQ)
         // The original NVFP4 indexer computes (max_seq + 4 - 1) / 4 as int.
         || (backend == NVFP4 && (resident != -1 || max_seq.checked_add(4).is_none()))
     {
@@ -75,7 +76,7 @@ pub extern "C" fn tarnik_kv_plan(
     let (data, scales) = match mode {
         0 => (1024, 0),                    // BF16
         1 if backend == NVFP4 => (512, 8), // FP8, two float scales
-        1 => (512, 32),                    // INT8, sixteen half scales
+        1 | 3 => (512, 32),                // INT8 keys, sixteen half scales
         _ => (256, 32),                    // INT4
     };
     // tokens <= 2^31. Products fit u64, but the allocator accepts size_t.
@@ -142,6 +143,18 @@ mod tests {
 
     #[test]
     fn rejects_invalid_or_incompatible_requests() {
+        let plan = tarnik_kv_plan(IQ, 65536, 3, -1, 0);
+        assert_eq!(
+            (
+                plan.status,
+                plan.resident_tokens,
+                plan.data_bytes,
+                plan.scale_bytes
+            ),
+            (0, 0, 65536 * 512, 65536 * 32)
+        );
+        assert_eq!(tarnik_kv_plan(IQ, 4, 3, 4, 0).status, REQUIRES_INT8);
+        assert_eq!(tarnik_kv_plan(NVFP4, 4, 3, -1, 0).status, INVALID);
         assert_eq!(tarnik_kv_plan(IQ, 4, 1, 3, 0).status, INVALID_RESIDENT);
         assert_eq!(tarnik_kv_plan(IQ, 4, -1, 4, 0).status, REQUIRES_INT8);
         assert_eq!(tarnik_kv_plan(NVFP4, 4, 1, 0, 0).status, INVALID);

@@ -250,12 +250,13 @@ impl Decoder<'_> {
         };
         let mode = if self.opts.stream { "stream" } else { "sync" };
         line(format_args!(
-            "[gen] {api}{mode} prompt={} comp={} {} finish={} tools={tools} text_chars={text} \
+            "[gen] {api}{mode} prompt={} comp={} {} finish={} stop_reason={} engine_done=1 tools={tools} text_chars={text} \
              tool_calls={calls} tool_parse_failed={} tc_text_no_tools={} tc_undeclared_fn={} id={id}",
             report.prompt,
             report.completion,
             report.rates(),
             report.finish_reason,
+            report.stop_reason,
             self.malformed.0,
             self.literal,
             self.undeclared.0
@@ -398,6 +399,14 @@ async fn send(tx: Option<&Sender>, bytes: Vec<u8>) -> bool {
         tokio::time::timeout(Duration::from_secs(30), tx.send(bytes)).await,
         Ok(Ok(()))
     )
+}
+
+// DONE was received. A failed final enqueue changes delivery status, not engine accounting.
+async fn send_final(tx: Option<&Sender>, bytes: Vec<u8>, report: &mut Report) {
+    if !send(tx, bytes).await {
+        report.finish_reason = "cancelled";
+        report.stop_reason = "client_disconnect";
+    }
 }
 
 pub struct Runtime<'a> {
@@ -598,10 +607,8 @@ impl Runtime<'_> {
             };
         }
         let result = decoder.reply.finish(&mut report);
+        send_final(tx, decoder.reply.take(), &mut report).await;
         decoder.log(&report);
-        if !send(tx, decoder.reply.take()).await {
-            return Err(EngineError::Cancelled);
-        }
         Ok((result, report))
     }
 }
@@ -609,6 +616,28 @@ impl Runtime<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn failed_final_write_preserves_engine_stats() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let mut report = Report {
+            response_id: "resp_test".into(),
+            completion: 1,
+            details: json!({"prompt_ms":12}),
+            ..Default::default()
+        };
+        send_final(Some(&tx), vec![1], &mut report).await;
+        assert_eq!(
+            (report.finish_reason, report.stop_reason),
+            ("cancelled", "client_disconnect")
+        );
+        assert_eq!(
+            (report.response_id.as_str(), report.completion),
+            ("resp_test", 1)
+        );
+        assert_eq!(report.details["prompt_ms"], 12);
+    }
 
     #[test]
     fn split_stop_does_not_leak() {

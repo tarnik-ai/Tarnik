@@ -227,7 +227,7 @@ def _decode_image_to_768_rgb(b64str: str):
 
 _VISION_TYPES = ("image_url", "video", "video_url", "input_image", "image")
 _MEDIA_TYPES = _VISION_TYPES + ("input_video", "audio", "audio_url", "input_audio", "file", "input_file", "document")
-_MEDIA_ERROR = {"type": "invalid_request_error", "message": "media input is supported only on /v1/chat/completions"}
+_MEDIA_ERROR = {"type": "invalid_request_error", "message": "unsupported media type or location"}
 
 
 def _has_media(obj: Any) -> bool:
@@ -239,6 +239,21 @@ def _has_media(obj: Any) -> bool:
     if obj.get("type") in _MEDIA_TYPES or _has_media(obj.get("content")):
         return True
     return obj.get("type") == "function_call_output" and _has_media(obj.get("output"))
+
+
+def _invalid_images(items, kind):
+    for item in items:
+        if not _has_media(item):
+            continue
+        parts = item.get("content") if isinstance(item, dict) else None
+        if (not isinstance(parts, list) or item.get("role", "user") != "user"
+                or item.get("type", "message") != "message"):
+            return True
+        for part in parts:
+            if _has_media(part) and (not isinstance(part, dict) or part.get("type") != kind
+                                     or _has_media(part.get("content"))):
+                return True
+    return False
 
 
 def _walk_media_parts(obj, out=None):
@@ -431,7 +446,7 @@ def _iq_worker_info(record: str) -> Tuple[Optional[str], Dict[str, Any]]:
     # Accept only the versioned native record, never arbitrary worker keys or paths.
     match = re.fullmatch(
         r"(rust|cpp) ([a-f0-9]{40}|-) (true|false|-) (IQ3_XXS|IQ4_XS|-) "
-        r"(bf16|int8|int4) ([0-9]{1,9}) ([1-9][0-9]{0,8}) ([0-9]{1,2}) "
+        r"(bf16|int8|int4|k8v4) ([0-9]{1,9}) ([1-9][0-9]{0,8}) ([0-9]{1,2}) "
         r"(off|cpu|cuda) ([01]) ([0-9]{1,2}\.[0-9]) ([0-9a-f]{32})", record)
     if not match or int(match[8]) > 32:
         return None, {}
@@ -623,6 +638,8 @@ def validate_iq_model(iq_model: Any, track: str) -> Path:
 
 def _validate_kv(kv: Optional[str], backend: str) -> None:
     allowed = ("bf16", "fp8", "int4") if backend == "nvfp4" else ("bf16", "int8", "int4")
+    if backend in ("iq3_xxs", "ud_iq4_xs"):
+        allowed += ("k8v4",)
     if kv is not None and kv not in allowed:
         raise ValueError(f"--kv {kv} is unsupported on {backend}; use {', '.join(allowed)}")
 
@@ -1243,7 +1260,10 @@ def anthropic_to_openai(body: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Opt
         else:
             for tr in tool_results:
                 oa_msgs.append(tr)
-            if text_parts:
+            if _has_media(content):
+                oa_msgs.append({"role": role, "content": [p for p in content if isinstance(p, dict)
+                                                           and p.get("type") != "tool_result"]})
+            elif text_parts:
                 oa_msgs.append({"role": role, "content": "\n".join(text_parts)})
             elif not tool_results:
                 oa_msgs.append({"role": role, "content": ""})
@@ -1738,6 +1758,12 @@ class EngineWorker:
                         continue
                 return stats
 
+            self.live_decode = None
+
+            def received(n):
+                start, count = self.live_decode or (time.monotonic(), 0)
+                self.live_decode = start, min(max_new, count + n)
+
             try:
                 for line in _engine_lines(self.proc, check_disconnect if peer_closed else None):
                     if not line:
@@ -1760,11 +1786,13 @@ class EngineWorker:
                         ids = [int(x) for x in csv.split(",")]
                         if rng_offset is None or len(mask) != len(ids) or set(mask) - {"0", "1"}:
                             raise RuntimeError("Invalid engine RNG draw mask")
+                        received(len(ids))
                         yield ("sampled_tokens", (ids, mask))
                     elif s.startswith("T "):
                         if rng_offset is not None:
                             raise RuntimeError("Missing engine RNG draw mask")
                         ids = [int(x) for x in s[2:].split(",") if x]
+                        received(len(ids))
                         yield ("tokens", ids)
                     elif s.startswith("DONE "):
                         finished = True
@@ -1782,6 +1810,7 @@ class EngineWorker:
                         self._last_prompt_arr = None
                         raise ValueError(err_msg)
             finally:
+                self.live_decode = None
                 # Generator close must drain through the current terminal line under self.lock.
                 if not finished and self.proc is not None and self.proc.stdout is not None:
                     self._last_prompt_arr = None
@@ -2285,6 +2314,13 @@ class ServerContext:
                 "last_stop_reason": self.last_stop_reason,
                 "last_response_id": self.last_response_id,
             }
+            live = getattr(self.worker, "live_decode", None)
+            if isinstance(live, tuple):
+                start, count = live
+                snap["live_tokens"] = count
+                seconds = time.monotonic() - start
+                if count > 1 and seconds >= 0.05:
+                    snap["live_decode_tps"] = (count - 1) / seconds
             for key in ("last_prefill_tps", "last_decode_tps", "last_avg_accept"):
                 value = getattr(self, key)
                 if value is not None:
@@ -3172,6 +3208,140 @@ def make_handler(ctx: ServerContext):
                     kw["answer_temperature"] = ctx.extract_sampling({}, starts_in_think=False)[0]
         return kw
 
+    def _prepare_prompt(self, messages, tools, body, *, anthropic=False):
+        def reject(error):
+            if anthropic:
+                error["type"] = "error"
+            self._send_json(400, error)
+
+        # strip media from history: only the LAST user message keeps its media.
+        # Re-sending a video in every request re-uploads/re-decodes/re-encodes
+        # it (tens of seconds per turn) and buries the new image under thousands
+        # of stale vision pads (the model then confabulates "no image").
+        last_user = -1
+        if isinstance(messages, list) and messages:
+            for i, m in enumerate(messages):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    last_user = i
+            for i, m in enumerate(messages):
+                if i == last_user or not isinstance(m, dict):
+                    continue
+                c = m.get("content")
+                if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _MEDIA_TYPES for p in c):
+                    m["content"] = [
+                        p if not (isinstance(p, dict) and p.get("type") in _MEDIA_TYPES)
+                        else {"type": "text", "text": "[media omitted from history]"}
+                        for p in c
+                    ]
+
+        # media in content order (images and videos interleaved). The template
+        # renders one <|image_pad|> per image part; video parts are replaced by
+        # dummy image parts so their pads anchor at the original content position.
+        media = _walk_media_parts(messages)
+        if last_user >= 0:
+            content = messages[last_user].get("content")
+            if isinstance(content, list) and len(media) != sum(
+                isinstance(part, dict) and part.get("type") in _MEDIA_TYPES for part in content
+            ):
+                reject({"error": {"message": "Use base64 media data URLs", "type": "invalid_request_error"}})
+                return
+        if media and not getattr(ctx, "vision_enabled", False):
+            reject({"error": {"message": "Media input requires --mmproj", "type": "invalid_request_error"}})
+            return
+        enc_messages = _replace_video_parts(messages) if any(k == "vid" for k, _ in media) else messages
+        try:
+            prompt_ids, starts_in_think = ctx.encode_chat(enc_messages, tools, body)
+        except Exception as e:
+            reject({"error": {"message": f"Chat template encoding failed: {e}", "type": "invalid_request_error"}})
+            return
+
+        lines = []
+        if media:
+            pad_id = ctx.image_pad_id()
+            import base64 as _b64
+            queue = []
+            for kind, payload in media:
+                if kind == "img":
+                    try:
+                        d = _decode_image_to_768_rgb(payload)
+                    except (ValueError, OSError, TypeError):
+                        reject({"error": {"message": "Invalid image data", "type": "invalid_request_error"}})
+                        return
+                    if d is None:
+                        reject({"error": {"message": "image input requires Pillow on the server (pip install pillow)", "type": "invalid_request_error"}})
+                        return
+                    queue.append(("img", d))
+                else:
+                    try:
+                        dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
+                    except (ValueError, OSError, TypeError, subprocess.TimeoutExpired):
+                        dec = None
+                    if dec is None:
+                        reject({"error": {"message": "video decode failed (ffmpeg required)", "type": "invalid_request_error"}})
+                        return
+                    vw, vh, frames, fps_eff = dec
+                    groups = []
+                    step = 2.0 / fps_eff  # seconds per sampled frame
+                    fi = 0
+                    gj = 0
+                    while fi < len(frames):
+                        f0 = frames[fi]
+                        f1 = frames[fi + 1] if fi + 1 < len(frames) else f0
+                        groups.append((vw, vh, f0, f1, gj * step + step / 2))
+                        gj += 1
+                        fi += 2
+                    queue.append(("vid", groups))
+            # expand each single-pad run in place, in content order
+            out = []
+            qi = 0
+            # After each grid RoPE advances by the longest side, KV by every cell.
+            rope_offset = 0
+            i = 0
+            n_ids = len(prompt_ids)
+            while i < n_ids:
+                if prompt_ids[i] == pad_id:
+                    j = i
+                    while j < n_ids and prompt_ids[j] == pad_id:
+                        j += 1
+                    if qi >= len(queue):
+                        reject({"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
+                        return
+                    kind, payload = queue[qi]
+                    qi += 1
+                    if kind == "img":
+                        w, h, b = payload
+                        cells = (w // 32) * (h // 32)
+                        p0 = len(out) + rope_offset
+                        rope_offset += max(w, h) // 32 - cells
+                        out.extend([pad_id] * cells)
+                        lines.append(f"IMG {w} {h} {pad_id} {w // 32} {h // 32} {p0} {b}\n")
+                    else:
+                        for (vw, vh, f0, f1, mid) in payload:
+                            ts_tok = ctx.tokenizer.encode(f"<{mid:.1f} seconds>", add_special_tokens=False)
+                            cells = (vw // 32) * (vh // 32)
+                            p0 = len(out) + rope_offset + len(ts_tok)
+                            rope_offset += max(vw, vh) // 32 - cells
+                            out.extend(ts_tok)
+                            out.extend([pad_id] * cells)
+                            lines.append(f"IMG2 {vw} {vh} {pad_id} {vw // 32} {vh // 32} {p0} "
+                                         f"{_b64.b64encode(f0).decode()} {_b64.b64encode(f1).decode()}\n")
+                    i = j
+                    continue
+                out.append(prompt_ids[i])
+                i += 1
+            if qi != len(queue):
+                reject({"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
+                return
+            prompt_ids = out
+            import sys as _sys
+            try:
+                print(f"[media] queue={[(k, (len(p) if k == 'vid' else 1)) for k, p in queue]} "
+                      f"runs_expanded={qi} lines={len(lines)} ids={len(prompt_ids)}",
+                      file=_sys.stderr, flush=True)
+            except Exception:
+                pass  # logging must never break the request path
+        return prompt_ids, starts_in_think, lines
+
     class OpenAIHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         disable_nagle_algorithm = True  # avoid up to 40 ms TCP Delayed-ACK stall on streaming SSE chunks
@@ -3436,6 +3606,7 @@ def make_handler(ctx: ServerContext):
                         payload.update({
                             "model": ctx.model_id,
                             "max_seq": ctx.max_seq,
+                            "kv": getattr(ctx, "kv", None),
                             "track": ctx.track,
                             "backend": ctx.backend_desc,
                             "models_dir": getattr(ctx, "models_dir", None),
@@ -3612,132 +3783,10 @@ def make_handler(ctx: ServerContext):
             elif isinstance(raw_stops, list):
                 stop_strings = [s for s in raw_stops if isinstance(s, str) and s]
 
-            # strip media from history: only the LAST user message keeps its media.
-            # Re-sending a video in every request re-uploads/re-decodes/re-encodes
-            # it (tens of seconds per turn) and buries the new image under thousands
-            # of stale vision pads (the model then confabulates "no image").
-            last_user = -1
-            if isinstance(messages, list) and messages:
-                for i, m in enumerate(messages):
-                    if isinstance(m, dict) and m.get("role") == "user":
-                        last_user = i
-                for i, m in enumerate(messages):
-                    if i == last_user or not isinstance(m, dict):
-                        continue
-                    c = m.get("content")
-                    if isinstance(c, list) and any(isinstance(p, dict) and p.get("type") in _MEDIA_TYPES for p in c):
-                        m["content"] = [
-                            p if not (isinstance(p, dict) and p.get("type") in _MEDIA_TYPES)
-                            else {"type": "text", "text": "[media omitted from history]"}
-                            for p in c
-                        ]
-
-            # media in content order (images and videos interleaved). The template
-            # renders one <|image_pad|> per image part; video parts are replaced by
-            # dummy image parts so their pads anchor at the original content position.
-            media = _walk_media_parts(messages)
-            if last_user >= 0:
-                content = messages[last_user].get("content")
-                if isinstance(content, list) and len(media) != sum(
-                    isinstance(part, dict) and part.get("type") in _MEDIA_TYPES for part in content
-                ):
-                    self._send_json(400, {"error": {"message": "Use base64 media data URLs", "type": "invalid_request_error"}})
-                    return
-            if media and not getattr(ctx, "vision_enabled", False):
-                self._send_json(400, {"error": {"message": "Media input requires --mmproj", "type": "invalid_request_error"}})
+            prepared = _prepare_prompt(self, messages, tools, body)
+            if prepared is None:
                 return
-            enc_messages = _replace_video_parts(messages) if any(k == "vid" for k, _ in media) else messages
-            try:
-                prompt_ids, starts_in_think = ctx.encode_chat(enc_messages, tools, body)
-            except Exception as e:
-                self._send_json(400, {"error": {"message": f"Chat template encoding failed: {e}", "type": "invalid_request_error"}})
-                return
-
-            lines = []
-            if media:
-                pad_id = ctx.image_pad_id()
-                import base64 as _b64
-                queue = []
-                for kind, payload in media:
-                    if kind == "img":
-                        try:
-                            d = _decode_image_to_768_rgb(payload)
-                        except (ValueError, OSError, TypeError):
-                            self._send_json(400, {"error": {"message": "Invalid image data", "type": "invalid_request_error"}})
-                            return
-                        if d is None:
-                            self._send_json(400, {"error": {"message": "image input requires Pillow on the server (pip install pillow)", "type": "invalid_request_error"}})
-                            return
-                        queue.append(("img", d))
-                    else:
-                        try:
-                            dec = _decode_video_frames(payload, VISION_VIDEO_MAX_PIXELS, VISION_VIDEO_MAX_FRAMES)
-                        except (ValueError, OSError, TypeError, subprocess.TimeoutExpired):
-                            dec = None
-                        if dec is None:
-                            self._send_json(400, {"error": {"message": "video decode failed (ffmpeg required)", "type": "invalid_request_error"}})
-                            return
-                        vw, vh, frames, fps_eff = dec
-                        groups = []
-                        step = 2.0 / fps_eff  # seconds per sampled frame
-                        fi = 0
-                        gj = 0
-                        while fi < len(frames):
-                            f0 = frames[fi]
-                            f1 = frames[fi + 1] if fi + 1 < len(frames) else f0
-                            groups.append((vw, vh, f0, f1, gj * step + step / 2))
-                            gj += 1
-                            fi += 2
-                        queue.append(("vid", groups))
-                # expand each single-pad run in place, in content order
-                out = []
-                qi = 0
-                # After each grid RoPE advances by the longest side, KV by every cell.
-                rope_offset = 0
-                i = 0
-                n_ids = len(prompt_ids)
-                while i < n_ids:
-                    if prompt_ids[i] == pad_id:
-                        j = i
-                        while j < n_ids and prompt_ids[j] == pad_id:
-                            j += 1
-                        if qi >= len(queue):
-                            self._send_json(400, {"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
-                            return
-                        kind, payload = queue[qi]
-                        qi += 1
-                        if kind == "img":
-                            w, h, b = payload
-                            cells = (w // 32) * (h // 32)
-                            p0 = len(out) + rope_offset
-                            rope_offset += max(w, h) // 32 - cells
-                            out.extend([pad_id] * cells)
-                            lines.append(f"IMG {w} {h} {pad_id} {w // 32} {h // 32} {p0} {b}\n")
-                        else:
-                            for (vw, vh, f0, f1, mid) in payload:
-                                ts_tok = ctx.tokenizer.encode(f"<{mid:.1f} seconds>", add_special_tokens=False)
-                                cells = (vw // 32) * (vh // 32)
-                                p0 = len(out) + rope_offset + len(ts_tok)
-                                rope_offset += max(vw, vh) // 32 - cells
-                                out.extend(ts_tok)
-                                out.extend([pad_id] * cells)
-                                lines.append(f"IMG2 {vw} {vh} {pad_id} {vw // 32} {vh // 32} {p0} "
-                                             f"{_b64.b64encode(f0).decode()} {_b64.b64encode(f1).decode()}\n")
-                        i = j
-                        continue
-                    out.append(prompt_ids[i])
-                    i += 1
-                if qi != len(queue):
-                    self._send_json(400, {"error": {"message": "media/pad run count mismatch after template encoding", "type": "invalid_request_error"}})
-                    return
-                prompt_ids = out
-                import sys as _sys
-                try:
-                    print(f"[media] queue={[(k, (len(p) if k == 'vid' else 1)) for k, p in queue]} "
-                          f"runs_expanded={qi} lines={len(lines)} ids={len(prompt_ids)}",
-                          file=_sys.stderr, flush=True)
-                except Exception:
-                    pass  # logging must never break the request path
+            prompt_ids, starts_in_think, lines = prepared
             # (lines are passed per-request to stream_tokens; no shared state)
 
             req_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
@@ -3827,12 +3876,17 @@ def make_handler(ctx: ServerContext):
 
         def _handle_anthropic_count_tokens(self, body: Dict[str, Any]) -> None:
             """Native Anthropic POST /v1/messages/count_tokens for Claude Code."""
-            if _has_media(body.get("messages")) or _has_media(body.get("system")):
+            if _invalid_images(body.get("messages") or [], "image") or _has_media(body.get("system")):
                 self._send_json(400, {"type": "error", "error": _MEDIA_ERROR})
                 return
             oa_msgs, oa_tools, fake_oa_body = anthropic_to_openai(body)
             if not oa_msgs:
                 self._send_json(200, {"input_tokens": 0})
+                return
+            if _has_media(oa_msgs):
+                prepared = _prepare_prompt(self, oa_msgs, oa_tools, fake_oa_body, anthropic=True)
+                if prepared is not None:
+                    self._send_json(200, {"input_tokens": len(prepared[0])})
                 return
             try:
                 ids, _ = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
@@ -3843,7 +3897,7 @@ def make_handler(ctx: ServerContext):
 
         def _handle_anthropic_messages(self, body: Dict[str, Any]) -> None:
             """Native Anthropic /v1/messages endpoint for official Claude Code (`claude`)."""
-            if _has_media(body.get("messages")) or _has_media(body.get("system")):
+            if _invalid_images(body.get("messages") or [], "image") or _has_media(body.get("system")):
                 self._send_json(400, {"type": "error", "error": _MEDIA_ERROR})
                 return
             stop_seqs = body.get("stop_sequences", [])
@@ -3858,11 +3912,10 @@ def make_handler(ctx: ServerContext):
             stream = bool(body.get("stream", False))
             max_tokens = _max_tokens(body, "anthropic", ctx.default_max_tokens)
 
-            try:
-                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, fake_oa_body)
-            except Exception as e:
-                self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(e)}})
+            prepared = _prepare_prompt(self, oa_msgs, oa_tools, fake_oa_body, anthropic=True)
+            if prepared is None:
                 return
+            prompt_ids, starts_in_think, lines = prepared
 
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
             in_toks = len(prompt_ids)
@@ -3882,6 +3935,8 @@ def make_handler(ctx: ServerContext):
             think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
             extra_kw = _extra_reply_kw(body, starts_in_think)
+            if lines:
+                extra_kw["img_lines"] = lines
 
             stop_filter_sync = StopSequenceFilter(stop_seqs)
             if not stream:
@@ -4228,7 +4283,7 @@ def make_handler(ctx: ServerContext):
 
         def _handle_openai_responses(self, body: Dict[str, Any]) -> None:
             """Native OpenAI /v1/responses endpoint for official Codex CLI (`codex`)."""
-            if _has_media(body.get("input")):
+            if _invalid_images(body.get("input") or [], "input_image"):
                 self._send_json(400, {"error": _MEDIA_ERROR})
                 return
             oa_msgs: List[Dict[str, Any]] = []
@@ -4278,7 +4333,7 @@ def make_handler(ctx: ServerContext):
                         })
                     else:
                         role = item.get("role", "user")
-                        text = history_text(item.get("content", ""))
+                        text = item["content"] if _has_media(item) else history_text(item.get("content", ""))
                         if role == "assistant":
                             prev = oa_msgs[-1] if oa_msgs else {}
                             msg = assistant_message(separate=bool(prev.get("content") or prev.get("tool_calls")))
@@ -4297,11 +4352,10 @@ def make_handler(ctx: ServerContext):
             model_name = body.get("model") or ctx.model_id
             stream = bool(body.get("stream", False))
             requested_tokens = _max_tokens(body, "responses", ctx.default_max_tokens)
-            try:
-                prompt_ids, starts_in_think = ctx.encode_chat(oa_msgs, oa_tools, body)
-            except Exception as e:
-                self._send_json(400, {"error": {"message": str(e), "type": "invalid_request_error"}})
+            prepared = _prepare_prompt(self, oa_msgs, oa_tools, body)
+            if prepared is None:
                 return
+            prompt_ids, starts_in_think, lines = prepared
 
             resp_id = f"resp_{uuid.uuid4().hex[:24]}"
             in_toks = len(prompt_ids)
@@ -4322,6 +4376,8 @@ def make_handler(ctx: ServerContext):
             think_budget = ctx.extract_thinking_budget(body, starts_in_think)
             req_mode = ctx.extract_mode(body)
             extra_kw = _extra_reply_kw(body, starts_in_think)
+            if lines:
+                extra_kw["img_lines"] = lines
 
             max_tokens = min(requested_tokens, available_tokens)
             stop_id = None
@@ -5050,9 +5106,20 @@ def main() -> None:
         _main(cleanup)
 
 
+class _LaunchParser(argparse.ArgumentParser):
+    def error(self, message):
+        if "--dry-run" in sys.argv and "--json" in sys.argv:
+            option = next((s for s in re.findall(r"--[a-z0-9-]+", message)
+                           if s in self._option_string_actions), None)
+            print(json.dumps({"schema_version": 1, "error": {"code": "arguments", "option": option,
+                             "message": "Invalid launch configuration"}}), file=sys.stderr)
+            raise SystemExit(2)
+        super().error(message)
+
+
 def _main(cleanup: ExitStack) -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="Tarnik OpenAI-compatible HTTP/SSE server (OpenCode ready)")
+    ap = _LaunchParser(description="Tarnik OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
@@ -5063,7 +5130,7 @@ def _main(cleanup: ExitStack) -> None:
     ap.add_argument("--fp4", action="store_true", help="Use --fp4 (Max Speed on Blackwell)")
     ap.add_argument("--max-seq", type=int, default=None, help="Context window limit (e.g. 65536, 262144)")
     ap.add_argument("--mmproj", default=None, help="vision mmproj gguf path; enables image input on /v1/chat/completions")
-    ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4"], default=None, help="KV cache precision")
+    ap.add_argument("--kv", choices=["bf16", "fp8", "int8", "int4", "k8v4"], default=None, help="KV cache precision")
     ap.add_argument("--expert-profile", default=None, help="Optional 12 GB expert profile (.bin)")
     ap.add_argument("--mode", choices=["hybrid", "dflash2", "nospec"], default="hybrid", help="Decode mode (default: hybrid)")
     ap.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="high", help="Default Qwen4 reasoning effort")
@@ -5092,6 +5159,9 @@ def _main(cleanup: ExitStack) -> None:
     ap.add_argument("--engine-cmd", default=None, help="Advanced: override exact engine command (must support --serve-stdin protocol)")
     ap.add_argument("--kv-stream", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--kv-stream-slots", type=int, default=None, help=argparse.SUPPRESS)
+    ap.add_argument("--kv-grow", action="store_true", help="Grow pinned host KV on demand (Linux CUDA IQ streaming)")
+    ap.add_argument("--kv-swap-slots", type=int, help="Experimental CUDA IQ text snapshots in RAM (0..32, off by default)")
+    ap.add_argument("--kv-swap-mb", type=int, help="Snapshot payload budget in MiB (default 1024)")
     ap.add_argument("--kv-resident", type=int, metavar="N", help="Resident KV tokens per QSA layer (auto CUDA IQ only; nonzero requires INT8 KV; 0 disables; default 65536 for INT8 windows >=65536, otherwise 0)")
     ap.add_argument("--pf-chunk", type=int, choices=(4096, 8192), help="CUDA IQ prefill chunk size (default: engine auto)")
     ap.add_argument("--vram-reserve-mb", type=int, default=os.environ.get("QWEN4_VRAM_RESERVE_MB", "").strip() or None,
@@ -5200,14 +5270,17 @@ def _main(cleanup: ExitStack) -> None:
     tok_dir = Path(args.tokenizer) if args.tokenizer else (models_dir / "tokenizer-compat")
     if not tok_dir.exists():
         hint = "deploy.ps1" if os.name == "nt" else "bash deploy.sh"
+        if args.dry_run and args.json:
+            ap.error("--tokenizer directory not found")
         sys.exit(f"ERROR: Tokenizer directory not found: {tok_dir}. Run `{hint}` first.")
 
     if args.engine_cmd:
+        try:
+            cmd = shlex.split(args.engine_cmd, posix=os.name != "nt")
+        except ValueError:
+            ap.error("invalid --engine-cmd quoting")
         if os.name == "nt":
-            raw_parts = shlex.split(args.engine_cmd, posix=False)
-            cmd = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in raw_parts]
-        else:
-            cmd = shlex.split(args.engine_cmd)
+            cmd = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a for a in cmd]
         if not cmd:
             ap.error("--engine-cmd must name an executable")
         # Known IQ binaries have no --kv-stream (native rejects it too); other
@@ -5287,9 +5360,31 @@ def _main(cleanup: ExitStack) -> None:
     except ValueError as e:
         ap.error(str(e))
 
+    def field(name):
+        if not args.engine_cmd and name in cmd:
+            return cmd[cmd.index(name) + 1]
+        return None
+
+    if args.kv_grow:
+        if (not sys.platform.startswith("linux") or eff_track not in ("iq3_xxs", "ud_iq4_xs")
+                or field("--kv") != "int8" or not args.kv_resident):
+            ap.error("--kv-grow requires Linux CUDA IQ, --kv int8 and explicit positive --kv-resident")
+        cmd.append("--kv-grow")
+    if args.kv_swap_mb is not None and (args.kv_swap_slots is None or not 1 <= args.kv_swap_mb <= 2147483647):
+        ap.error("--kv-swap-mb requires --kv-swap-slots and a positive 32-bit integer")
+    if args.kv_swap_slots is not None and (args.engine_cmd or not 0 <= args.kv_swap_slots <= 32):
+        ap.error("--kv-swap-slots expects 0..32 with a built-in CUDA IQ worker")
+    if args.kv_swap_slots:
+        resident = args.kv_resident if args.kv_resident is not None else eff_max_seq >= 65536
+        if (eff_track not in ("iq3_xxs", "ud_iq4_xs") or not eff_pc_slots or field("--kv") != "int8" or resident):
+            ap.error("--kv-swap-slots requires CUDA IQ prefix caching, --kv int8 and --kv-resident 0")
+        cmd.extend(["--kv-swap-slots", str(args.kv_swap_slots), "--kv-swap-mb", str(args.kv_swap_mb or 1024)])
+
     if args.dry_run:
         # An opaque custom command may contain credentials, even in argv[0].
         print(json.dumps({
+            "schema_version": 1, "model": field("--model"), "kv": field("--kv"),
+            "ple": field("--ple-gguf") or field("--ple-dir"), "draft": field("--dflash"),
             "backend": "custom" if args.engine_cmd else eff_track,
             "tokenizer": str(tok_dir), "max_seq": eff_max_seq,
             "sampling": sampling_enabled, "prefix_cache_slots": eff_pc_slots,
@@ -5350,6 +5445,7 @@ def _main(cleanup: ExitStack) -> None:
     ctx.cors_origins = origins
     if not args.engine_cmd:
         ctx.models_dir = str(models_dir)
+        ctx.kv = field("--kv")
         if eff_track == "nvfp4":
             ctx.precision = prec_flag.removeprefix("--")
     httpd.RequestHandlerClass = make_handler(ctx)

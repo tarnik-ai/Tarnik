@@ -1,4 +1,6 @@
 #pragma once
+// Tarnik modification: optional performance-core placement for the hybrid MoE pool.
+#include <algorithm>
 // ============================================================================
 // Wave 9: 100% Bit-Exact Hybrid CPU AVX2+FMA Cold-Expert Co-Execution Engine
 //   - Zero external build flags (-fopenmp / -mavx2 NOT required on CLI!)
@@ -207,8 +209,10 @@ static inline int read_cgroup_cpu_quota() {
     return 0;
 }
 
-static inline std::vector<int> discover_physical_cpus() {
-    std::vector<int> out;
+// Leave one performance core available to the CUDA driver and server. A missing
+// topology, restricted affinity or explicit thread count keeps the original policy.
+static inline std::vector<int> discover_physical_cpus(bool prefer_fast = false) {
+    std::vector<int> out, fast;
 #if defined(__linux__)
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
@@ -222,14 +226,29 @@ static inline std::vector<int> discover_physical_cpus() {
         if (!f) continue;
         int first = -1;
         if (fscanf(f, "%d", &first) == 1 && first >= 0 && first < 512 && !seen[first]) {
-            if (!has_aff || first >= CPU_SETSIZE || CPU_ISSET(first, &allowed)) {
-                seen[first] = true;
-                out.push_back(first);
-            }
+            seen[first] = true;
+            out.push_back(cpu); // a permitted sibling may be the only CPU in this cpuset
         }
         fclose(f);
     }
+    if (prefer_fast) {
+        if (FILE* f = fopen("/sys/bus/event_source/devices/cpu_core/cpus", "r")) {
+            int lo, hi;
+            while (fscanf(f, "%d", &lo) == 1) {
+                hi = lo;
+                int sep = fgetc(f);
+                if (sep == '-') {
+                    if (fscanf(f, "%d", &hi) != 1) { fast.clear(); break; }
+                    sep = fgetc(f);
+                }
+                for (int cpu : out) if (lo <= cpu && cpu <= hi) fast.push_back(cpu);
+                if (sep != ',') break;
+            }
+            fclose(f);
+        }
+    }
 #elif defined(_WIN32)
+    BYTE best_class = 0;
     DWORD_PTR proc_mask = 0, sys_mask = 0;
     bool has_aff = (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) != 0);
     DWORD len = 0;
@@ -249,6 +268,9 @@ static inline std::vector<int> discover_physical_cpus() {
                             unsigned long bit = 0;
                             if (_BitScanForward64(&bit, (unsigned long long)mask)) {
                                 out.push_back((int)bit);
+                                const BYTE rank = info->Processor.EfficiencyClass;
+                                if (rank > best_class) { best_class = rank; fast.clear(); }
+                                if (rank == best_class) fast.push_back((int)bit);
                             }
                         }
                     }
@@ -259,6 +281,10 @@ static inline std::vector<int> discover_physical_cpus() {
         }
     }
 #endif
+    if (prefer_fast && fast.size() >= 2 && fast.size() < out.size()) {
+        fast.erase(fast.begin());
+        return fast;
+    }
     return out;
 }
 
@@ -405,7 +431,16 @@ struct HybridCpuMoEPool {
         for (int i = 0; i < MAX_COLD_PAIRS; ++i) exp_p1_done[i].v.store(0, std::memory_order_relaxed);
         last_gpu_seq = doorbell->gpu_seq;
 
-        pin_cpus = discover_physical_cpus();
+        const char* prefer = std::getenv("QWEN4_CPU_PCORES");
+        const bool auto_fast = req_threads <= 0 && prefer && !std::strcmp(prefer, "1");
+        pin_cpus = discover_physical_cpus(auto_fast);
+        if (auto_fast && !pin_cpus.empty()) {
+            n_threads = std::min(n_threads, (int)pin_cpus.size());
+            if (read_cgroup_cpu_quota() == 1) n_threads = 1;
+            fprintf(stderr, "[cpu-moe] worker CPUs:");
+            for (int i = 0; i < n_threads; ++i) fprintf(stderr, " %d", pin_cpus[i]);
+            fprintf(stderr, "\n");
+        }
         threads.reserve(n_threads);
         threads.emplace_back([this]() {
             if (!pin_cpus.empty()) pin_current_thread_cpu(pin_cpus[0]);

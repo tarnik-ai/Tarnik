@@ -126,7 +126,7 @@ impl Server {
             (!custom && plan.track == "nvfp4").then_some(if arg.fp4 { "fp4" } else { "fp6" });
         json!({"status":"ok","service":service,"server":"rust","model":arg.model_id,"max_seq":plan.max_seq,
             "track":plan.track,"backend":backend,"models_dir":(!custom).then_some(&plan.models),
-            "precision":precision,"host":self.address.ip().to_string(),"api_key_valid":valid_key,
+            "precision":precision,"kv":(!custom).then(|| plan.kv()),"host":self.address.ip().to_string(),"api_key_valid":valid_key,
             "mode":arg.mode,"sampling_enabled":plan.sampling,"vision":vision,
             "features":if arg.mistral_nano {vec!["chat"]} else if vision{vec!["search","vision"]}else{vec!["search"]},"pid":std::process::id()})
     }
@@ -191,6 +191,13 @@ impl Server {
             "last_prompt_tokens":last.prompt,"last_completion_tokens":last.completion,
             "last_timing_complete":last.details["timing_complete"],"last_finish_reason":last.finish_reason,
             "last_stop_reason":last.stop_reason,"last_response_id":last.response_id});
+        if let Some((first, count)) = *worker.live.lock().unwrap() {
+            v["live_tokens"] = json!(count);
+            let seconds = first.elapsed().as_secs_f64();
+            if count > 1 && seconds >= 0.05 {
+                v["live_decode_tps"] = json!((count - 1) as f64 / seconds);
+            }
+        }
         v["server_runtime"] = json!("rust");
         v["model_id"] = json!(self.args.model_id);
         v["model_aliases"] = json!(&self.models()[1..]);

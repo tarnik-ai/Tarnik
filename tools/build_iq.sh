@@ -44,6 +44,11 @@ else
     lib=-lcublas
     arch="${ARCH:-sm_86}"
     extra=()
+    # Independent #44 experiments: shared gate=1, embedding=2, convolution=4, SwiGLU=8.
+    if [[ -n ${TARNIK_IQ_FUSIONS:-} ]]; then
+        [[ $TARNIK_IQ_FUSIONS =~ ^([0-9]|1[0-5])$ ]] || { echo "Expected fusion mask 0..15" >&2; exit 2; }
+        extra+=("-DTARNIK_IQ_FUSIONS=$TARNIK_IQ_FUSIONS")
+    fi
     name=qwen4_fast_iq
 fi
 

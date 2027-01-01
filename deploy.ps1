@@ -406,10 +406,13 @@ $ChoicesFile = Join-Path $StateDir "pending_choices.json"
 # 5. Install lightweight tokenizer deps + SHA-256-verified prebuilt Windows engine binary (with auto-upgrade)
 Write-Host ""
 Write-Host "[1/4] Setting up lightweight tokenizer packages & Windows engine ($BinName)..."
-& $Py -c "import tokenizers, jinja2, huggingface_hub, hf_xet" 2>$null
+$TokenizerCheck = "import tokenizers, jinja2, huggingface_hub, hf_xet; t=tokenizers.Tokenizer(tokenizers.models.BPE({'x':0}, [])); t=t.compile() if hasattr(t,'compile') else t; import sys; sys.exit(0 if t.token_to_id('x') == 0 and list(t.encode('x').ids) == [0] and t.decode([0]) == 'x' else 1)"
+& $Py -c $TokenizerCheck 2>$null
 if ($LASTEXITCODE -ne 0) {
     & $Py -m pip install -q --prefer-binary tokenizers jinja2 huggingface_hub hf-xet
     Assert-Ok "Installing tokenizers, jinja2 & hf-xet"
+    & $Py -c $TokenizerCheck
+    Assert-Ok "Checking tokenizer inference"
 }
 
 $BinPath = Join-Path $InstallDir $BinName

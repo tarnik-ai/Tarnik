@@ -145,6 +145,14 @@ class LauncherTests(unittest.TestCase):
                 scaffold.launch_harness_session("api", self.root, 8080, self.health, False, "")
                 self.assertIn(f"{hint} stop", output.getvalue())
 
+    def test_warm_limits_warn_without_restart(self):
+        self.probe.return_value = ("qwen4_fast", self.health)
+        with contextlib.redirect_stderr(io.StringIO()) as warning:
+            self.assertFalse(self.start(max_seq=8192, kv="fp8")[2])
+        self.assertIn("max_seq=262144", warning.getvalue())
+        self.assertIn("kv=unknown", warning.getvalue())
+        self.spawn.assert_not_called()
+
     def test_reuses_only_matching_health(self):
         self.probe.return_value = ("qwen4_fast", self.health)
         self.assertEqual(self.start(models_dir=str(self.models / ".." / "models")), (8080, self.health, False))
@@ -208,8 +216,9 @@ class LauncherTests(unittest.TestCase):
 
     def test_boot_records_only_child_that_owns_health(self):
         self.probe.side_effect = [("other", {}), ("free", {}), ("qwen4_fast", self.health)]
-        port, _, started = self.start()
+        port, _, started = self.start(max_seq=262144, kv="fp8")
         self.assertTrue(started)
+        self.assertEqual(self.spawn.call_args.args[0][-4:], ["--max-seq", "262144", "--kv", "fp8"])
         self.assertEqual(port, 8081)
         record = json.loads(self.server.read_text())
         self.assertEqual(record["pid"], self.proc.pid)
@@ -280,8 +289,9 @@ class LauncherTests(unittest.TestCase):
         self.state.write_text('{"custom":true}')
         with patch.object(scaffold, "start_or_reuse_daemon", return_value=(8081, self.health, True)), \
              patch.object(scaffold, "install_qwen4_cli_shim"), patch.object(scaffold, "launch_harness_session") as launch:
-            self.run_main("--models-dir", str(self.models))
+            self.run_main("--models-dir", str(self.models), "--max-seq", "8192", "--kv", "fp8")
         state = json.loads(self.state.read_text())
+        self.assertEqual((state["max_seq"], state["kv"]), (8192, "fp8"))
         self.assertEqual(state["port"], 8081)
         self.assertEqual(state["track"], "nvfp4")
         self.assertTrue(state["custom"])

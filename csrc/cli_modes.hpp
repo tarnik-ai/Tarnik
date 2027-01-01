@@ -24,14 +24,15 @@ inline bool print_version(int argc, char** argv) {
 // CUDA IQ and Metal share the Q4IQ CLI, Blackwell uses Q4B.
 enum class Backend { IQ, Blackwell };
 
-inline bool parse_kv(std::string_view value, Backend backend, int& kv) {
+inline bool parse_kv(std::string_view value, Backend backend, int& kv, bool cuda_iq = false) {
     const char* eight_bit = backend == Backend::Blackwell ? "fp8" : "int8";
     if (value == "auto") kv = -1;
     else if (value == "bf16") kv = 0;
     else if (value == eight_bit) kv = 1;
     else if (value == "int4") kv = 2;
+    else if (cuda_iq && backend == Backend::IQ && value == "k8v4") kv = 3;
     else {
-        std::fprintf(stderr, "ERROR: --kv expects auto|bf16|%s|int4 (got '%s')\n", eight_bit, std::string(value).c_str());
+        std::fprintf(stderr, "ERROR: --kv expects auto|bf16|%s|int4%s (got '%s')\n", eight_bit, cuda_iq ? "|k8v4" : "", std::string(value).c_str());
         return false;
     }
     return true;

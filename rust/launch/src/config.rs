@@ -52,6 +52,7 @@ settings! {
     track: String, iq_model: PathBuf, ple: PathBuf, draft: PathBuf, ple_io: String,
     cvec: PathBuf, no_cvec: bool, fp4: bool, fp6: bool, mmproj: PathBuf, no_vision: bool,
     expert_profile: PathBuf, max_seq: u32, kv: String, kv_resident: u32,
+    kv_swap_slots: u32, kv_swap_mb: u32, kv_grow: bool,
     pf_chunk: String, vram_reserve_mb: u32, prefix_cache_slots: i32,
     mode: String, reasoning_effort: String, max_tokens: u32, thinking_budget: usize,
     thinking_answer_reserve: usize, thinking_budget_note: String, no_thinking_loop_guard: bool,
