@@ -6,6 +6,7 @@
 The worker returns scripted token records, never model predictions or benchmarks.
 Tarnik modification: exercise IQ worker telemetry and legacy discovery on both servers.
 Tarnik modification: verify effective IQ configuration, device and model binding.
+Tarnik modification: test browser preflight and authentication on both servers.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
@@ -180,6 +181,8 @@ def chat(text, **kwargs):
 
 
 class _ServerCase(unittest.TestCase):
+    api_key = "parity-fixture"
+    cors_env = None
     options = ()
     worker_args = ()
     model_id = "parity"
@@ -202,8 +205,10 @@ class _ServerCase(unittest.TestCase):
         join = subprocess.list2cmdline if os.name == "nt" else shlex.join
         cmd.extend(["--host", "127.0.0.1", "--port", str(cls.port), "--tokenizer", str(root),
                     "--model-id", cls.model_id, "--mode", "nospec", "--engine-cmd", join(native),
-                    "--api-key", "parity-fixture", *cls.options])
+                    "--api-key", cls.api_key, *cls.options])
         env = {k: v for k, v in os.environ.items() if not k.startswith("QWEN4_")}
+        if cls.cors_env is not None:
+            env["QWEN4_CORS_ORIGINS"] = cls.cors_env
         env["QWEN4_ENGINE_READ_TIMEOUT"] = "1.5"
         if sys.platform.startswith("linux"):
             cls.probes = root / "gpu-queries"
@@ -278,6 +283,85 @@ echo "$1" >> "$TEST_GPU_QUERIES"
     def commands(self):
         return [json.loads(line) for line in self.trace.read_text().splitlines()]
 
+    def preflight(self, origin, expected):
+        with closing(HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
+            conn.request("OPTIONS", CHAT, headers={"Origin": origin, "Access-Control-Request-Method": "POST",
+                                                  "Access-Control-Request-Headers": "authorization,content-type"})
+            res = conn.getresponse()
+            self.assertEqual(res.status, 204 if expected else 403)
+            self.assertEqual(res.getheader("Access-Control-Allow-Origin"), expected)
+            if expected:
+                self.assertIn("POST", res.getheader("Access-Control-Allow-Methods"))
+                self.assertIn("Authorization", res.getheader("Access-Control-Allow-Headers"))
+                self.assertIn("Origin", res.getheader("Vary"))
+
+
+class KeylessBrowser(_ServerCase):
+    api_key = ""
+
+    def test_same_origin_only(self):
+        same = f"http://127.0.0.1:{self.port}"
+        for origin in ("https://external.invalid", "http://127.0.0.1:1", f"http://localhost:{self.port}",
+                       f"https://127.0.0.1:{self.port}", "null"):
+            with self.subTest(origin=origin):
+                self.preflight(origin, None)
+                self.request(CHAT, chat("blocked"), 403, {"Origin": origin, "x-api-key": "bogus"})
+                self.assertNotIn("model", self.request("/health", headers={"Origin": origin}))
+        self.request(CHAT, chat("blocked"), 403, {"Sec-Fetch-Site": "cross-site"})
+        self.assertFalse(self.commands())
+        self.request(CHAT, chat("same"), headers={"Origin": same})
+        self.request("/v1/models")
+
+
+class DisabledBrowser(_ServerCase):
+    cors_env = "*"
+    options = ("--cors", "none")
+
+    def test_disabled_even_with_key(self):
+        origin = "http://localhost:1"
+        self.preflight(origin, None)
+        self.request(CHAT, chat("blocked"), 403, {"Origin": origin, "x-api-key": self.api_key})
+        self.assertFalse(self.commands())
+
+
+class ListedBrowser(_ServerCase):
+    cors_env = "*"
+    options = ("--cors", "https://one.invalid/, https://two.invalid:8443")
+
+    def test_matching_and_precedence(self):
+        for origin in ("https://one.invalid", "https://two.invalid:8443"):
+            self.preflight(origin, origin)
+            self.request("/v1/models", status=401, headers={"Origin": origin})
+            self.request("/v1/models", headers={"Origin": origin, "x-api-key": self.api_key})
+        for origin in ("http://one.invalid", "https://two.invalid", "https://one.invalid.evil", "http://localhost:1"):
+            self.preflight(origin, None)
+            self.request(CHAT, chat("blocked"), 403, {"Origin": origin, "x-api-key": self.api_key})
+        self.assertFalse(self.commands())
+
+
+class WildcardBrowser(_ServerCase):
+    cors_env = "*"
+
+    def test_cross_origin_never_inherits_loopback_auth(self):
+        origin = "https://external.invalid"
+        self.preflight(origin, "*")
+        for invalid in ("null", "file://local", "https://user@host", "https://host/path", "https://host:65536"):
+            self.preflight(invalid, None)
+        for path in ("/health", "/v1/models", "/metrics", "/v1/telemetry"):
+            self.request(path, status=401, headers={"Origin": origin})
+        for auth in ({}, {"x-api-key": "wrong"}):
+            self.request(CHAT, chat("blocked"), 401, {"Origin": origin, **auth})
+        self.assertFalse(self.commands())
+        with closing(HTTPConnection("127.0.0.1", self.port, timeout=4)) as conn:
+            conn.request("POST", CHAT, json.dumps(chat("allowed")), {
+                "Origin": origin, "Content-Type": "application/json", "Authorization": "Bearer " + self.api_key})
+            res = conn.getresponse()
+            self.assertEqual(res.status, 200)
+            self.assertEqual(res.getheader("Access-Control-Allow-Origin"), "*")
+            self.assertNotIn("Access-Control-Allow-Credentials", res.headers)
+            self.assertTrue(json.loads(res.read())["choices"])
+        self.assertEqual(len(self.commands()), 1)
+
 
 class ServerParity(_ServerCase):
     def test_discovery(self):
@@ -298,6 +382,8 @@ class ServerParity(_ServerCase):
 
     def test_local_host_origin_and_api_key(self):
         before = self.commands()
+        self.preflight("http://localhost:1", "http://localhost:1")
+        self.request(CHAT, chat("blocked"), 401, {"Origin": "http://localhost:1"})
         for headers, code in [
             ({"Host": "external.invalid"}, 401),
             ({"Host": f"localhost:{self.port - 1}"}, 401),

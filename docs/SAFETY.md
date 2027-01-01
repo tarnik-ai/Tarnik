@@ -8,14 +8,29 @@ Tarnik runs inference on your local engine. The Python server and the optional [
 
 | Mode | Bind Address | Authentication | Intended Use |
 |---|---|---|---|
-| **Default local launcher** | `127.0.0.1:8080` | A loopback peer with a matching local Host and port may access the API without a key. Browser origin checks still apply. | Local clients and browser UI |
+| **Default local launcher** | `127.0.0.1:8080` | Keyless access requires a loopback connection, a matching local Host and port, and a direct client or same-origin page. | Local clients and browser UI |
 | **Phone / LAN (`qwen4 --phone` / `--lan`)** | `0.0.0.0:8080` | Remote clients need `Authorization: Bearer <token>` or `x-api-key` for protected routes. | Private Tailscale mesh or trusted home LAN |
 
 Use a protected endpoint such as `/v1/models` when checking remote access. `/health` can return a minimal liveness response without a key.
 
 The standalone [IQ RAM example](../run-iq3-xxs-gsq-rco-128k-pf4096-ngram-iq4nl-ram.sh) can bind to all IPv4 interfaces when it finds a key in `QWEN4_API_KEY` or `~/.qwen4_fast/launcher-key`. Set `QWEN4_HOST=127.0.0.1` explicitly for a local run.
 
-**Operational recommendations:**
+### Browser access and CORS
+
+Without an API key, both servers reject non-loopback binds and refuse to enable CORS. The built-in chat page works on its own HTTP origin. A page on another port, even on `localhost`, is cross-origin.
+
+With a key, `--host 0.0.0.0` defaults to `--cors '*'` for HTTP(S) origins. Other binds default to browser origins on `localhost`, `127.0.0.1` and `[::1]`. **Every cross-origin API call needs a valid key**, including calls to the loopback interface. Browsers can send an allowed `OPTIONS` preflight without a key. A rejected origin gets no CORS headers. `/health` can still return bare liveness without exposing model details.
+
+Set `QWEN4_API_KEY` in the server environment. Add one of these options to `qwen4 serve`, `qwen4 serve --rust`, `tarnik serve` or `tarnik-server`.
+
+- `--cors https://ai.tarnik.au` permits that site alone for cross-origin access.
+- `--cors 'https://app.example,http://localhost:3000'` permits two origins. Include the scheme and any non-default port. Leave out paths and credentials.
+- `--cors none` disables CORS even on `0.0.0.0`.
+- `--cors '*'` permits all valid HTTP(S) origins with a key. Only provide the key to sites you trust.
+
+An explicit list replaces the defaults. The CLI takes precedence over the Rust profile or TOML setting (`cors = "https://ai.tarnik.au"`), then `QWEN4_CORS_ORIGINS`, then the bind default. Keep keys out of TOML. Restart the server to apply changes.
+
+**Operational recommendations**
 - **Prefer Tailscale over raw LAN or port-forwarding.** When Tailscale is installed, `qwen4 --phone` automatically detects your `100.x.y.z` Tailscale IP so traffic stays end-to-end WireGuard-encrypted.
 - **Do not expose port `8080` directly to the public internet.** Both servers use plain HTTP. For remote clients behind a reverse proxy, [terminate TLS and enforce access control](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html#https) at the proxy. Check its [upstream Host header](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header). The server may treat the proxy as a local client when it connects over loopback.
 - **Optional web search.** Inference runs locally. When you enable Web Search, the chat UI sends a search query through `/v1/search` to DuckDuckGo. The query can include the first 300 characters of your message. Leave search off for private prompts. Downloads, updates and installation can also contact external services.

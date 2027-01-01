@@ -51,6 +51,9 @@ pub struct Args {
         default_value = ""
     )]
     pub api_key: String,
+    /// Cross-origin API access requires a key. Use '*' (default on 0.0.0.0), 'none' or comma-separated HTTP(S) origins.
+    #[arg(long, env = "QWEN4_CORS_ORIGINS", hide_env_values = true)]
+    pub cors: Option<String>,
     #[arg(
         long,
         default_value = "qwen4-35b-a3b",

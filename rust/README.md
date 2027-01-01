@@ -101,9 +101,12 @@ on the next launch to return to Python.
   health, discovery, device data and counters. See the [telemetry field
   reference](../docs/api-telemetry.md) for model aliases, worker settings and
   PCIe measurements. Unavailable readings can be absent or null.
-  Loopback access with a matching local Host header is trusted.
-  Other clients need a key. Set `QWEN4_API_KEY` before binding a non-loopback
-  address. Provide your own TLS termination for remote traffic.
+  Set `QWEN4_API_KEY` before binding a non-loopback address or enabling CORS.
+  Only local clients and the same-origin UI can use loopback without a key.
+  With a key, `--host 0.0.0.0` defaults to `--cors '*'`. To restrict browser
+  access, use `--cors https://ai.tarnik.au` or `cors = "https://ai.tarnik.au"`
+  in TOML. See [browser access and CORS](../docs/SAFETY.md#browser-access-and-cors).
+  Provide your own TLS termination for remote traffic.
 * Chat, Responses and Messages support synchronous JSON and SSE. See the
   [tool contract](../docs/tool-call-contract.md). The Qwen template preserves
   integer tool arguments up to 4,300 decimal digits, including nested values.

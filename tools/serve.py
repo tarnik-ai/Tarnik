@@ -2,7 +2,8 @@
 """
 Tarnik OpenAI-compatible HTTP/SSE server (OpenCode / Cursor / OpenAI SDK ready).
 Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ settings,
-worker capacity checks, native command defaults, runtime telemetry and background Windows processes.
+worker capacity checks, native command defaults, runtime telemetry, cross-origin API key checks
+and background Windows processes.
 
 Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
@@ -3123,6 +3124,36 @@ def is_loopback_ip(value: str) -> bool:
     return address.is_loopback
 
 
+def _origin_host(origin: str) -> Optional[str]:
+    if not re.fullmatch(r"https?://([a-zA-Z0-9._-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]{1,5})?", origin):
+        return None
+    try:
+        url = urllib.parse.urlsplit(origin)
+        _ = url.port  # Check the port range as well as IPv6 syntax.
+        return url.hostname
+    except ValueError:
+        return None
+
+
+def cors_origins(value: Optional[str], host: str, keyed: bool) -> Optional[set[str]]:
+    """None keeps the keyed loopback default. An empty set disables CORS."""
+    if value is None:
+        if not keyed:
+            return set()
+        return {"*"} if host == "0.0.0.0" else None
+    value = value.strip()
+    if value in ("none", ""):
+        return set()
+    if not keyed:
+        raise ValueError("--cors requires --api-key or QWEN4_API_KEY")
+    if value == "*":
+        return {"*"}
+    origins = {item.strip().removesuffix("/").lower() for item in value.split(",")}
+    if not all(_origin_host(origin) for origin in origins):
+        raise ValueError("--cors expects '*', 'none' or comma-separated http(s)://host[:port] origins")
+    return origins
+
+
 def make_handler(ctx: ServerContext):
     model_ids = tuple(dict.fromkeys((ctx.model_id, LEGACY_MODEL_ID)))
 
@@ -3148,34 +3179,36 @@ def make_handler(ctx: ServerContext):
         def log_message(self, fmt: str, *args: Any) -> None:
             sys.stderr.write(f"[http] {self.address_string()} - {fmt % args}\n")
 
-        def _is_allowed_origin(self, origin: str) -> bool:
-            if not origin:
-                return True
-            try:
-                from urllib.parse import urlparse
-                u = urlparse(origin)
-                if u.scheme not in ("http", "https") or not u.hostname:
-                    return False
-                host_hdr = (self.headers.get("Host") or "").strip().lower()
-                origin_host = (u.netloc or "").strip().lower()
-                if host_hdr and origin_host == host_hdr:
-                    return True
-                if u.hostname.lower() in ("127.0.0.1", "localhost", "::1"):
-                    return True
-                extra = os.environ.get("QWEN4_CORS_ORIGINS", "")
-                if extra:
-                    allowed = {x.strip().rstrip("/") for x in extra.split(",") if x.strip()}
-                    if origin.rstrip("/") in allowed:
-                        return True
-            except Exception:
-                return False
-            return False
+        def _cors_origin(self) -> Optional[str]:
+            """Return an allow header, an empty string for direct access, or None to deny."""
+            origins = self.headers.get_all("Origin", [])
+            if not origins:
+                # Browsers can omit Origin on cross-site no-cors requests.
+                return None if self.headers.get("Sec-Fetch-Site") in ("same-site", "cross-site") else ""
+            if len(origins) != 1:
+                return None
+            origin = origins[0].strip()
+            name = _origin_host(origin)
+            if not name:
+                return None
+            host = (self.headers.get("Host") or "").strip().lower()
+            if origin.lower().removesuffix(":80") == f"http://{host.removesuffix(':80')}":
+                return ""
+            if not ctx.api_key.strip():
+                return None
+            allowed = getattr(ctx, "cors_origins", None)
+            if allowed is None:
+                return origin if name in ("localhost", "127.0.0.1", "::1") else None
+            if "*" in allowed:
+                return "*"
+            return origin if origin.lower() in allowed else None
 
         def _send_cors(self) -> None:
-            origin = (self.headers.get("Origin") or "").strip()
-            if origin and self._is_allowed_origin(origin):
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Vary", "Origin")
+            allow = self._cors_origin()
+            if not allow:
+                return
+            self.send_header("Access-Control-Allow-Origin", allow)
+            self.send_header("Vary", "Origin")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header(
                 "Access-Control-Allow-Headers",
@@ -3236,11 +3269,11 @@ def make_handler(ctx: ServerContext):
                 hmac.compare_digest(xkey.encode(), ctx.api_key.encode())))
 
         def _check_auth(self) -> bool:
-            origin = (self.headers.get("Origin") or "").strip()
-            if origin and not self._is_allowed_origin(origin):
+            origin = self._cors_origin()
+            if origin is None:
                 self._send_json(403, {"error": {"message": "Origin not allowed", "type": "forbidden_error"}})
                 return False
-            if self._is_local_request():
+            if origin == "" and self._is_local_request():
                 return True
             if self._has_valid_key():
                 return True
@@ -3323,8 +3356,7 @@ def make_handler(ctx: ServerContext):
         def do_OPTIONS(self) -> None:
             if not self._bodyless_ok():
                 return
-            origin = (self.headers.get("Origin") or "").strip()
-            if origin and not self._is_allowed_origin(origin):
+            if self._cors_origin() is None:
                 self.send_response(403)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -3368,11 +3400,18 @@ def make_handler(ctx: ServerContext):
             if not self._bodyless_ok():
                 return
             path = self.path.split("?", 1)[0]
+            origin = self._cors_origin()
+            health = path in ("/health", "/v1/health", "/api/health")
+            public = health or path in ("/", "/index.html", "/favicon.ico", "/manifest.webmanifest")
+            # Public UI and liveness responses must not grant anonymous CORS access.
+            if (not public or origin) and not self._check_auth():
+                return
             if path in ("/", "/index.html"):
                 ui_path = Path(__file__).resolve().parent / "chat_ui.html"
                 if ui_path.exists():
                     raw = ui_path.read_bytes()
                     self.send_response(200)
+                    self._send_cors()
                     self.send_header("Content-Type", "text/html; charset=utf-8")
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
@@ -3388,13 +3427,12 @@ def make_handler(ctx: ServerContext):
                     "theme_color": "#0a0a0b",
                 })
                 return
-            if path in ("/health", "/v1/health", "/api/health"):
+            if health:
                 payload: Dict[str, Any] = {"status": "ok", "service": "qwen4_fast"}
                 # Full detail only for loopback or a valid key; remote clients
                 # without a key get bare liveness (no pid/backend/model info).
-                origin = (self.headers.get("Origin") or "").strip()
-                if not (origin and not self._is_allowed_origin(origin)):
-                    if self._is_local_request() or self._has_valid_key():
+                if origin is not None:
+                    if self._has_valid_key() or (origin == "" and self._is_local_request()):
                         payload.update({
                             "model": ctx.model_id,
                             "max_seq": ctx.max_seq,
@@ -3413,10 +3451,9 @@ def make_handler(ctx: ServerContext):
                 self._send_json(200, payload)
                 return
             if path == "/metrics":
-                if not self._check_auth():
-                    return
                 data = ctx.get_prometheus_metrics().encode("utf-8")
                 self.send_response(200)
+                self._send_cors()
                 self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -3424,19 +3461,16 @@ def make_handler(ctx: ServerContext):
                 return
             if path == "/favicon.ico":
                 self.send_response(204)
+                self._send_cors()
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             if path in ("/v1/telemetry", "/telemetry", "/metrics.json",
                         "/v1/status", "/api/inference/status", "/api/usage/token",
                         "/server_info", "/get_server_info"):
-                if not self._check_auth():
-                    return
                 self._send_json(200, ctx.get_telemetry())
                 return
             if path == "/api/ps":
-                if not self._check_auth():
-                    return
                 self._send_json(200, {"models": [{
                     "name": ctx.model_id, "model": ctx.model_id,
                     "details": ctx.model_details(),
@@ -3444,8 +3478,6 @@ def make_handler(ctx: ServerContext):
                 return
             if path in ("/v1/models", "/models", "/api/v1/models", "/api/v0/models", "/api/tags",
                         "/props", "/v1/props", "/version", "/api/version"):
-                if not self._check_auth():
-                    return
                 if path in ("/v1/models", "/models", "/api/v0/models"):
                     now = int(time.time())
                     self._send_json(200, {"object": "list", "data": [{
@@ -5038,6 +5070,9 @@ def _main(cleanup: ExitStack) -> None:
     ap.add_argument("--max-tokens", type=int, default=32768, help="Default max_tokens when omitted by client")
     ap.add_argument("--model-id", default=DEFAULT_MODEL_ID, help="Served OpenAI model ID")
     ap.add_argument("--api-key", default=os.environ.get("QWEN4_API_KEY", ""), help="API key required for non-loopback binds (or set QWEN4_API_KEY)")
+    ap.add_argument("--cors", default=os.environ.get("QWEN4_CORS_ORIGINS"),
+                    help="Cross-origin API access requires a key. Use '*' (default on 0.0.0.0), 'none' "
+                         "or comma-separated HTTP(S) origins (or set QWEN4_CORS_ORIGINS)")
     ap.add_argument("--auto-port", action="store_true", help="Auto-pick next free port if --port is occupied")
     ap.add_argument("--open", action="store_true", help="Open local browser chat UI automatically")
     ap.add_argument("--allow-sampling", action="store_true", help="Enable sampling within the raw Top-64 candidates (GEN_S, automatic when supported)")
@@ -5066,6 +5101,10 @@ def _main(cleanup: ExitStack) -> None:
     ap.add_argument("--log-file", default=None, help="Mirror all server+engine diagnostics to this file (default: ./logs/serve-<port>-<timestamp>.log; '' disables)")
     ap.add_argument("--no-log-file", action="store_true", help="Disable the diagnostic log mirror")
     args = ap.parse_args()
+    try:
+        origins = cors_origins(args.cors, args.host, bool(args.api_key.strip()))
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.json and not args.dry_run:
         ap.error("--json requires --dry-run")
     if not args.engine_cmd and not -1 <= args.prefix_cache_slots <= 2**31 - 1:
@@ -5308,6 +5347,7 @@ def _main(cleanup: ExitStack) -> None:
         thinking_answer_reserve=args.thinking_answer_reserve,
     )
     ctx.bind_host = bind_host
+    ctx.cors_origins = origins
     if not args.engine_cmd:
         ctx.models_dir = str(models_dir)
         if eff_track == "nvfp4":

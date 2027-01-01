@@ -1,4 +1,4 @@
-# Tarnik modification: mock both parts of the NVIDIA compute capability.
+# Tarnik modifications: mock NVIDIA compute capability and verify browser origin policy.
 import io
 import json
 import os
@@ -63,6 +63,14 @@ class BindValidationTests(unittest.TestCase):
         self.check_startup(["--host", "192.0.2.1", "--api-key", "  "], {})
         with patch.object(socket, "gethostbyname", side_effect=socket.gaierror):
             self.check_startup(["--host", "unresolved.invalid"], {})
+
+    def test_cors_requires_key_and_respects_explicit_settings(self):
+        self.check_startup(["--cors", "*"], {})
+        self.check_startup([], {"QWEN4_CORS_ORIGINS": "https://example.invalid"})
+        self.assertEqual(serve.cors_origins(None, "0.0.0.0", True), {"*"})
+        self.assertEqual(serve.cors_origins("none", "0.0.0.0", True), set())
+        self.assertEqual(serve.cors_origins(None, "127.0.0.1", False), set())
+        self.assertEqual(serve.cors_origins("https://example.invalid", "0.0.0.0", True), {"https://example.invalid"})
 
     def test_external_binding_accepts_cli_or_environment_key(self):
         self.check_startup(["--host", "0.0.0.0", "--api-key", "fake-key"], {}, "0.0.0.0")
@@ -317,7 +325,10 @@ class RequestAuthTests(unittest.TestCase):
                 status, _, _ = self.request(method, path, body=body, key="fake-key", address="192.0.2.34", headers=b"Authorization: Bearer fake-key\r\n")
                 self.assertEqual(status, 200)
 
-    def test_discovery_responses_carry_cors(self):
-        status, _, head = self.request("GET", "/api/v1/models")
-        self.assertEqual(status, 200)
-        self.assertIn(b"Access-Control-Allow-Methods", head)
+    def test_keyless_requests_never_advertise_cors(self):
+        for headers, expected in [(b"", 200), (b"Origin: http://localhost\r\n", 200),
+                                  (b"Origin: http://localhost:8080\r\n", 403),
+                                  (b"Origin: http://localhost\r\nOrigin: https://other.invalid\r\n", 403)]:
+            status, _, head = self.request("GET", "/api/v1/models", headers=headers)
+            self.assertEqual(status, expected)
+            self.assertNotIn(b"Access-Control-", head)

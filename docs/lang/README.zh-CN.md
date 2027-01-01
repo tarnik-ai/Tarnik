@@ -73,6 +73,16 @@ rust/target/release/tarnik --help
 
 暂无 GPU 时可做 [Linux CPU 验证](../../rust/README.md#reproduce-on-linux-without-a-gpu)。[EXLR8 文本示例](../../rust/exlr8/README.md)覆盖 Qwen4 和 Mistral 5 Nano 的实验路径。验证使用合成张量，真实权重的生成质量与 GPU 性能仍待测试。
 
+### 浏览器访问和跨域设置
+
+Python 和 Rust 服务端在未设置 API Key 时只能监听回环地址。本机客户端和服务自带的同源聊天页可以免密使用。其他网页即使同在 `localhost`，只要端口不同也不能跨域调用。无密钥时显式启用 CORS 会导致启动失败。
+
+通过环境变量 `QWEN4_API_KEY` 设置密钥后，`--host 0.0.0.0` 默认允许任意 HTTP(S) 网页来源，其他监听地址默认允许本机回环网页来源。**所有跨域 API 请求都要提供有效密钥**，包括从浏览器访问 `127.0.0.1` 的请求。允许的 `OPTIONS` 预检无需密钥。
+
+- `--cors https://ai.tarnik.au` 仅允许该网站跨域访问。多个来源用英文逗号分隔，需包含协议和非默认端口，不含路径。
+- `--cors none` 关闭跨域。`--cors '*'` 允许任意 HTTP(S) 网页来源。只向信任的网站提供密钥。
+- 显式配置替换默认来源。优先级从高到低为命令行 `--cors`、Rust TOML 的 `cors = "https://ai.tarnik.au"`、环境变量 `QWEN4_CORS_ORIGINS`、监听地址对应的默认值。密钥不要写入 TOML。详见[安全说明](../SAFETY.md#browser-access-and-cors)。
+
 ---
 
 <p align="center">

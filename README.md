@@ -45,7 +45,9 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello."}],"reasoning_effort":"off","max_tokens":64}'
 ```
 
-These examples use a local connection and matching Host header. For remote access, see [network and authentication settings](docs/SAFETY.md). Use `./qwen4_fast_iq --version` to check the engine build without loading weights. Report problems on [Tarnik Issues](https://github.com/tarnik-ai/Tarnik/issues) with the build version and redacted reproduction steps.
+Without an API key, only local clients and the same-origin chat page can use the API. Set `QWEN4_API_KEY` for remote or cross-origin access. On `0.0.0.0`, any HTTP(S) site can make authenticated requests by default. Restrict that with `--cors https://ai.tarnik.au` or disable it with `--cors none`. See [network and authentication settings](docs/SAFETY.md#browser-access-and-cors).
+
+Use `./qwen4_fast_iq --version` to check the engine build without loading weights. Report problems on [Tarnik Issues](https://github.com/tarnik-ai/Tarnik/issues) with the build version and redacted reproduction steps.
 
 - [中文入门](docs/lang/README.zh-CN.md)
 - [Native engine, format and device compatibility](docs/native-compatibility.md)

@@ -1,13 +1,15 @@
 //! Local, opt-in Rust HTTP frontend for the existing Tarnik native worker.
+mod cors;
 mod info;
 mod search;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{ConnectInfo, Request, State},
-    http::{HeaderMap, Method, StatusCode, Uri, header, uri::Authority},
+    http::{HeaderMap, Method, StatusCode, header, uri::Authority},
     response::{Html, IntoResponse, Response},
 };
+use cors::{Cors, Origin};
 use futures_util::stream;
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +43,7 @@ enum Text {
 
 struct Server {
     args: Args,
+    cors: Cors,
     launch: Launch,
     address: SocketAddr,
     text: Text,
@@ -91,44 +94,6 @@ fn local_host(headers: &HeaderMap, peer: SocketAddr, port: u16) -> bool {
             || port == 80 && host.eq_ignore_ascii_case(name))
 }
 
-fn origin_allowed(headers: &HeaderMap) -> bool {
-    let Some(origin) = headers.get("origin") else {
-        return true;
-    };
-    if headers.get_all("origin").iter().count() != 1 {
-        return false;
-    }
-    let Ok(origin) = origin.to_str() else {
-        return false;
-    };
-    let Ok(uri) = origin.parse::<Uri>() else {
-        return false;
-    };
-    let Some(authority) = uri.authority() else {
-        return false;
-    };
-    if !matches!(uri.scheme_str(), Some("http" | "https"))
-        || authority.as_str().contains('@')
-        || uri.path() != "/"
-        || uri.query().is_some()
-    {
-        return false;
-    }
-    let host = headers
-        .get("host")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    authority.as_str().eq_ignore_ascii_case(host)
-        || matches!(
-            &*authority.host().to_ascii_lowercase(),
-            "127.0.0.1" | "[::1]" | "localhost"
-        )
-        || std::env::var("QWEN4_CORS_ORIGINS").is_ok_and(|list| {
-            list.split(',')
-                .any(|s| s.trim().trim_end_matches('/') == origin.trim_end_matches('/'))
-        })
-}
-
 fn has_key(headers: &HeaderMap, key: &str) -> bool {
     if key.trim().is_empty() {
         return false;
@@ -147,15 +112,12 @@ async fn handle(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     req: Request,
 ) -> Response {
-    let allowed = origin_allowed(req.headers());
-    let origin = req.headers().get("origin").cloned();
-    let mut res = dispatch(app, peer, req, allowed).await;
-    if allowed {
+    let origin = app.cors.classify(req.headers());
+    let mut res = dispatch(app, peer, req, &origin).await;
+    if let Origin::Cross(allow) = origin {
         let h = res.headers_mut();
-        if let Some(origin) = origin {
-            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-            h.insert(header::VARY, "Origin".parse().unwrap());
-        }
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allow);
+        h.append(header::VARY, "Origin".parse().unwrap());
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             "GET, POST, OPTIONS".parse().unwrap(),
@@ -170,12 +132,16 @@ async fn handle(
     res
 }
 
-async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: bool) -> Response {
+async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, origin: &Origin) -> Response {
     let path = req.uri().path();
     let headers = req.headers();
     let method = req.method();
     let key = has_key(headers, &app.args.api_key);
-    let authorized = local_host(headers, peer, app.address.port()) || key;
+    let authorized = match origin {
+        Origin::Direct => key || local_host(headers, peer, app.address.port()),
+        Origin::Cross(_) => key,
+        Origin::Denied => false,
+    };
     let length = headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -210,7 +176,8 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
             "Not found",
         );
     }
-    if method == Method::GET {
+    // Public UI and liveness responses must not grant anonymous CORS access.
+    if method == Method::GET && (key || !matches!(origin, Origin::Cross(_))) {
         match path {
             "/" | "/index.html" => {
                 return Html(include_str!("../../tools/chat_ui.html")).into_response();
@@ -224,12 +191,12 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, allowed: boo
                 .into_response();
             }
             "/health" | "/api/health" | "/v1/health" => {
-                return Json(app.health(authorized && allowed, key)).into_response();
+                return Json(app.health(authorized, key)).into_response();
             }
             _ => {}
         }
     }
-    if !allowed {
+    if matches!(origin, Origin::Denied) {
         return error(
             Api::Chat,
             StatusCode::FORBIDDEN,
@@ -625,6 +592,11 @@ fn open_chat(mut address: SocketAddr) {
 
 async fn serve(args: Args) -> Result<(), String> {
     let ip = args.bind_ip().await?;
+    let cors = Cors::parse(
+        args.cors.as_deref(),
+        &args.host,
+        !args.api_key.trim().is_empty(),
+    )?;
     let mut launch = args.resolve().await?;
     let nano = args
         .mistral_nano
@@ -687,6 +659,7 @@ async fn serve(args: Args) -> Result<(), String> {
     let shutdown = CancellationToken::new();
     let app = Arc::new(Server {
         args,
+        cors,
         launch,
         address,
         text,

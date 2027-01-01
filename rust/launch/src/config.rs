@@ -47,7 +47,7 @@ macro_rules! settings {
 }
 
 settings! {
-    host: String, port: u16, auto_port: bool, model_id: String,
+    host: String, port: u16, auto_port: bool, cors: String, model_id: String,
     tokenizer: PathBuf, models_dir: PathBuf, engine_dir: PathBuf,
     track: String, iq_model: PathBuf, ple: PathBuf, draft: PathBuf, ple_io: String,
     cvec: PathBuf, no_cvec: bool, fp4: bool, fp6: bool, mmproj: PathBuf, no_vision: bool,

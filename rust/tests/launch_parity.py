@@ -91,13 +91,27 @@ esac
             assert json.loads(cli('preview', '--json'))['max_seq'] == 2048
             direct = json.loads(subprocess.check_output([binary, *args], env=env, cwd=root, timeout=10))
             assert direct['max_seq'] == 65536 and '--mmproj' not in direct['argv']
+            # TOML overrides the legacy environment, and an explicit flag overrides TOML.
+            config = config_dir / 'config.toml'
+            config.write_text("cors = 'https://app.invalid'\n")
+            env['QWEN4_CORS_ORIGINS'] = 'invalid'
+            cli('preview', '--json')
+            config.write_text("cors = 'https://app.invalid/path'\n")
+            del env['QWEN4_CORS_ORIGINS']
+            cli('preview', '--json', '--cors', 'none')
+            rejected = subprocess.run([launcher, 'preview'], env=env, cwd=root, capture_output=True, timeout=10)
+            assert rejected.returncode and b'--cors' in rejected.stderr
             print('CLI, profile import, isolation and server preview matched')
-        # Capacity errors should precede model I/O, including with header validation.
+        # Configuration errors must precede model I/O, including with header validation.
         with patch.dict(os.environ, env, clear=True):
-            for flag, value in (("--kv-resident", "2"), ("--kv-resident", "68"),
+            for flag, value in (("--cors", "*"), ("--cors", "https://app.invalid/path"), ("--cors", "*,https://app.invalid"),
+                                ("--cors", "http://user@host"), ("--cors", "https://app.invalid:65536"),
+                                ("--kv-resident", "2"), ("--kv-resident", "68"),
                                 ("--prefix-cache-slots", "33"), ("--prefix-cache-slots", "-2"),
                                 ("--max-seq", "0"), ("--max-seq", "2147483648")):
                 flags = args + ["--track", "iq3_xxs", "--kv", "int8", flag, value]
+                if value == "*":
+                    flags += ["--api-key", ""]  # Override the fixture key with keyless mode.
                 if flag == "--kv-resident":
                     flags += ["--max-seq", "65"]
                 result = subprocess.run([binary, *flags, "--validate-models"], cwd=root,
