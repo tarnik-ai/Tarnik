@@ -18,6 +18,22 @@ query parameter follows the same rules as `model`. An unknown name yields
 multiple servers should bind by server and unique loaded instance, never
 by case-folding an alias or choosing the first GPU.
 
+## Choosing the API model ID
+
+On the Rust server built from main after 0.7.3, an explicit `--model-id` overrides
+the model profile's `model_id`. With neither set, the server reads
+`general.name` from the main GGUF file. A missing or unusable name falls
+back to `qwen4-35b-a3b`. The dedicated Mistral Nano default stays
+`mistral-5-nano`. Changing this ID keeps the same model weights.
+
+For example, a GGUF named `Agent Venus 35BA3B` advertises that exact spelling,
+including spaces. Set `model_id = "agent-venus-35b-a3b"` in the model profile if a client
+requires a space-free ID. Restart the model after editing its profile.
+Check `tarnik preview --json` for the resolved `model_id` and verify it against
+`GET /v1/models` after startup. The preview's `model` field still describes
+the file path for built-in backends. Existing clients that require
+`qwen4-35b-a3b` can pin that ID explicitly.
+
 ## Live generation
 
 During an active worker call the Python and Rust servers report `live_tokens`

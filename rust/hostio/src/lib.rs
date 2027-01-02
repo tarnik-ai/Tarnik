@@ -6,6 +6,7 @@ mod gguf;
 mod preflight;
 
 pub use fp8::{FP8_SHARD_BYTES, Fp8Shard, fp8_ple};
+pub use gguf::general_name;
 pub use preflight::preflight;
 
 use std::collections::HashMap;

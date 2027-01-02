@@ -10,6 +10,14 @@ use serde_json::{Value, json};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+/// Best-effort API model name for a main model file: the GGUF `general.name`
+/// metadata when present, otherwise the historical engine default.
+pub fn auto_model_id(iq_model: Option<&Path>) -> String {
+    iq_model
+        .and_then(tarnik_hostio::general_name)
+        .unwrap_or_else(|| "qwen4-35b-a3b".to_owned())
+}
+
 pub fn context_size(value: &str) -> Result<u32, String> {
     let (digits, unit) = value
         .strip_suffix(['k', 'K'])
@@ -57,9 +65,11 @@ pub struct Args {
     pub cors: Option<String>,
     #[arg(
         long,
-        default_value = "qwen4-35b-a3b",
+        default_value = "",
         default_value_if("mistral_nano", "true", "mistral-5-nano")
     )]
+    /// Model name reported by the API. Empty derives from the main model file's
+    /// GGUF `general.name`, falling back to qwen4-35b-a3b.
     pub model_id: String,
     /// Serve greedy Mistral 5 Nano text chats using DIR/tekken.json and an explicit stdin worker.
     #[arg(long, requires_all = ["engine_cmd", "tokenizer"], conflicts_with_all = [
@@ -223,6 +233,22 @@ pub fn server_path() -> Result<PathBuf, String> {
 }
 
 impl Launch {
+    /// Use the resolved main file, including a backend-selected default.
+    pub fn model_id(&self, args: &Args) -> String {
+        if !args.model_id.trim().is_empty() {
+            return args.model_id.trim().to_owned();
+        }
+        if args.mistral_nano {
+            return "mistral-5-nano".into();
+        }
+        let model = if args.engine_cmd.is_none() {
+            param(&self.argv, "--model").map(Path::new)
+        } else {
+            None
+        };
+        auto_model_id(model)
+    }
+
     pub fn preflight(&self) -> Result<(), String> {
         tarnik_hostio::preflight(&self.argv)
             .map_err(|e| format!("model validation failed: {e}"))?;
@@ -970,6 +996,51 @@ impl Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn auto_model_id_prefers_gguf_name_and_falls_back() {
+        let dir = tempfile::Builder::new()
+            .prefix("auto-id-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("venus.gguf");
+        std::fs::write(&path, []).unwrap();
+        let root = dir.path().to_str().unwrap();
+        std::fs::write(exe(dir.path(), "tarnik_iq"), []).unwrap();
+        let mut args = Args::try_parse_from([
+            "server",
+            "--track",
+            "iq3_xxs",
+            "--iq-model",
+            path.to_str().unwrap(),
+            "--engine-dir",
+            root,
+            "--tokenizer",
+            root,
+            "--models-dir",
+            root,
+        ])
+        .unwrap();
+        let launch = args.resolve_for(Device::default()).unwrap();
+        assert_eq!(launch.model_id(&args), "qwen4-35b-a3b");
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        let key = "general.name";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key.as_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        let name = "Agent Venus 35BA3B";
+        buf.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        buf.extend_from_slice(name.as_bytes());
+        std::fs::write(&path, &buf).unwrap();
+        assert_eq!(launch.model_id(&args), "Agent Venus 35BA3B");
+        args.model_id = "agent-venus-35b-a3b".into();
+        assert_eq!(launch.model_id(&args), "agent-venus-35b-a3b");
+    }
 
     #[test]
     fn custom_worker_context_accepts_both_clap_forms() {

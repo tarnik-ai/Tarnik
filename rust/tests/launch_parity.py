@@ -21,7 +21,8 @@ def reference(root, args):
     with patch.object(serve, "__file__", str(root / "tools/serve.py")), \
             patch.object(sys, "argv", ["serve.py", *args]), contextlib.redirect_stdout(out):
         serve.main()
-    return json.loads(out.getvalue())
+    # Rust previews also report the API ID. These empty fixtures lack GGUF metadata.
+    return {**json.loads(out.getvalue()), "model_id": "qwen4-35b-a3b"}
 
 
 def main(binary, launcher=None):

@@ -65,8 +65,12 @@ impl Header<'_> {
     }
 
     fn name(&mut self) -> Result<String> {
+        self.bounded_name(64 << 20)
+    }
+
+    fn bounded_name(&mut self, max: u64) -> Result<String> {
         let len = self.u64()?;
-        if len == 0 || len > 64 << 20 {
+        if len == 0 || len > max {
             return Err(invalid("invalid GGUF name length"));
         }
         self.advance(len)?;
@@ -134,6 +138,47 @@ impl Header<'_> {
             self.skip(product(count, width)?)
         }
     }
+}
+
+pub fn general_name(path: &Path) -> Option<String> {
+    if !path.is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
+    if size < 24 {
+        return None;
+    }
+    let mut reader = BufReader::new(file);
+    let mut head = Header {
+        r: &mut reader,
+        pos: 0,
+        limit: size.min(64 << 20),
+    };
+    if head.read::<4>().ok()? != *b"GGUF" || !(2..=3).contains(&head.u32().ok()?) {
+        return None;
+    }
+    let tensors = head.u64().ok()?;
+    let entries = head.u64().ok()?;
+    if tensors > 1 << 20 || entries > 1 << 20 {
+        return None;
+    }
+    for _ in 0..entries {
+        let key = head.bounded_name(4096).ok()?;
+        let kind = head.u32().ok()?;
+        if key == "general.name" {
+            if kind != 8 {
+                return None;
+            }
+            return head
+                .bounded_name(4096)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty() && !s.contains(char::is_control));
+        }
+        head.value(kind, 1, 0, None).ok()?;
+    }
+    None
 }
 
 pub(super) fn parse(
@@ -234,4 +279,72 @@ pub(super) fn parse(
         t.offset += base;
     }
     Ok(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::general_name;
+    use std::io::Write;
+
+    fn write_gguf(path: &std::path::Path, kvs: &[(&str, Option<&str>)]) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (key, value) in kvs {
+            buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+            buf.extend_from_slice(key.as_bytes());
+            match value {
+                Some(text) => {
+                    buf.extend_from_slice(&8u32.to_le_bytes());
+                    buf.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(text.as_bytes());
+                }
+                None => {
+                    buf.extend_from_slice(&4u32.to_le_bytes());
+                    buf.extend_from_slice(&7u32.to_le_bytes());
+                }
+            }
+        }
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&buf).unwrap();
+    }
+
+    #[test]
+    fn general_name_reads_gguf_metadata_and_skips_other_entries() {
+        let dir = tempfile::Builder::new()
+            .prefix("gguf-name-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("m.gguf");
+        write_gguf(
+            &path,
+            &[
+                ("general.architecture", Some("qwen4exp")),
+                ("general.name", Some("Agent Venus 35BA3B")),
+                ("general.alignment", None),
+            ],
+        );
+        assert_eq!(general_name(&path).as_deref(), Some("Agent Venus 35BA3B"));
+    }
+
+    #[test]
+    fn general_name_returns_none_without_the_key_or_on_non_gguf() {
+        let dir = tempfile::Builder::new()
+            .prefix("gguf-name-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("m.gguf");
+        write_gguf(&path, &[("general.alignment", None)]);
+        assert_eq!(general_name(&path), None);
+        for value in [None, Some("   "), Some("invalid\0id")] {
+            write_gguf(&path, &[("general.name", value)]);
+            assert_eq!(general_name(&path), None);
+        }
+        let plain = dir.path().join("plain.gguf");
+        std::fs::write(&plain, b"not a gguf file").unwrap();
+        assert_eq!(general_name(&plain), None);
+        assert_eq!(general_name(&dir.path().join("absent.gguf")), None);
+    }
 }

@@ -592,7 +592,7 @@ fn open_chat(mut address: SocketAddr) {
     ));
 }
 
-async fn serve(args: Args) -> Result<(), String> {
+async fn serve(mut args: Args) -> Result<(), String> {
     let ip = args.bind_ip().await?;
     let cors = Cors::parse(
         args.cors.as_deref(),
@@ -600,6 +600,7 @@ async fn serve(args: Args) -> Result<(), String> {
         !args.api_key.trim().is_empty(),
     )?;
     let mut launch = args.resolve().await?;
+    args.model_id = launch.model_id(&args);
     let nano = args
         .mistral_nano
         .then(|| Nano::load(&launch.tokenizer))
@@ -609,6 +610,7 @@ async fn serve(args: Args) -> Result<(), String> {
     }
     if args.dry_run {
         let mut plan = launch.preview(args.engine_cmd.is_some());
+        plan["model_id"] = json!(args.model_id);
         if args.mistral_nano {
             plan["track"] = json!(launch.track);
             plan["model"] = json!(args.model_id);
