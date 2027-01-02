@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tarnik AI Inference Engine 0.7.1, Apache-2.0. Run from the matching source root.
+# Tarnik AI Inference Engine 0.7.2, Apache-2.0. Run from the matching source root.
 set -euo pipefail
-if [[ ! -f VERSION || ! -f rust/Cargo.lock || $(<VERSION) != 0.7.1 ]]; then
-    echo 'Run this helper from the Tarnik 0.7.1 source root.' >&2
+if [[ ! -f VERSION || ! -f rust/Cargo.lock || $(<VERSION) != 0.7.2 ]]; then
+    echo 'Run this helper from the Tarnik 0.7.2 source root.' >&2
     exit 1
 fi
 bin=rust/target/release

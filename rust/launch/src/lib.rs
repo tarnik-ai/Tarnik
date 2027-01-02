@@ -105,6 +105,9 @@ pub struct Args {
     pub fp6: bool,
     #[arg(long, conflicts_with = "no_vision")]
     pub mmproj: Option<PathBuf>,
+    /// Encode images on CPU instead of CUDA. Requires --mmproj in the resolved configuration.
+    #[arg(long, conflicts_with_all = ["engine_cmd", "no_vision", "mistral_nano"])]
+    pub vision_cpu: bool,
     #[arg(long, conflicts_with = "mmproj")]
     pub no_vision: bool,
     #[arg(long)]
@@ -248,11 +251,19 @@ impl Launch {
                 param(&self.argv, name)
             }
         };
-        json!({"schema_version":1,"backend": if custom {"custom"} else {&self.track}, "tokenizer": self.tokenizer,
+        let mut plan = json!({"schema_version":1,"backend": if custom {"custom"} else {&self.track}, "tokenizer": self.tokenizer,
             "model":field("--model"), "ple":field("--ple-gguf").or_else(|| field("--ple-dir")),
             "draft":field("--dflash"), "kv":field("--kv"),
             "max_seq": self.max_seq, "sampling": self.sampling, "prefix_cache_slots": self.slots,
-            "argv": (!custom).then_some(&self.argv)})
+            "argv": (!custom).then_some(&self.argv)});
+        if !custom && self.vision {
+            let cpu = self.argv.iter().any(|arg| arg == "--vision-cpu");
+            // VisionTower::load at 48x48 patches: ~180.3 MiB including scratch,
+            // bias and RoPE buffers. CPU allocates its splice output on first use.
+            plan["vision_device"] = json!(if cpu { "cpu" } else { "cuda" });
+            plan["vision_startup_vram_mib_estimate"] = json!(if cpu { 0 } else { 181 });
+        }
+        plan
     }
 }
 
@@ -508,6 +519,9 @@ impl Args {
     }
 
     fn resolve_for(&self, gpu: Device) -> Result<Launch, String> {
+        if self.vision_cpu && self.mmproj.is_none() {
+            return Err("--vision-cpu requires --mmproj".into());
+        }
         // The slot count and budget can come from different configuration layers.
         if self.kv_swap_mb.is_some() && self.kv_swap_slots.is_none() {
             return Err("--kv-swap-mb requires --kv-swap-slots".into());
@@ -804,6 +818,9 @@ impl Args {
                 }
                 if let Some(p) = &self.mmproj {
                     cmd.extend(["--mmproj".into(), path(p)]);
+                    if self.vision_cpu {
+                        cmd.push("--vision-cpu".into());
+                    }
                 }
             }
             cmd
@@ -1053,6 +1070,53 @@ mod tests {
         assert_eq!(launch.models, root.join("models"));
         assert_eq!(param(&launch.argv, "--expert-profile"), profile.to_str());
         assert!(launch.sampling);
+    }
+
+    #[test]
+    fn vision_budget_follows_encoder_and_keeps_user_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        std::fs::write(exe(dir.path(), "tarnik_iq"), b"").unwrap();
+        let mut args = Args::try_parse_from([
+            "server",
+            "--engine-dir",
+            path,
+            "--tokenizer",
+            path,
+            "--models-dir",
+            path,
+            "--track",
+            "iq3_xxs",
+            "--vram-reserve-mb",
+            "192",
+        ])
+        .unwrap();
+        let preview = |args: &Args| args.resolve_for(Device::default()).unwrap().preview(false);
+        assert!(preview(&args).get("vision_device").is_none());
+        args.mmproj = Some("vision.gguf".into());
+        let gpu = preview(&args);
+        assert_eq!(gpu["vision_device"], "cuda");
+        assert_eq!(gpu["vision_startup_vram_mib_estimate"], 181);
+        args.vision_cpu = true;
+        let cpu = preview(&args);
+        assert_eq!(cpu["vision_device"], "cpu");
+        assert_eq!(cpu["vision_startup_vram_mib_estimate"], 0);
+        assert!(
+            cpu["argv"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "--vision-cpu")
+        );
+        for plan in [gpu, cpu] {
+            let argv = plan["argv"].as_array().unwrap();
+            assert!(
+                argv.windows(2)
+                    .any(|pair| pair == ["--vram-reserve-mb", "192"])
+            );
+        }
+        args.mmproj = None;
+        assert!(args.resolve_for(Device::default()).is_err());
     }
 
     #[test]

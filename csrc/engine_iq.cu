@@ -1042,6 +1042,7 @@ struct Qwen4IQEngine {
         const std::string& dflash_path,
         const std::string& cvec_path,
         const std::string& exp_prof_path,
+        const std::string& mmproj_path,
         int req_max_seq,
         int req_kv_mode,   // -1=auto, 0=bf16, 1=int8, 2=int4, 3=k8v4
         int vram_reserve_mb,
@@ -1631,6 +1632,16 @@ struct Qwen4IQEngine {
             std::exit(1);
         }
         allocate_states_and_scratch(!disable_wy && eff_total_b >= (5ULL << 30), eff_total_b < (20ULL << 30));
+
+        // Measure free VRAM after the selected vision path, before placing experts.
+        // CPU encoding keeps its weights in RAM. Leave the user reserve for runtime growth.
+        if (!mmproj_path.empty()) {
+            vt = new qvision::VisionTower();
+            if (!vt->load(mmproj_path, stream, !vision_cpu)) {
+                fprintf(stderr, "ERROR: mmproj load failed: %s\n", mmproj_path.c_str());
+                std::exit(1);
+            }
+        }
 
         // 6. Auto-Resident Expert Placement (100% VRAM on >=16GB; Wave 9 Hybrid CPU+GPU + Adaptive Cache + DMA Prefill on <=12GB!)
         CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
@@ -5295,19 +5306,13 @@ int main(int argc, char** argv) {
     eng.force_embed_uva = embed_uva;
     eng.enable_sampling = allow_sampling;
     eng.sample_cfg = sample_cfg;
-    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch, kv_resident);
+    eng.vision_cpu = vision_cpu_flag;
+    eng.init(model_path, ple_path, dflash_path, cvec_path, exp_prof, ple_row_check_flag ? "" : mmproj_path,
+             max_seq, kv_mode, vram_res, force_vram, cvec_scale, ple_io, ple_cache_rows, ple_prefetch, kv_resident);
     if (ple_row_check_flag) {
         return eng.ple_row_check_gpu() ? 0 : 1;
     }
     eng.ple_debug = debug && direct;
-    if (!mmproj_path.empty()) {
-        eng.vision_cpu = vision_cpu_flag;
-        eng.vt = new qvision::VisionTower();
-        if (!eng.vt->load(mmproj_path, eng.stream, !vision_cpu_flag)) {
-            fprintf(stderr, "ERROR: mmproj load failed: %s\n", mmproj_path.c_str());
-            return 1;
-        }
-    }
     if (!dump_prof.empty()) eng.enable_expert_profiler();
     if (profile_step) eng.profile_step_latency();
 

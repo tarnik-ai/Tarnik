@@ -68,6 +68,14 @@ and writes a JSON error with `code`, `option` and `message` to stderr.
 Add `--validate-models` to inspect [model headers and tensor ranges](hostio/README.md)
 before a preview or launch. This optional check applies only to built-in
 commands. Use `--dry-run --json --validate-models` for a read-only check.
+With CUDA IQ and `--mmproj PATH`, Rust previews include `vision_device` and
+`vision_startup_vram_mib_estimate`. CUDA vision uses about 181 MiB of initial
+buffers at the default grid. `--vision-cpu` (`vision_cpu = true` in TOML) keeps
+the encoder in system RAM and adds zero GPU buffers at startup. The worker loads
+vision before sizing resident experts, so `--vram-reserve-mb` stays available
+for later allocations such as image features and larger grids. The estimate
+excludes CUDA library overhead and does not guarantee a fit.
+
 Use the same local native build and files for both servers. The normal model
 layout is described in the [installation guide](../install.md).
 

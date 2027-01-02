@@ -50,7 +50,7 @@ settings! {
     host: String, port: u16, auto_port: bool, cors: String, model_id: String,
     tokenizer: PathBuf, models_dir: PathBuf, engine_dir: PathBuf,
     track: String, iq_model: PathBuf, ple: PathBuf, draft: PathBuf, ple_io: String,
-    cvec: PathBuf, no_cvec: bool, fp4: bool, fp6: bool, mmproj: PathBuf, no_vision: bool,
+    cvec: PathBuf, no_cvec: bool, fp4: bool, fp6: bool, mmproj: PathBuf, vision_cpu: bool, no_vision: bool,
     expert_profile: PathBuf, max_seq: u32, kv: String, kv_resident: u32,
     kv_swap_slots: u32, kv_swap_mb: u32, kv_grow: bool,
     pf_chunk: String, vram_reserve_mb: u32, prefix_cache_slots: i32,
@@ -72,6 +72,7 @@ impl Config {
         }
         if higher.no_vision == Some(true) {
             self.mmproj = None;
+            self.vision_cpu = None;
         }
         if higher.cvec.is_some() {
             self.no_cvec = None;
@@ -276,7 +277,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         let base = dir.join("base config.toml");
-        std::fs::write(&base, "port = 9000\nauto_port = true\nmmproj = 'vision'\nmodels_dir = 'my models'\nprefix_cache_slots = 4").unwrap();
+        std::fs::write(&base, "port = 9000\nauto_port = true\nmmproj = 'vision'\nvision_cpu = true\nmodels_dir = 'my models'\nprefix_cache_slots = 4").unwrap();
         std::fs::create_dir(dir.join("profiles")).unwrap();
         std::fs::write(dir.join("profiles/code.toml"), "port = 9001\nauto_port = false\nno_vision = true\nprefix_cache_slots = 0\nple = 'table'").unwrap();
         let config = Config::load(Some(&base), Some("code")).unwrap();
@@ -300,6 +301,14 @@ mod tests {
         assert_eq!(args.models_dir, Some(dir.join("my models")));
         assert_eq!(args.ple, Some(dir.join("profiles/table")));
         assert!(config.args().unwrap().mmproj.is_none());
+        assert!(!config.args().unwrap().vision_cpu);
+        assert!(
+            Config::load(Some(&base), None)
+                .unwrap()
+                .args()
+                .unwrap()
+                .vision_cpu
+        );
         assert!(
             Args::try_parse_with_config_from([
                 "server",

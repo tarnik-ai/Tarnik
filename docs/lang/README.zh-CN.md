@@ -20,6 +20,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ## 快速开始
 
+- **[0.7.2 源码版](../../CHANGELOG.md)** 修复 CUDA IQ 加载视觉投影时显存不足的问题。使用 GPU 视觉时，引擎先加载视觉模块，再分配专家权重。使用 CPU 视觉时，给 Rust 启动器传入 `--mmproj 路径 --vision-cpu`，编码器权重只占用系统内存。参见[启动预览](../../rust/README.md#build-and-preview)。
 - **[0.7.1 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1)** 统一使用 `tarnik`，保留 `qwen4` 别名。Linux SM86 升级时请运行 `bash tools/tarnik-linux-sm86.sh build`，再按下文安装命令。每个用户只管理一个后台服务，切换端口或服务端前请执行 `tarnik stop`。
 - **正式版 [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1)** 新增 `--cors`、Responses 和 Messages 图像输入、[生成中实时遥测](../api-telemetry.md#live-generation)及 [CUDA IQ 可选缓存模式](../native-stdin.md)。请用同一提交构建服务端和推理进程。参见[实测结果和限制](../../upstream-assets-research-report.md#工作区实施与验收)。
 - **上一版 [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0)** 新增 Rust 命令行、TOML 配置和 [Agent-Venus 直读说明](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)。Bartowski IQ4_XS 已通过 GPU 文本生成测试，lavendercomputing GSQ-RCO IQ3_XXS 已通过 CPU 加载验证。详见[双语更新记录](../../CHANGELOG.md)。
@@ -38,7 +39,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ### 其他版本的预编译安装方式
 
-以下命令依赖对应平台的预编译引擎，不适用于 0.6.0、0.6.1 和 0.7.1 源码版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
+以下命令依赖对应平台的预编译引擎，不适用于 0.6.0、0.6.1、0.7.1 和 0.7.2 源码版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
 
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash

@@ -10,6 +10,7 @@ The Linux SM86 source build runs Qwen4-35B-A3B with the [Rust server](rust/READM
 
 | Source | What to use it for |
 | --- | --- |
+| [0.7.2](CHANGELOG.md) · source | CUDA IQ budgets GPU vision before placing experts. Use [CPU vision](rust/README.md#build-and-preview) to keep the encoder in system RAM. |
 | [0.7.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1) · release | Unified `tarnik` CLI, `qwen4` compatibility and versioned Linux SM86 user installation. Build the CLI, server and worker together from source. |
 | [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1) · previous | Configurable [browser access](docs/SAFETY.md#browser-access-and-cors), images in Responses and Messages, [live telemetry](docs/api-telemetry.md#live-generation) and [optional CUDA IQ cache modes](docs/native-stdin.md). |
 | [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) · previous | [Rust CLI and TOML profiles](rust/README.md#cli-and-profiles), shared Linux model directories and [Agent-Venus on CUDA IQ](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq). Bartowski IQ4_XS passed GPU text tests. The lavendercomputing GSQ-RCO IQ3_XXS check covered CPU loading only. |

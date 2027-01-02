@@ -1,5 +1,13 @@
 # Tarnik Changelog / 更新记录
 
+Versions use `MAJOR.MINOR.PATCH`: incompatible changes increase MAJOR, compatible functionality increases MINOR, and each independent bug fix increments PATCH. Before 1.0, MINOR may include incompatible changes; document them explicitly. Build identity also records the Git short commit. The worker currently prints it as `tarnik-VERSION-COMMIT`, and the Linux install directory includes the version, short commit and content digest.
+版本使用 `主版本.次版本.修订版本`：不兼容变更增加主版本，兼容的功能增加次版本，每修复一个独立问题增加修订版本。1.0 之前，次版本也可能包含不兼容变更，须明确记录。构建身份另含 Git 短提交号；当前推理进程显示为 `tarnik-版本-提交号`，Linux 安装目录还包含内容摘要。
+
+## Tarnik AI Inference Engine 0.7.2 · 2027-01-02
+
+- CUDA IQ now loads the vision encoder before placing experts. GPU vision uses the remaining VRAM after loading the projector. CPU vision keeps the encoder in system RAM. Both modes preserve the configured runtime reserve. Rust launch previews report the encoder device and estimated startup VRAM. See [vision settings](rust/README.md#build-and-preview).
+- 修复 CUDA IQ 在显存紧张时加载 F16 视觉投影失败的问题。引擎先加载视觉模块，再根据剩余显存放置专家。CPU 视觉将编码器放在系统内存，两种模式均保留用户设置的运行时显存余量。Rust 启动预览显示编码设备和预计启动显存开销。参见[视觉设置](rust/README.md#build-and-preview)。
+
 ## Tarnik AI Inference Engine 0.7.1 · 2027-01-02
 
 [Release / 发布页](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1) · [Changes since 0.6.1 / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.6.1...v0.7.1)
