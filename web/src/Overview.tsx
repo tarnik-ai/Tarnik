@@ -378,7 +378,7 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
           <span className="nowrap">Qwen4-35B-A3B,</span> compiled for your machine.
         </h1>
         <p className="hero-lead">
-          Try the unified <span className="mono">tarnik</span> CLI in the 0.7.2 source tree on {SOURCE_REF}.
+          Try the unified <span className="mono">tarnik</span> CLI in the 0.7.3 source tree on {SOURCE_REF}.
           Follow the <ExtLink href={`${source}/install.md`}>Linux CUDA guide</ExtLink> to build from source on SM86
           and use your own model files. For stable versions, see <ExtLink href={RELEASES_URL}>Releases</ExtLink>.
         </p>

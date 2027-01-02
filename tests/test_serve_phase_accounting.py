@@ -99,6 +99,41 @@ class PhaseAccounting(unittest.TestCase):
         self.assertEqual(reply['choices'][0]['message']['content'], 'a' * 63)
         self.assertEqual(reply['timings']['injected_tokens'], 1)
         self.assertTrue(reply['timings']['timing_complete'])
+        self.assertEqual(reply['timings']['think_end_reason'], 'answer_reserve')
+        self.assertFalse(reply['timings']['think_budget_exhausted'])
+
+    def test_clamped_budget_is_answer_reserve(self):
+        ctx = self.looping_ctx()
+        with redirect_stderr(io.StringIO()):
+            stats = list(ctx.stream_reply([1], 64, think_budget=(100, 0.0)))[-1][1]
+        self.assertEqual(stats['phase1_limit'], 32)
+        self.assertEqual(stats['think_end_reason'], 'answer_reserve')
+        self.assertFalse(stats['think_budget_exhausted'])
+        self.assertTrue(stats['think_forced_close'])
+
+    def test_partial_decode_coverage_excludes_injected_tokens(self):
+        for untimed, timed, rate, accept, pct in ((581, 214, 428.1, 5.63, 26.9),
+                                                 (13640, 656, 180.0, 2.15, 4.6),
+                                                 (13583, 861, 194.2, 2.26, 6.0)):
+            with self.subTest(untimed=untimed), redirect_stderr(io.StringIO()):
+                ctx = self.looping_ctx()
+                ctx.think_loop_note_ids = [9] * 17
+                def generate(prompt, *args, **kwargs):
+                    if prompt[-1] == ctx.id_think_end:
+                        yield 'tokens', list(range(1000, 1000 + timed))
+                        yield 'done', dict(completion_tokens=timed, decode_tps=rate, avg_accept=accept)
+                    else:
+                        yield 'tokens', [ord('x')] * untimed
+
+                ctx.worker.stream_tokens.side_effect = generate
+                stats = list(ctx.stream_reply([1], 32768, think_budget=(16384, 0.0), starts_in_think=True))[-1][1]
+                fields = serve._cache_details(stats)
+                self.assertEqual(stats['completion_tokens'], timed + untimed + 18)
+                self.assertEqual(fields['timing_coverage_pct'], pct)
+                self.assertEqual(fields['partial_decode_tokens_per_second'], rate)
+                self.assertEqual(fields['partial_spec_avg_accept'], accept)
+                self.assertEqual(fields['think_end_reason'], 'loop_guard')
+                self.assertIn(f'decode_partial={rate:.1f} tok/s', serve._log_rates(stats))
 
     def test_automatic_close_preserves_explicit_temperature_on_all_apis(self):
         for path in ('/v1/chat/completions', '/v1/messages', '/v1/responses'):
@@ -182,6 +217,10 @@ class PhaseAccounting(unittest.TestCase):
                 self.assertEqual(stats['completion_tokens'], 128)
                 self.assertEqual(stats['injected_tokens'], 1)
                 first = stats['phase_details'][0]
+                self.assertEqual(stats['think_end_reason'], 'loop_guard')
+                self.assertTrue(stats['think_loop_guard_hit'])
+                self.assertFalse(stats['think_budget_exhausted'])
+                self.assertEqual(serve._cache_details(stats)['timing_scope'], 'full' if native_count == 96 else 'partial')
                 if native_count == 96:
                     self.assertTrue(stats['timing_complete'])
                     self.assertEqual(stats['timed_tokens'], 127)

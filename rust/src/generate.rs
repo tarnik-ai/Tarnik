@@ -297,12 +297,28 @@ fn timings(prompt: usize, phases: &[Phase], injected: usize, stop: Option<String
     if first.native_tokens.is_some() {
         report.prefill = Some(first.prefill_tps);
     }
+    let decode_seconds = |s: &Stats, steps: usize| match s.decode_ms {
+        Some(ms) if ms > 0. => ms / 1000.,
+        _ if s.decode_tps > 0. => steps as f64 / s.decode_tps,
+        _ => 0.,
+    };
     if phases.len() == 1 && phases[0].end != "loop_guard" && first.native_tokens == Some(n) {
         report.decode = Some(first.decode_tps);
         report.accept = Some(first.avg_accept);
         if let Some(ms) = first.decode_ms {
             data["predicted_ms"] = json!(ms);
         }
+        let steps = n.saturating_sub(1);
+        let seconds = decode_seconds(first, steps);
+        let timed = steps > 0 && seconds > 0.;
+        if timed {
+            report.timed_decode_steps = steps;
+            report.timed_decode_seconds = seconds;
+        }
+        data["timing_complete"] = json!(timed);
+        data["timed_tokens"] = json!(if timed { n } else { 0 });
+        data["untimed_tokens"] = json!(if timed { 0 } else { n });
+        data["injected_tokens"] = json!(injected);
         return report;
     }
     let (mut timed, mut decoded, mut seconds, mut accepted) = (0, 0, 0., 0.);
@@ -312,8 +328,8 @@ fn timings(prompt: usize, phases: &[Phase], injected: usize, stop: Option<String
         let s = &phase.stats;
         let k = s.completion_tokens;
         let steps = k.saturating_sub(1);
-        let valid = s.native_tokens == Some(k)
-            && (steps == 0 || s.decode_tps > 0. || s.decode_ms.unwrap_or_default() > 0.);
+        let elapsed = decode_seconds(s, steps);
+        let valid = s.native_tokens == Some(k) && (steps == 0 || elapsed > 0.);
         let mut item = json!({"tokens":k,"end":phase.end,"timed":valid});
         let extra = s.native_tokens.is_some_and(|native| native != k);
         if extra {
@@ -333,10 +349,7 @@ fn timings(prompt: usize, phases: &[Phase], injected: usize, stop: Option<String
             accepted += k as f64 * s.avg_accept;
             if steps > 0 {
                 decoded += steps;
-                seconds += match s.decode_ms {
-                    Some(ms) if ms > 0. => ms / 1000.,
-                    _ => steps as f64 / s.decode_tps,
-                };
+                seconds += elapsed;
             }
         } else if !extra {
             // A discarded native tail has timings, but for a different token count.
@@ -351,7 +364,9 @@ fn timings(prompt: usize, phases: &[Phase], injected: usize, stop: Option<String
             phases.len()
         ));
     }
-    data["timing_complete"] = json!(timed == n);
+    report.timed_decode_steps = decoded;
+    report.timed_decode_seconds = seconds;
+    data["timing_complete"] = json!(timed == n && decoded > 0);
     data["timed_tokens"] = json!(timed);
     data["untimed_tokens"] = json!(n - timed);
     data["injected_tokens"] = json!(injected);
@@ -462,6 +477,7 @@ impl Runtime<'_> {
         let mut thinking = vec![];
         let mut answer = vec![];
         let mut interrupted = false;
+        let mut exhausted = false;
         loop {
             let history = ids.len() - prompt;
             let req = Generation {
@@ -541,6 +557,9 @@ impl Runtime<'_> {
             } else {
                 "engine_stop"
             };
+            if phases.is_empty() {
+                exhausted = decoder.think && end == "limit" && first_limit == opts.budget;
+            }
             phases.push(Phase { stats, end });
             let left = room - history - n;
             if stopped || left == 0 || (!loop_hit && (n < limit || limit == room - history)) {
@@ -581,6 +600,28 @@ impl Runtime<'_> {
         decoder.flush(true).map_err(EngineError::Server)?;
         decoder.content("", true);
         let mut report = timings(prompt, &phases, injected, decoder.stop.matched.take());
+        let loop_guard = phases.iter().any(|p| p.end == "loop_guard");
+        let forced = injected > 0;
+        let reason = if loop_guard {
+            Some("loop_guard")
+        } else if exhausted {
+            Some("budget_exhausted")
+        } else if forced {
+            Some("answer_reserve")
+        } else if opts.thinking() && !decoder.think {
+            Some("natural")
+        } else {
+            None
+        };
+        if opts.thinking() || forced {
+            report.details["think_budget_exhausted"] = json!(exhausted);
+            report.details["think_loop_guard_hit"] = json!(loop_guard);
+            report.details["think_forced_close"] = json!(forced);
+            report.details["phase1_limit"] = json!(first_limit);
+            if let Some(reason) = reason {
+                report.details["think_end_reason"] = json!(reason);
+            }
+        }
         if phases.len() > 1 {
             let first = phases[0].stats.completion_tokens;
             let last = &phases.last().unwrap().stats;
@@ -591,11 +632,16 @@ impl Runtime<'_> {
             };
             crate::diagnostics::line(format_args!(
                 "[gen] thinking-budget think_budget_hit={} phase1_hit_max_new={} budget={budget} room={room} \
-                 phase1={first} close={injected} phase2={} phase2_prefill={:.0} tok/s",
-                u8::from(injected > 0),
+                 phase1={first} close={injected} phase2={} phase2_prefill={:.0} tok/s \
+                 think_end_reason={} think_budget_exhausted={} think_loop_guard_hit={} think_forced_close={} phase1_limit={first_limit}",
+                u8::from(forced),
                 u8::from(first >= first_limit),
                 last.completion_tokens,
-                last.prefill_tps
+                last.prefill_tps,
+                reason.unwrap_or("unknown"),
+                u8::from(exhausted),
+                u8::from(loop_guard),
+                u8::from(forced)
             ));
         }
         report.truncated = interrupted
@@ -666,6 +712,47 @@ mod tests {
     }
 
     #[test]
+    fn partial_rates_exclude_untimed_and_injected_tokens() {
+        for (missing, timed, rate, accept, percent) in [
+            (581, 214, 428.1, 5.63, 26.9),
+            (13640, 656, 180.0, 2.15, 4.6),
+            (13583, 861, 194.2, 2.26, 6.0),
+        ] {
+            let phases = [
+                Phase {
+                    stats: Stats {
+                        completion_tokens: missing,
+                        native_tokens: Some(missing + 1),
+                        decode_ms: Some(100.),
+                        ..Stats::default()
+                    },
+                    end: "loop_guard",
+                },
+                Phase {
+                    stats: Stats {
+                        completion_tokens: timed,
+                        native_tokens: Some(timed),
+                        decode_tps: rate,
+                        avg_accept: accept,
+                        ..Stats::default()
+                    },
+                    end: "eos",
+                },
+            ];
+            let result = timings(1, &phases, 18, None);
+            assert_eq!(result.completion, missing + timed + 18);
+            assert_eq!(result.timed_decode_steps, timed - 1);
+            assert_eq!(result.timing_scope(), "partial");
+            let rates = result.rates();
+            assert!(rates.contains("decode=n/a tok/s accept=n/a"));
+            assert!(rates.contains(&format!(
+                "decode_partial={rate:.1} tok/s accept_partial={accept:.2}x"
+            )));
+            assert!(rates.contains(&format!("timing_coverage_pct={percent:.1}")));
+        }
+    }
+
+    #[test]
     fn phases_count_decode_steps_without_first_or_injected_tokens() {
         let phase = |n, native, ms| Phase {
             stats: Stats {
@@ -681,6 +768,7 @@ mod tests {
         assert_eq!(result.completion, 128);
         assert!((result.decode.unwrap() - 125. / 0.06).abs() < 0.0001);
         assert_eq!(result.details["timed_tokens"], 127);
+        assert_eq!(result.timing_scope(), "full");
         let result = timings(34, &[phase(96, 100, 40.), phase(31, 31, 20.)], 1, None);
         assert_eq!(result.details["timed_tokens"], 31);
         assert_eq!(result.details["untimed_tokens"], 96);

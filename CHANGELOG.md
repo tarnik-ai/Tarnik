@@ -3,6 +3,19 @@
 Versions use `MAJOR.MINOR.PATCH`: incompatible changes increase MAJOR, compatible functionality increases MINOR, and each independent bug fix increments PATCH. Before 1.0, MINOR may include incompatible changes; document them explicitly. Build identity also records the Git short commit. The worker currently prints it as `tarnik-VERSION-COMMIT`, and the Linux install directory includes the version, short commit and content digest.
 版本使用 `主版本.次版本.修订版本`：不兼容变更增加主版本，兼容的功能增加次版本，每修复一个独立问题增加修订版本。1.0 之前，次版本也可能包含不兼容变更，须明确记录。构建身份另含 Git 短提交号；当前推理进程显示为 `tarnik-版本-提交号`，Linux 安装目录还包含内容摘要。
 
+## Tarnik AI Inference Engine 0.7.3 · 2027-01-02
+
+[Release / 发布页](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.3) · [Changes / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.7.2...v0.7.3)
+
+- The Rust and Python servers now distinguish full, partial and unavailable [decode timings](docs/api-usage-timings.md#decode-coverage). For example, 656 timed tokens out of 14,296 generated tokens give 4.6% coverage. The chat UI labels the partial rate. For comparisons, select `timing_scope` = `full`. Existing rate fields can include partial measurements.
+- Rust 和 Python 服务端区分完整、局部和不可用的[解码计时](docs/api-usage-timings.md#decode-coverage)。例如，模型生成 14,296 个 token，其中 656 个有计时，覆盖率为 4.6%。聊天界面会标明局部速度。比较整次请求的解码速度时，请筛选 `timing_scope` 为 `full` 的记录。旧速度字段仍可能包含局部值。
+
+- `think_end_reason` distinguishes a natural close, budget exhaustion, a reserved answer and a loop guard. The legacy `think_budget_hit` log field records an inserted close. [Telemetry and Prometheus](docs/api-telemetry.md#last-completed-request) expose the last measurement and matched decode step and time counters.
+- `think_end_reason` 区分自然结束、预算耗尽、为回答预留空间和循环保护。旧日志字段 `think_budget_hit` 仍表示服务端插入了闭合标记。[遥测和 Prometheus](docs/api-telemetry.md#last-completed-request) 可查最近一次计时，以及统计范围一致的累计解码步数和耗时。
+
+- Rust startup logs show one resolved setting per line. The API key is represented by `api_key_set`. Review local paths and launch arguments before sharing logs.
+- Rust 服务端启动时逐行记录实际生效的设置，用 `api_key_set` 表示是否配置了 API 密钥。分享日志前请检查本地路径和启动参数。
+
 ## Tarnik AI Inference Engine 0.7.2 · 2027-01-02
 
 [Release / 发布页](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.2) · [Changes / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.7.1...v0.7.2)

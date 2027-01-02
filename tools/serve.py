@@ -2075,7 +2075,46 @@ def _validate_body(body: Any, kind: str) -> Optional[str]:
     return None
 
 
-def _cache_details(stats: Dict[str, Any]) -> Dict[str, Any]:
+# Tarnik: only pair decode steps with durations for the same accepted tokens.
+def _decode_work(stats: Dict[str, Any]) -> Tuple[int, float]:
+    if 'phase_details' in stats:
+        return stats.get('_decode_steps', 0), stats.get('_decode_seconds', 0.0)
+    steps = int(stats.get('completion_tokens', 0)) - 1
+    if steps <= 0 or stats.get('timing_complete') is False:
+        return 0, 0.0
+    ms = stats.get('decode_ms') or 0.0
+    rate = stats.get('decode_tps') or 0.0
+    if ms > 0 and math.isfinite(ms):
+        return steps, ms / 1000
+    if rate > 0 and math.isfinite(rate):
+        return steps, steps / rate
+    return 0, 0.0
+
+
+def _timing_fields(stats: Dict[str, Any]) -> Dict[str, Any]:
+    steps, seconds = _decode_work(stats)
+    injected = stats.get('injected_tokens', 0)
+    total = stats.get('completion_tokens', 0) - injected
+    timed = stats.get('timed_tokens', total if steps else 0)
+    complete = steps > 0 and timed == total and stats.get('timing_complete') is not False
+    scope = 'full' if complete else 'partial' if steps else 'unavailable'
+    out = dict(timing_scope=scope, timing_complete=complete, timed_tokens=timed,
+               untimed_tokens=total - timed, injected_tokens=injected)
+    if total > 0:
+        out['timing_coverage_pct'] = round(1000 * timed / total) / 10
+    if steps:
+        rate = stats.get('decode_tps') or steps / seconds
+        out[scope + '_decode_tokens_per_second'] = round(rate, 2)
+        if 'avg_accept' in stats:
+            out[scope + '_spec_avg_accept'] = round(stats['avg_accept'], 2)
+    for key in ('think_end_reason', 'think_budget_exhausted', 'think_loop_guard_hit',
+                'think_forced_close', 'phase1_limit'):
+        if key in stats:
+            out[key] = stats[key]
+    return out
+
+
+def _cache_details(stats: Dict[str, Any], *, chat: bool = False) -> Dict[str, Any]:
     """llama.cpp-style timings extension from the engine's per-request truth.
 
     cache_n  : prompt tokens served from the prefix cache (reused)
@@ -2098,10 +2137,24 @@ def _cache_details(stats: Dict[str, Any]) -> Dict[str, Any]:
         out["predicted_ms"] = round(float(stats.get("decode_ms") or 0.0), 2)
     if "reprefill_ms" in stats:
         out["reprefill_ms"] = round(float(stats.get("reprefill_ms") or 0.0), 2)
-    for key in ("phases", "timing_complete", "timed_tokens", "untimed_tokens", "injected_tokens", "phase_details"):
+    # A legacy four-column DONE has always produced {} on Responses.
+    if chat or out or 'timing_complete' in stats or 'think_end_reason' in stats:
+        out.update(_timing_fields(stats))
+    for key in ("phases", "phase_details"):
         if key in stats:
             out[key] = stats[key]
     return out
+
+
+def _reply_stats(stats: Dict[str, Any], starts_in_think: bool, in_think: bool, limit: int) -> Dict[str, Any]:
+    # With no guard, reserve or budget the HTTP decoder alone observes the natural close.
+    if not stats or not starts_in_think or 'phase1_limit' in stats:
+        return stats
+    result = dict(stats, phase1_limit=limit, think_budget_exhausted=False,
+                  think_loop_guard_hit=False, think_forced_close=False)
+    if not in_think:
+        result['think_end_reason'] = 'natural'
+    return result
 
 
 def _untimed_stats(consumed: int) -> Dict[str, Any]:
@@ -2112,17 +2165,28 @@ def _untimed_stats(consumed: int) -> Dict[str, Any]:
 
 def _log_rates(stats: Dict[str, Any]) -> str:
     pf = f"{stats['prefill_tps']:.0f}" if 'prefill_tps' in stats else "n/a"
-    dec = f"{stats['decode_tps']:.1f}" if 'decode_tps' in stats else "n/a"
-    acc = f"{stats['avg_accept']:.2f}x" if 'avg_accept' in stats else "n/a"
-    rates = f"prefill={pf} tok/s decode={dec} tok/s accept={acc}"
-    if 'timing_complete' in stats:
-        rates += (f" timing_complete={int(stats['timing_complete'])} timed_tokens={stats['timed_tokens']}"
-                  f" untimed_tokens={stats['untimed_tokens']} injected_tokens={stats['injected_tokens']}")
+    timing = _timing_fields(stats)
+    scope = timing['timing_scope']
+    rate = stats.get('decode_tps') or timing.get(scope + '_decode_tokens_per_second')
+    dec = f"{rate:.1f}" if rate else 'n/a'
+    acc = f"{stats['avg_accept']:.2f}x" if 'avg_accept' in stats else 'n/a'
+    rates = f"prefill={pf} tok/s "
+    if scope != 'full':
+        rates += 'decode=n/a tok/s accept=n/a'
+    if scope == 'partial':
+        rates += f' decode_partial={dec} tok/s accept_partial={acc}'
+    elif scope == 'full':
+        rates += f'decode={dec} tok/s accept={acc}'
+    rates += (f" timing_scope={scope} timing_coverage_pct={timing.get('timing_coverage_pct', 'n/a')}"
+              f" timing_complete={int(timing['timing_complete'])} timed_tokens={timing['timed_tokens']}"
+              f" untimed_tokens={timing['untimed_tokens']} injected_tokens={timing['injected_tokens']}")
+    if 'think_end_reason' in timing:
+        rates += f" think_end_reason={timing['think_end_reason']}"
     return rates
 
 
 def _chat_timings(stats: Dict[str, Any], prompt_tokens: int, completion_tokens: int) -> Dict[str, Any]:
-    timings = dict(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, **_cache_details(stats))
+    timings = dict(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, **_cache_details(stats, chat=True))
     for source, field in (("prefill_tps", "prefill_tokens_per_second"),
                           ("decode_tps", "decode_tokens_per_second"), ("avg_accept", "spec_avg_accept")):
         if source in stats:
@@ -2216,6 +2280,9 @@ class ServerContext:
         self.last_decode_tps: Optional[float] = None
         self.last_avg_accept: Optional[float] = None
         self.last_timing_complete: Optional[bool] = None
+        self.last_timing = {"timing_scope": "unavailable"}
+        self.timed_decode_steps = 0
+        self.timed_decode_seconds = 0.0
         self.last_finish_reason: str = ""
         self.last_stop_reason = ""
         self.last_response_id = ""
@@ -2290,7 +2357,15 @@ class ServerContext:
                     self.last_prefill_tps = stats.get("prefill_tps")
                     self.last_decode_tps = stats.get("decode_tps")
                     self.last_avg_accept = stats.get("avg_accept")
-                    self.last_timing_complete = stats.get("timing_complete")
+                    self.last_timing = _timing_fields(stats)
+                    self.last_timing_complete = self.last_timing['timing_complete']
+                    steps, seconds = _decode_work(stats)
+                    self.timed_decode_steps += steps
+                    self.timed_decode_seconds += seconds
+                else:
+                    self.last_timing = {"timing_scope": "unavailable"}
+                    self.last_timing_complete = None
+                    self.last_decode_tps = self.last_prefill_tps = self.last_avg_accept = None
                 if finish_reason:
                     self.last_finish_reason = finish_reason
 
@@ -2320,6 +2395,9 @@ class ServerContext:
                 "last_stop_reason": self.last_stop_reason,
                 "last_response_id": self.last_response_id,
             }
+            for key, value in self.last_timing.items():
+                name = key.replace('decode_tokens_per_second', 'decode_tps').replace('spec_avg_accept', 'avg_accept')
+                snap['last_' + name] = value
             live = getattr(self.worker, "live_decode", None)
             if isinstance(live, tuple):
                 start, count = live
@@ -2370,6 +2448,8 @@ class ServerContext:
             ps, cs = self.prompt_seconds_total, self.completion_seconds_total
             nd, req, active = self.decode_total, self.requests_total, self.active_requests
             pre, dec = self.last_prefill_tps, self.last_decode_tps
+            timing = self.last_timing
+            steps, seconds = self.timed_decode_steps, self.timed_decode_seconds
         lines: List[str] = []
 
         def metric(name: str, kind: str, help_: str, val: Any) -> None:
@@ -2389,7 +2469,21 @@ class ServerContext:
         if pre is not None:
             metric("llamacpp:prompt_tokens_seconds", "gauge", "Average prompt processing speed (token/s).", round(pre, 2))
         if dec is not None:
-            metric("llamacpp:predicted_tokens_seconds", "gauge", "Average generation speed (token/s).", round(dec, 2))
+            metric("llamacpp:predicted_tokens_seconds", "gauge", "Last generation speed, possibly partial (token/s).", round(dec, 2))
+        metric('tarnik_timed_decode_steps_total', 'counter', 'Decode steps with matched timing.', steps)
+        metric('tarnik_timed_decode_seconds_total', 'counter', 'Seconds for matched decode steps.', seconds)
+        for key, name in (('timing_complete', 'decode_timing_complete'),
+                          ('think_loop_guard_hit', 'thinking_loop_guard_hit'),
+                          ('think_budget_exhausted', 'thinking_budget_exhausted')):
+            if key in timing:
+                metric('tarnik_last_' + name, 'gauge', 'Last request ' + name + '.', int(timing[key]))
+        timed = timing.get('timed_tokens', 0)
+        total = timed + timing.get('untimed_tokens', 0)
+        if total:
+            metric('tarnik_last_decode_timing_coverage_ratio', 'gauge', 'Timed fraction of generated tokens.', timed / total)
+        rate_key = timing['timing_scope'] + '_decode_tokens_per_second'
+        if rate_key in timing:
+            metric('tarnik_last_' + rate_key, 'gauge', 'Last scoped generation speed (token/s).', dec or timing[rate_key])
         return "\n".join(lines) + "\n"
 
     def model_details(self) -> Dict[str, Any]:
@@ -2589,6 +2683,7 @@ class ServerContext:
         else:
             max_new = room
         cap_first = max_new
+        exhausted = False
         written: List[int] = []  # Exactly the tokens yielded so far; the next generation's prompt ends with them
         think_toks: List[int] = []
         answer_toks: List[int] = []
@@ -2672,6 +2767,8 @@ class ServerContext:
             phases.append((n_new, stats))
             reasons.append("loop_guard" if loop_hit else "eos" if stopped else
                            "limit" if n_new >= max_new else "engine_stop")
+            if len(phases) == 1:
+                exhausted = bool(in_think and reasons[0] == 'limit' and think_budget and cap_first == think_budget[0])
             left = room - len(written)
             if stopped or left <= 0 or (not loop_hit and (budget <= 0 or n_new < max_new)):
                 break
@@ -2701,8 +2798,15 @@ class ServerContext:
                     run = growing_answer_tail(self.tokenizer.decode(written[-8192:], skip_special_tokens=False))
                     if run >= 8:
                         sys.stderr.write(f"[warn] growing_answer_tail tokens={len(written)} consecutive={run}\n")
+        guarded = 'loop_guard' in reasons
+        think_end = ('loop_guard' if guarded else 'budget_exhausted' if exhausted else
+                     'answer_reserve' if close_len else 'natural' if not in_think else None)
+        thinking = dict(think_budget_exhausted=exhausted, think_loop_guard_hit=guarded,
+                        think_forced_close=bool(close_len), phase1_limit=cap_first)
+        if think_end:
+            thinking['think_end_reason'] = think_end
         if len(phases) == 1 and not loop_hit:
-            yield ("done", phases[0][1])
+            yield ("done", {**stats, **thinking} if stats else stats)
             return
 
         # Each generation's first token belongs to prefill. Native drain stats
@@ -2744,7 +2848,8 @@ class ServerContext:
             sys.stderr.write(f"[warn] phase_stats_missing phases={genuine_missing}/{len(phases)} tokens={genuine_untimed}\n")
         done: Dict[str, Any] = {
             "completion_tokens": len(written), "phases": len(phases), "phase_details": details,
-            "timing_complete": not missing, "timed_tokens": timed_tokens,
+            **thinking, "_decode_steps": decoded, "_decode_seconds": dec_sec,
+            "timing_complete": not missing and decoded > 0, "timed_tokens": timed_tokens,
             "untimed_tokens": untimed_tokens, "injected_tokens": close_len,
         }
         if len(phases) == 1:
@@ -2759,7 +2864,10 @@ class ServerContext:
             f"[gen] thinking-budget think_budget_hit={1 if close_len else 0} "
             f"phase1_hit_max_new={int(n_first >= cap_first)} budget={budget} room={room} "
             f"phase1={n_first} close={close_len} phase2={n_last} "
-            f"phase2_prefill={float(st_last.get('prefill_tps', 0.0)):.0f} tok/s\n"
+            f"phase2_prefill={float(st_last.get('prefill_tps', 0.0)):.0f} tok/s "
+            f"think_end_reason={think_end or 'unknown'} think_budget_exhausted={int(exhausted)} "
+            f"think_loop_guard_hit={int(guarded)} think_forced_close={int(bool(close_len))} "
+            f"phase1_limit={cap_first}\n"
         )
         if "prefill_tps" in st_first:
             done["prefill_tps"] = st_first["prefill_tps"]
@@ -4000,7 +4108,7 @@ def make_handler(ctx: ServerContext):
                         )
                         for ev_type, payload in gen:
                             if ev_type == "done":
-                                stats = payload
+                                stats = _reply_stats(payload, starts_in_think, in_think, max_tokens)
                                 break
                             if ev_type == "cancelled" or self._peer_closed():
                                 self.close_connection = True
@@ -4194,7 +4302,8 @@ def make_handler(ctx: ServerContext):
                 )
                 for ev_type, payload in gen:
                     if ev_type == "done":
-                        stats = payload; break
+                        stats = _reply_stats(payload, starts_in_think, in_think, max_tokens)
+                        break
                     if ev_type == "cancelled" or not alive or self._peer_closed():
                         stop_reason = "cancelled"
                         return
@@ -4534,7 +4643,7 @@ def make_handler(ctx: ServerContext):
                 )
                 for ev_type, payload in gen:
                     if ev_type == "done":
-                        stats = payload
+                        stats = _reply_stats(payload, starts_in_think, in_think, max_tokens)
                         break
                     if ev_type == "cancelled" or not alive or self._peer_closed():
                         self.close_connection = True
@@ -4720,7 +4829,7 @@ def make_handler(ctx: ServerContext):
                 )
                 for ev_type, payload in gen:
                     if ev_type == "done":
-                        stats = payload
+                        stats = _reply_stats(payload, starts_in_think, in_think, max_tokens)
                         break
                     if ev_type == "cancelled" or not client_alive or self._peer_closed():
                         finish_reason = "cancelled"
@@ -4955,7 +5064,7 @@ def make_handler(ctx: ServerContext):
                     )
                     for ev_type, payload in gen:
                         if ev_type == "done":
-                            stats = payload
+                            stats = _reply_stats(payload, starts_in_think, in_think, max_tokens)
                             break
                         if ev_type == "cancelled" or self._peer_closed():
                             self.close_connection = True

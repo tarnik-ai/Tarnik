@@ -173,9 +173,7 @@ impl Nano {
         }
         reply.push(false, &String::from_utf8_lossy(&pending));
         let end = if eos { "eos" } else { "limit" };
-        let timed = stats.prefill_ms.is_some() && stats.decode_ms.is_some();
         let mut report = timings(input.ids.len(), &[Phase { stats, end }], 0, None);
-        report.details["timing_complete"] = Value::Bool(timed);
         report.accept = None;
         report.truncated = !eos;
         report.stop_reason = if eos { "eos" } else { "max_tokens" };
@@ -265,6 +263,9 @@ assert input() == "QUIT"
         assert_eq!(json["choices"][0]["finish_reason"], "stop");
         assert_eq!(json["usage"]["completion_tokens"], 8);
         assert!(json["timings"]["spec_avg_accept"].is_null());
+        assert_eq!(json["timings"]["timing_scope"], "unavailable");
+        assert_eq!(json["timings"]["timing_complete"], false);
+        assert_eq!(json["timings"]["untimed_tokens"], 8);
         worker.stop().await;
     }
 }

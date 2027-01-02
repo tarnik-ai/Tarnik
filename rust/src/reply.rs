@@ -19,25 +19,90 @@ pub struct Report {
     pub prefill: Option<f64>,
     pub decode: Option<f64>,
     pub accept: Option<f64>,
+    // Matched decode work only, excluding the first token of each generation.
+    pub timed_decode_steps: usize,
+    pub timed_decode_seconds: f64,
     pub details: Value,
     pub truncated: bool,
     pub stop: Option<String>,
 }
 
 impl Report {
+    pub fn timing_scope(&self) -> &'static str {
+        if self.timed_decode_steps == 0 {
+            "unavailable"
+        } else if self.details["timing_complete"] == true {
+            "full"
+        } else {
+            "partial"
+        }
+    }
+
+    pub fn coverage(&self) -> Option<f64> {
+        let timed = self.details["timed_tokens"].as_u64()?;
+        let total = timed + self.details["untimed_tokens"].as_u64()?;
+        if total == 0 {
+            return None;
+        }
+        Some(timed as f64 / total as f64)
+    }
+
+    pub fn scoped_decode(&self) -> Option<f64> {
+        if self.timed_decode_steps == 0 {
+            return None;
+        }
+        Some(
+            self.decode
+                .filter(|v| *v > 0.)
+                .unwrap_or(self.timed_decode_steps as f64 / self.timed_decode_seconds),
+        )
+    }
+
+    fn add_timing_fields(&mut self) {
+        let scope = self.timing_scope();
+        self.details["timing_scope"] = json!(scope);
+        if let Some(fraction) = self.coverage() {
+            self.details["timing_coverage_pct"] = json!((fraction * 1000.).round_ties_even() / 10.);
+        }
+        if let Some(rate) = self.scoped_decode() {
+            self.details[format!("{scope}_decode_tokens_per_second")] =
+                json!((rate * 100.).round_ties_even() / 100.);
+            if let Some(accept) = self.accept {
+                self.details[format!("{scope}_spec_avg_accept")] =
+                    json!((accept * 100.).round_ties_even() / 100.);
+            }
+        }
+    }
+
     pub(crate) fn rates(&self) -> String {
         let show = |value: Option<f64>, precision, suffix: &str| {
             value
                 .map(|v| format!("{v:.precision$}{suffix}"))
                 .unwrap_or_else(|| "n/a".into())
         };
+        let scope = self.timing_scope();
+        let full = scope == "full";
         let mut rates = format!(
             "prefill={} tok/s decode={} tok/s accept={}",
             show(self.prefill, 0, ""),
-            show(self.decode, 1, ""),
-            show(self.accept, 2, "x")
+            show(self.scoped_decode().filter(|_| full), 1, ""),
+            show(self.accept.filter(|_| full), 2, "x")
         );
+        if scope == "partial" {
+            rates.push_str(&format!(
+                " decode_partial={} tok/s accept_partial={}",
+                show(self.scoped_decode(), 1, ""),
+                show(self.accept, 2, "x")
+            ));
+        }
+        rates.push_str(&format!(
+            " timing_scope={scope} timing_coverage_pct={}",
+            show(self.coverage().map(|v| v * 100.), 1, "")
+        ));
         let d = &self.details;
+        if let Some(reason) = d["think_end_reason"].as_str() {
+            rates.push_str(&format!(" think_end_reason={reason}"));
+        }
         if let Some(complete) = d["timing_complete"].as_bool() {
             rates.push_str(&format!(
                 " timing_complete={} timed_tokens={} untimed_tokens={} injected_tokens={}",
@@ -367,6 +432,7 @@ impl<'a> Reply<'a> {
         let mut usage = report.usage(self.options.api);
         let model = &self.options.model;
         report.response_id = self.id.clone();
+        report.add_timing_fields();
         match self.options.api {
             Api::Chat => {
                 let reason = if has_tools {
@@ -415,6 +481,21 @@ impl<'a> Reply<'a> {
                 };
                 let mut response = json!({"id":self.id,"object":"response","created_at":self.created,"status":status,"model":model,
                     "output":self.items,"output_text":self.text,"usage":usage,"timings":report.details});
+                // A legacy four-column DONE has always produced {} on Responses.
+                if report.stop.is_none()
+                    && [
+                        "cache_n",
+                        "prompt_n",
+                        "prompt_ms",
+                        "predicted_ms",
+                        "phases",
+                        "think_end_reason",
+                    ]
+                    .iter()
+                    .all(|key| report.details.get(key).is_none())
+                {
+                    response["timings"] = json!({});
+                }
                 if report.truncated {
                     response["incomplete_details"] = json!({"reason":"max_output_tokens"});
                 }

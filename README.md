@@ -12,14 +12,15 @@ The Linux SM86 source build runs Qwen4-35B-A3B with the [Rust server](rust/READM
 
 | Source | What to use it for |
 | --- | --- |
-| [0.7.2](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.2) · latest | CUDA IQ loads the vision encoder before placing experts. Use [CPU vision](rust/README.md#build-and-preview) to keep the encoder in system RAM. |
+| [0.7.3](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.3) · latest | Check [decode coverage](docs/api-usage-timings.md#decode-coverage) before comparing speeds. Chat marks partial rates and startup logs show the resolved settings. |
+| [0.7.2](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.2) · previous | CUDA IQ loads the vision encoder before placing experts. Use [CPU vision](rust/README.md#build-and-preview) to keep the encoder in system RAM. |
 | [0.7.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1) · previous | Unified `tarnik` CLI, `qwen4` compatibility and versioned Linux SM86 user installation. Build the CLI, server and worker together from source. |
 | [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1) · previous | Configurable [browser access](docs/SAFETY.md#browser-access-and-cors), images in Responses and Messages, [live telemetry](docs/api-telemetry.md#live-generation) and [optional CUDA IQ cache modes](docs/native-stdin.md). |
 | [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0) · previous | [Rust CLI and TOML profiles](rust/README.md#cli-and-profiles), shared Linux model directories and [Agent-Venus on CUDA IQ](docs/gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq). |
 | [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1) | Earlier source and Windows packages, including the optional [Rust server](rust/README.md). Keep the matching worker and server together for rollback. |
 | [0.5.0-rc.2](docs/releases/0.5.0/RELEASE-READINESS.md) · [`f75adc0`](https://github.com/tarnik-ai/Tarnik/commit/f75adc0e7a988347a72f8913ba939868c396d8f5) | Separate Python and native engine trial. Use its matching source and binaries only after the release and checksums are available. |
 
-[Version 0.7.2](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.2) ships a source archive, `SHA256SUMS.txt` and a [Linux SM86 build and launch helper](https://github.com/tarnik-ai/Tarnik/blob/v0.7.2/tools/tarnik-linux-sm86.sh). Build the worker and Rust components from the same tag. Reuse your model files. The binary updater cannot install this source release. Keep your previous executables and settings for rollback. See the [bilingual changelog](CHANGELOG.md) and [instance telemetry](docs/api-telemetry.md).
+[Version 0.7.3](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.3) ships a source archive, `SHA256SUMS.txt` and a [Linux SM86 build and launch helper](https://github.com/tarnik-ai/Tarnik/blob/v0.7.3/tools/tarnik-linux-sm86.sh). Build the worker and Rust components from the same tag. Reuse your model files. The binary updater cannot install this source release. Keep your previous executables and settings for rollback. See the [bilingual changelog](CHANGELOG.md) and [instance telemetry](docs/api-telemetry.md).
 
 **Upgrading from 0.6.0** requires an API key for non-loopback listeners and cross-origin requests. Check your launch settings before restarting. See the [test results and limitations](upstream-assets-research-report.md#工作区实施与验收).
 

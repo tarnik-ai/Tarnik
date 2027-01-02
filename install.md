@@ -4,7 +4,7 @@
 
 请帮我安装并验证 [Tarnik AI Inference Engine](https://github.com/tarnik-ai/Tarnik)（独立公开项目，源自 qwen4_fast）。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
 
-本文使用 Tarnik AI Inference Engine 0.7.2 源码。请记录 `git rev-parse HEAD` 的结果，便于核对构建和回退。Linux SM86 优先构建 [Rust 服务端和 Rust Host](rust/README.md)。Python 回退路径可复用现有模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
+本文使用 Tarnik AI Inference Engine 0.7.3 源码。请记录 `git rev-parse HEAD` 的结果，便于核对构建和回退。Linux SM86 优先构建 [Rust 服务端和 Rust Host](rust/README.md)。Python 回退路径可复用现有模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
 
 ## 1. 先问我
 

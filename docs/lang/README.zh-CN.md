@@ -22,6 +22,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ## 快速开始
 
+- **[0.7.3 源码版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.3)** 聊天界面标明局部解码速度及计时覆盖率。比较速度前请核对[计时范围](../api-usage-timings.md#decode-coverage)。[实例遥测](../api-telemetry.md#last-completed-request) 可区分思考预算耗尽和循环保护，Rust 服务端会逐行记录启动配置。
 - **[0.7.2 源码版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.2)** 修复 CUDA IQ 加载视觉投影时显存不足的问题。使用 GPU 视觉时，引擎先加载视觉模块，再分配专家权重。使用 CPU 视觉时，给 Rust 启动器传入 `--mmproj 路径 --vision-cpu`，编码器权重只占用系统内存。参见[启动预览](../../rust/README.md#build-and-preview)。
 - **[0.7.1 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1)** 统一使用 `tarnik`，保留 `qwen4` 别名。Linux SM86 升级时请运行 `bash tools/tarnik-linux-sm86.sh build`，再按下文安装命令。每个用户只管理一个后台服务，切换端口或服务端前请执行 `tarnik stop`。
 - **正式版 [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1)** 新增 `--cors`、Responses 和 Messages 图像输入、[生成中实时遥测](../api-telemetry.md#live-generation)及 [CUDA IQ 可选缓存模式](../native-stdin.md)。请用同一提交构建服务端和推理进程。参见[实测结果和限制](../../upstream-assets-research-report.md#工作区实施与验收)。
@@ -29,7 +30,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 - **历史版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 保留源码和 Windows 安装包。升级前请保留旧版目录和配置，回退时用原来的推理进程和服务端重新启动。
 - **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
 
-0.7.2 提供源码、[Linux SM86 构建启动脚本](https://github.com/tarnik-ai/Tarnik/blob/v0.7.2/tools/tarnik-linux-sm86.sh)和校验文件。请按[安装说明](../../install.md)从同一标签构建，复用已有模型。
+0.7.3 提供源码、[Linux SM86 构建启动脚本](https://github.com/tarnik-ai/Tarnik/blob/v0.7.3/tools/tarnik-linux-sm86.sh)和校验文件。请按[安装说明](../../install.md)从同一标签构建，复用已有模型。
 
 **从 0.6.0 升级前**，若要监听非回环地址或允许网页跨域访问，请先设置 `QWEN4_API_KEY`。
 
@@ -41,7 +42,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ### 其他版本的预编译安装方式
 
-以下命令依赖对应平台的预编译引擎，不适用于 0.6.0、0.6.1、0.7.1 和 0.7.2 源码版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
+以下命令依赖对应平台的预编译引擎，不适用于 0.6.0、0.6.1、0.7.1、0.7.2 和 0.7.3 源码版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
 
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash

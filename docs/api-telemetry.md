@@ -28,6 +28,20 @@ phase. The estimate includes delivery delays and can change between batches.
 Use the final engine timings for benchmarking. Neither SSE event counts nor
 visible characters measure generated tokens.
 
+## Last completed request
+
+`/v1/telemetry` and its aliases, including `/metrics.json`, describe the last request independently of the active worker estimate. Use `last_timing_scope` to select `last_full_decode_tps` and `last_full_avg_accept` for complete measurements or `last_partial_decode_tps` and `last_partial_avg_accept` for local measurements. The unavailable scope has no scoped rates. Existing `last_decode_tps` and `last_avg_accept` can contain partial values. Do not promote them to complete measurements when `last_timing_complete` is false.
+
+`last_timing_coverage_pct`, `last_timed_tokens`, `last_untimed_tokens` and `last_injected_tokens` follow the [request timing rules](api-usage-timings.md#decode-coverage). When applicable, `last_think_end_reason`, `last_think_budget_exhausted`, `last_think_loop_guard_hit`, `last_think_forced_close` and `last_phase1_limit` describe the last request, independent of the server default `reasoning_budget_tokens`.
+
+Prometheus `/metrics` retains `llamacpp:*` for existing consumers. `llamacpp:predicted_tokens_seconds` can cover a subset of stages. New gauges distinguish the last full or partial measurement.
+
+- `tarnik_last_full_decode_tokens_per_second` or `tarnik_last_partial_decode_tokens_per_second` appears only for its corresponding scope.
+- `tarnik_last_decode_timing_complete` is 0 or 1 when known. `tarnik_last_decode_timing_coverage_ratio` uses a 0–1 fraction of generated tokens, excluding injected tokens.
+- `tarnik_last_thinking_loop_guard_hit` and `tarnik_last_thinking_budget_exhausted` are 0 or 1 when applicable.
+
+For cumulative throughput, divide the increase in `tarnik_timed_decode_steps_total` by the increase in `tarnik_timed_decode_seconds_total` over the same window when the latter is positive. Both counters cover exactly the same steps, including measured portions of partial replies. They exclude prefill, the first token of each stage, forced closures and untimed stages. A legacy worker rate can supply the duration for its measured steps. The legacy total output counter includes tokens outside that measured set.
+
 ## Runtime fields
 
 These fields extend the existing build, device, cache, sampling, vision and

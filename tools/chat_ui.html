@@ -3064,15 +3064,33 @@
       return m;
     }
     function caretEl() { const s = el('span', 'caret'); s.setAttribute('aria-hidden', 'true'); return s; }
+    function decodeStats(t, last = false) {
+      const scope = last ? t.last_timing_scope : t.timing_scope;
+      const complete = last ? t.last_timing_complete : t.timing_complete;
+      const partial = scope === 'partial' || (!scope && complete === false);
+      const prefix = (last ? 'last_' : '') + (partial ? 'partial_' : 'full_');
+      const rate = last ? t[prefix + 'decode_tps'] ?? t.last_decode_tps ?? t.decode_tps
+                        : t[prefix + 'decode_tokens_per_second'] ?? t.decode_tokens_per_second ?? t.decode_tps;
+      const accept = last ? t[prefix + 'avg_accept'] ?? t.last_avg_accept
+                          : t[prefix + 'spec_avg_accept'] ?? t.spec_avg_accept ?? t.avg_accept;
+      if (scope === 'unavailable' || !(Number(rate) > 0)) return { tps: 0, accept: 0, timingScope: 'unavailable' };
+      return { tps: Number(rate), accept: Number(accept) || 0, timingScope: partial ? 'partial' : 'full',
+               coverage: last ? t.last_timing_coverage_pct : t.timing_coverage_pct };
+    }
+    function timingNote(s) {
+      if (s.timingScope !== 'partial') return '';
+      return Number.isFinite(s.coverage) ? ` (partial, ${s.coverage.toFixed(1)}% covered)` : ' (partial)';
+    }
     function statsItems(n) {
       const s = n.stats;
       const out = [];
       if (s.compTokens > 0) {
         out.push([`${s.compTokens} tok`]);
-        if (s.tps > 0) out.push([`${s.tps.toFixed(1)} tok/s`, true]);
+        if (s.tps > 0) out.push([`${s.tps.toFixed(1)} tok/s${timingNote(s)}`, true]);
+        else if (s.timingScope === 'unavailable') out.push(['decode —']);
       } else if (s.totalSec) out.push([`${s.totalSec.toFixed(1)} s`]);
       if (s.prefill > 0) out.push([`prefill ${fmtRate(s.prefill)} tok/s`]);
-      if (s.accept > 1.0) out.push([`${s.accept.toFixed(2)}× accept`]);
+      if (s.accept > 1.0) out.push([`${s.accept.toFixed(2)}× accept${timingNote(s)}`]);
       if (s.ttft > 0) out.push([`TTFT ${s.ttft} ms`]);
       if (s.effort) out.push([s.effort]);
       if (s.mode) out.push([s.mode]);
@@ -3626,12 +3644,9 @@
           const tm = res && res.timings;
           const compTokens = Number((u && u.completion_tokens) ?? (tm && tm.completion_tokens) ?? 0);
           const promptTokens = Number((u && u.prompt_tokens) ?? (tm && tm.prompt_tokens) ?? 0);
-          const serverDecode = Number((tm && (tm.decode_tokens_per_second ?? tm.decode_tps)) ?? 0);
           a.stats = {
-            compTokens, promptTokens,
-            tps: serverDecode > 0 ? serverDecode : 0,
+            compTokens, promptTokens, ...decodeStats(tm || {}),
             prefill: Number((tm && (tm.prefill_tokens_per_second ?? tm.prefill_tps)) ?? 0),
-            accept: Number((tm && (tm.spec_avg_accept ?? tm.avg_accept)) ?? 0),
             ttft: S.tFirst ? Math.max(1, Math.round(S.tFirst - S.tSend)) : 0,
             totalSec: Math.max(0.01, (performance.now() - S.tSend) / 1000),
             effort: sent.effort,
@@ -3641,7 +3656,7 @@
             stopped: S.stopped,
             finish: res ? res.finishReason : null,
           };
-          if (a.stats.tps > 0) state.lastTps = a.stats.tps;
+          if (a.stats.timingScope === 'full') state.lastTps = a.stats.tps;
           if (a.stats.ttft > 0) state.lastTtft = a.stats.ttft;
         }
         touch(c);
@@ -3657,7 +3672,7 @@
         renderSidebar();
         updateComposerState();
         updateContext();
-        renderPill(state.lastTps ? 'idle' : 'hidden', state.lastTps);
+        renderPill(a.stats?.tps ? 'idle' : 'hidden', a.stats?.tps, a.stats && timingNote(a.stats));
         if (art.open && art.nodeId === a.id) renderArtifact(false);
         teleSeq++;
         pollTelemetry();
@@ -4154,7 +4169,8 @@
       const c = curConv();
       const path = c ? getPath(c) : [];
       const canCompact = path.length >= 2 && path[path.length - 1].role === 'assistant' && !isBusy() && !state.compacting;
-      const tps = Number(t.last_decode_tps) || state.lastTps || 0;
+      const measured = decodeStats(t, true);
+      const note = timingNote(measured);
       ctxPop.innerHTML = `
         <div class="ctx-top">
           <svg width="56" height="56" viewBox="0 0 56 56" style="transform:rotate(-90deg);flex-shrink:0" aria-hidden="true">
@@ -4176,8 +4192,8 @@
           <span class="sw" style="background:var(--border-hi)"></span><span>Remaining budget</span><span class="v">${max ? fmtK(remaining) : '—'}</span>
         </div>
         <dl class="tele-grid">
-          <div><dt>Decode</dt><dd class="acc">${tps > 0 ? tps.toFixed(1) + ' tok/s' : '—'}</dd></div>
-          <div><dt>Avg accept</dt><dd>${teleVal2(t.last_avg_accept, '×', 2)}</dd></div>
+          <div><dt>Decode</dt><dd class="acc">${teleVal2(measured.tps, ' tok/s', 1)}${note}</dd></div>
+          <div><dt>Avg accept</dt><dd>${teleVal2(measured.accept, '×', 2)}${measured.accept > 0 ? note : ''}</dd></div>
           <div><dt>Prefill</dt><dd>${t.last_prefill_tps > 0 ? fmtRate(Number(t.last_prefill_tps)) + ' tok/s' : '—'}</dd></div>
           <div><dt>TTFT</dt><dd>${state.lastTtft ? state.lastTtft + ' ms' : '—'}</dd></div>
           <div><dt>Mode</dt><dd>${esc(state.mode || t.mode || '—')}</dd></div>
@@ -4788,15 +4804,16 @@
       state.online = mode !== 'offline';
       if (prev !== state.online && curConv() && !getPath(curConv()).length) renderThread();
     }
-    function renderPill(mode, tps) {
+    function renderPill(mode, tps, note = '') {
       if (mode === 'hidden') { telePill.hidden = true; return; }
       telePill.hidden = false;
       telePill.classList.remove('idle', 'busy', 'offline');
       telePill.classList.add(mode);
       const live = mode === 'busy' && tps > 0;
       telePill.querySelector('.u').hidden = mode !== 'idle' && !live;
-      telePill.title = live ? 'Current worker decode rate' : mode === 'idle' ? 'Last decode rate' : '';
-      teleVal.textContent = mode === 'busy' && !live ? 'generating' : mode === 'offline' ? 'offline' : tps.toFixed(1);
+      telePill.title = live ? 'Current worker decode rate' : mode === 'idle' ? 'Last decode rate' + note : '';
+      teleVal.textContent = mode === 'busy' && !live ? 'generating' : mode === 'offline' ? 'offline' :
+        (note ? 'partial ' : '') + tps.toFixed(1);
     }
     async function fetchHealth() {
       try {
@@ -4859,8 +4876,10 @@
           if (d.live_tokens > 0) telePill.title = d.live_tokens + ' tokens received from the worker';
           return;
         }
-        const tps = Number(d.last_decode_tps ?? d.decode_tps ?? 0);
-        if (tps > 0) { state.lastTps = tps; renderPill('idle', tps); }
+        const measured = decodeStats(d, true);
+        if (measured.timingScope === 'full') state.lastTps = measured.tps;
+        if (measured.tps > 0) renderPill('idle', measured.tps, timingNote(measured));
+        else if (d.last_timing_scope || d.last_timing_complete === false) renderPill('hidden');
         else if (state.lastTps) renderPill('idle', state.lastTps);
       } catch {
         if (mySeq !== teleSeq) return;

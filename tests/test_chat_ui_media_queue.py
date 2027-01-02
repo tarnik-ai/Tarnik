@@ -162,6 +162,24 @@ class MediaQueueTests(unittest.TestCase):
           }
         """)
 
+    def test_partial_timing_never_overwrites_last_full_rate(self):
+        self.run_js(r"""
+          const c = newConv(null);
+          state.lastTps = 42;
+          const timings = {timing_scope: 'partial', timing_coverage_pct: 4.6,
+                           partial_decode_tokens_per_second: 180, partial_spec_avg_accept: 2.15};
+          const meta = {choices: [], usage: {completion_tokens: 14314}, timings};
+          fetch = async () => new Response(chunk('ok', 'stop') + 'data: ' + JSON.stringify(meta) + '\n\n' + done);
+          await sendUserTurn(c, 'question');
+          const labels = statsItems(getPath(c).at(-1)).map(row => row[0]);
+          assert.ok(labels.includes('180.0 tok/s (partial, 4.6% covered)'));
+          assert.ok(labels.includes('2.15× accept (partial, 4.6% covered)'));
+          assert.equal(state.lastTps, 42);
+          assert.equal(decodeStats({last_timing_complete:false, last_decode_tps:10}, true).timingScope, 'partial');
+          assert.equal(decodeStats({last_timing_scope:'unavailable', last_decode_tps:10}, true).tps, 0);
+          assert.equal(decodeStats({last_full_decode_tps:50, last_timing_scope:'full'}, true).tps, 50);
+        """)
+
     def test_compact_requires_complete_nonempty_stop(self):
         self.run_js(r"""
           const c = newConv(null);

@@ -56,6 +56,12 @@
 - 两阶段统计修正（同批）：loop-guard 提前 break 的 phase 收不到 `done` 事件、没有 stats，其 token 计入 `completion_tokens` 但**退出速率分母**（此前 5792 个未计时 token 摊到 548 token 的 phase 2 时间上，读出 decode 4517 tok/s、accept 1.30x——ram.sh 异常 B）；缺 stats 打 `[warn] phase_stats_missing`。
 - `think_budget_hit` 标签澄清：含义是"是否插入了强制闭合"（budget 上限或 loop guard），不代表模型超支；新增 `phase1_hit_max_new` 标记 phase 1 是否生成到上限。
 
+### 思考与工具调用的诊断边界
+
+`think_budget_hit` 保留旧版强制闭合语义。判断思考预算是否耗尽请看 `think_budget_exhausted`。`think_end_reason` 区分 `budget_exhausted`、`answer_reserve`、`loop_guard` 和 `natural`。重复思考保护可能在没有空间插入闭合标记时触发，因此 `think_loop_guard_hit` 与 `think_forced_close` 分别记录。计时范围见[分阶段计时说明](api-usage-timings.md#decode-coverage)。
+
+`tool_call_text_without_tools` 继续记录未声明工具时模型生成工具标记的情况。原文透传、计数和警告规则保持不变。
+
 ## 维护注意
 
 - 特殊 token 的字面字符串**不要手敲**：显示层与真实字节不一致，且无法从渲染区分。需要引用时导入 `TAG_TC_START` / `TAG_TC_END`，或用脚本从 `tok_id()` 调用按字节提取。

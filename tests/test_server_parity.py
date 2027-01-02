@@ -183,6 +183,9 @@ def worker(trace):
                 # The first token in a resumed-sampling trace consumes no draw.
                 mask = "".join("1" if offset + i else "0" for i in range(len(batch)))
                 print("TR " + mask if cmd == "GEN_SPCR" else "T", ",".join(map(str, batch)))
+        if prompt == "legacy-rate":
+            print(f"DONE {len(reply)} 100 50 1")
+            continue
         if prompt == "untimed":
             print(f"DONE {len(reply)} 100 0 1")
             continue
@@ -378,6 +381,30 @@ class WildcardBrowser(_ServerCase):
         self.assertEqual(len(self.commands()), 1)
 
 
+class UnguardedThinking(_ServerCase):
+    options = ("--no-thinking-loop-guard", "--thinking-answer-reserve", "0")
+
+    def test_single_stage_natural_close(self):
+        for path in (CHAT, RESPONSES, MESSAGES):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    body = {"input": "think"} if path == RESPONSES else chat("think")
+                    body.update(reasoning_effort="high", thinking_budget=0, max_tokens=16, stream=stream)
+                    if stream and path == CHAT:
+                        body["stream_options"] = {"include_usage": True}
+                    before = len(self.commands())
+                    reply = self.request(path, body)
+                    self.assertEqual([r[2:] for r in self.commands()[before:]], [[16, "think"]])
+                    last = self.request("/v1/telemetry")
+                    self.assertEqual(last["last_think_end_reason"], "natural")
+                    self.assertEqual(last["last_phase1_limit"], 16)
+                    self.assertIs(last["last_think_forced_close"], False)
+                    if path != MESSAGES:
+                        if stream:
+                            reply = reply[-1] if path == CHAT else reply[-1]["response"]
+                        self.assertEqual(reply["timings"]["think_end_reason"], "natural")
+
+
 class LoopEdges(_ServerCase):
     options = ("--thinking-answer-reserve", "0")
 
@@ -387,6 +414,12 @@ class LoopEdges(_ServerCase):
             result = self.request(CHAT, chat("loop", reasoning_effort="high", max_tokens=limit))
             self.assertEqual(result["usage"]["completion_tokens"], expected)
             self.assertEqual([row[2] for row in self.commands()[before:]], [limit] + ([1] if limit == 98 else []))
+            if limit >= 96:
+                timing = result["timings"]
+                self.assertEqual(timing["think_end_reason"], "loop_guard")
+                self.assertIs(timing["think_loop_guard_hit"], True)
+                self.assertIs(timing["think_forced_close"], limit == 98)
+                self.assertIs(timing["think_budget_exhausted"], False)
 
 
 class ServerParity(_ServerCase):
@@ -620,7 +653,23 @@ class ServerParity(_ServerCase):
         self.assertEqual((timings["timed_tokens"], timings["untimed_tokens"], timings["injected_tokens"]), (5, 0, 1))
         self.assertEqual((timings["prompt_n"], timings["prompt_ms"], timings["reprefill_ms"]), (5, 10, 20))
         self.assertEqual(timings["predicted_ms"], 30)
+        self.assertEqual(timings["timing_scope"], "full")
+        self.assertEqual(timings["timing_coverage_pct"], 100)
+        self.assertEqual(timings["full_decode_tokens_per_second"], 100)
+        self.assertNotIn("partial_decode_tokens_per_second", timings)
+        self.assertEqual(timings["think_end_reason"], "budget_exhausted")
+        self.assertIs(timings["think_budget_exhausted"], True)
+        self.assertIs(timings["think_loop_guard_hit"], False)
         self.assertAlmostEqual(timings["decode_tokens_per_second"], 100)  # 1 + 2 steps in 30 ms
+
+    def test_budget_exhaustion_does_not_require_room_for_a_close(self):
+        result = self.request(CHAT, chat('think', reasoning_effort='high', max_tokens=1, thinking_budget=1))
+        timing = result['timings']
+        self.assertEqual(result['usage']['completion_tokens'], 1)
+        self.assertEqual(timing['timing_scope'], 'unavailable')
+        self.assertEqual(timing['think_end_reason'], 'budget_exhausted')
+        self.assertIs(timing['think_budget_exhausted'], True)
+        self.assertIs(timing['think_forced_close'], False)
 
     def test_natural_close_and_eos_at_budget_boundary(self):
         before = len(self.commands())
@@ -630,6 +679,8 @@ class ServerParity(_ServerCase):
         self.assertEqual([r[2:] for r in self.commands()[before:]], [[2, "natural"], [6, "natural</think>o"]])
         self.assertEqual("".join(e["choices"][0]["delta"].get("content", "") for e in events), "ok")
         self.assertEqual(events[-1]["timings"]["injected_tokens"], 0)
+        self.assertEqual(events[-1]["timings"]["think_end_reason"], "natural")
+        self.assertIs(events[-1]["timings"]["think_budget_exhausted"], False)
         self.assertEqual(events[-1]["usage"]["completion_tokens"], 4)
         before = len(self.commands())
         body = dict(input="think", reasoning={"effort": "high", "max_tokens": 6}, max_output_tokens=16)
@@ -651,6 +702,72 @@ class ServerParity(_ServerCase):
         self.assertEqual((timings["timed_tokens"], timings["untimed_tokens"], timings["injected_tokens"]), (3, 96, 1))
         first = timings["phase_details"][0]
         self.assertEqual((first["end"], first["tokens"], first["native_tokens"]), ("loop_guard", 96, 98))
+
+    def test_partial_timing_on_all_final_events(self):
+        for path in (CHAT, RESPONSES, MESSAGES):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    body = {"input": "loop"} if path == RESPONSES else chat("loop")
+                    body.update(reasoning_effort="high", max_tokens=162, stream=stream)
+                    if stream and path == CHAT:
+                        body["stream_options"] = {"include_usage": True}
+                    result = self.request(path, body)
+                    if stream:
+                        result = result[-2 if path == MESSAGES else -1]
+                        if path == RESPONSES:
+                            result = result["response"]
+                    if path == MESSAGES:
+                        self.assertNotIn("timings", result)
+                        continue
+                    t = result["timings"]
+                    self.assertEqual((t["timing_scope"], t["timing_coverage_pct"]), ("partial", 3.0))
+                    self.assertEqual(t["partial_decode_tokens_per_second"], 100)
+                    self.assertEqual(t["partial_spec_avg_accept"], 1)
+                    self.assertNotIn("full_decode_tokens_per_second", t)
+                    self.assertNotIn("predicted_ms", t)
+                    self.assertEqual(t["think_end_reason"], "loop_guard")
+                    self.assertEqual(t["phase1_limit"], 98)
+                    if path == CHAT:
+                        self.assertEqual(t["decode_tokens_per_second"], 100)
+                        self.assertEqual(t["spec_avg_accept"], 1)
+
+    def test_timing_telemetry_and_matched_counters(self):
+        def metrics():
+            return {k: float(v) for k, v in (line.split() for line in self.request('/metrics').splitlines()
+                                             if line.startswith('tarnik_'))}
+
+        before = metrics()
+        self.request(CHAT, chat('loop', reasoning_effort='high', max_tokens=162))
+        for path in ('/v1/telemetry', '/metrics.json'):
+            row = self.request(path)
+            self.assertEqual(row['last_timing_scope'], 'partial')
+            self.assertEqual(row['last_think_end_reason'], 'loop_guard')
+            self.assertEqual(row['last_partial_decode_tps'], row['last_decode_tps'])
+            self.assertEqual(row['last_partial_avg_accept'], row['last_avg_accept'])
+            self.assertEqual([row['last_' + k + '_tokens'] for k in ('timed', 'untimed', 'injected')], [3, 96, 1])
+            self.assertNotIn('last_full_decode_tps', row)
+        after = metrics()
+        self.assertEqual(after['tarnik_timed_decode_steps_total'] - before['tarnik_timed_decode_steps_total'], 2)
+        self.assertAlmostEqual(after['tarnik_timed_decode_seconds_total'] - before['tarnik_timed_decode_seconds_total'], .02)
+        self.assertAlmostEqual(after['tarnik_last_decode_timing_coverage_ratio'], 3 / 99)
+        self.assertEqual(after['tarnik_last_partial_decode_tokens_per_second'], 100)
+        self.assertEqual(after['tarnik_last_thinking_loop_guard_hit'], 1)
+        self.assertEqual(after['tarnik_last_thinking_budget_exhausted'], 0)
+        self.assertNotIn('tarnik_last_full_decode_tokens_per_second', after)
+        result = self.request(RESPONSES, dict(input='legacy-rate', reasoning_effort='off'))
+        self.assertEqual(result['timings'], {})
+        full = self.request('/v1/telemetry')
+        self.assertEqual(full['last_timing_scope'], 'full')
+        self.assertEqual(full['last_full_decode_tps'], 50)
+        self.assertNotIn('last_partial_decode_tps', full)
+        self.assertNotIn('last_think_end_reason', full)
+        self.assertEqual(metrics()['tarnik_last_full_decode_tokens_per_second'], 50)
+        self.assertNotIn('tarnik_last_partial_decode_tokens_per_second', metrics())
+        t = self.request(CHAT, chat('untimed'))['timings']
+        self.assertEqual(t['timing_scope'], 'unavailable')
+        self.assertNotIn('full_decode_tokens_per_second', t)
+        self.assertNotIn('partial_decode_tokens_per_second', t)
+        self.assertNotIn('tarnik_last_full_decode_tokens_per_second', metrics())
 
     def test_natural_close_or_eos_in_loop_threshold_batch(self):
         # The same native T line carries repeat 96 and </think> or EOS.
@@ -865,6 +982,15 @@ class ToolDiagnostics(_ServerCase):
                 self.assertIn(f"[gen] thinking-budget think_budget_hit={close} phase1_hit_max_new={hit} "
                               f"budget={budget or 98} room={cap} ", "\n".join(records))
                 self.assertIn(f"timing_complete={int(prompt == 'natural')}", records[-1])
+                reason = {'natural': 'natural', 'loop': 'loop_guard', 'untimed': 'budget_exhausted'}[prompt]
+                budget_line = next(line for line in records if line.startswith('[gen] thinking-budget'))
+                self.assertIn(f'think_end_reason={reason} ', budget_line)
+                self.assertIn(f'think_budget_exhausted={int(prompt == "untimed")}', budget_line)
+                self.assertIn(f'think_loop_guard_hit={int(prompt == "loop")}', budget_line)
+                self.assertIn(f'think_end_reason={reason}', records[-1])
+                if prompt != 'natural':
+                    self.assertIn('decode=n/a tok/s accept=n/a decode_partial=100.0 tok/s accept_partial=1.00x', records[-1])
+                    self.assertIn('timing_scope=partial', records[-1])
 
     def test_one_warning_per_kind_then_generation_counts(self):
         raw = len(serve.TAG_TC_START + CALL + serve.TAG_TC_END)

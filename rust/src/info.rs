@@ -21,6 +21,8 @@ pub struct Stats {
     decode: usize,
     prompt_seconds: f64,
     decode_seconds: f64,
+    timed_decode_steps: usize,
+    timed_decode_seconds: f64,
     last: Report,
 }
 
@@ -49,6 +51,8 @@ impl Stats {
                 ..Default::default()
             },
         };
+        self.timed_decode_steps += self.last.timed_decode_steps;
+        self.timed_decode_seconds += self.last.timed_decode_seconds;
         self.output += self.last.completion;
         self.decode += self.last.completion.saturating_sub(1);
         self.prompt_seconds += self.last.details["prompt_ms"].as_f64().unwrap_or(0.) / 1000.;
@@ -57,12 +61,11 @@ impl Stats {
 
     fn prometheus(&self) -> String {
         let mut text = String::new();
+        let mut emit = |name: &str, kind: &str, value: f64| {
+            writeln!(text, "# TYPE {name} {kind}\n{name} {value}").unwrap();
+        };
         let mut metric = |name: &str, kind: &str, value: f64| {
-            writeln!(
-                text,
-                "# TYPE llamacpp:{name} {kind}\nllamacpp:{name} {value}"
-            )
-            .unwrap();
+            emit(&format!("llamacpp:{name}"), kind, value);
         };
         metric("prompt_tokens_total", "counter", self.prompt as f64);
         metric("tokens_predicted_total", "counter", self.output as f64);
@@ -90,6 +93,49 @@ impl Stats {
         }
         if let Some(rate) = self.last.decode {
             metric("predicted_tokens_seconds", "gauge", rate);
+        }
+        emit(
+            "tarnik_timed_decode_steps_total",
+            "counter",
+            self.timed_decode_steps as f64,
+        );
+        emit(
+            "tarnik_timed_decode_seconds_total",
+            "counter",
+            self.timed_decode_seconds,
+        );
+        let last = &self.last;
+        for (key, name) in [
+            ("timing_complete", "tarnik_last_decode_timing_complete"),
+            (
+                "think_loop_guard_hit",
+                "tarnik_last_thinking_loop_guard_hit",
+            ),
+            (
+                "think_budget_exhausted",
+                "tarnik_last_thinking_budget_exhausted",
+            ),
+        ] {
+            if let Some(value) = last.details[key].as_bool() {
+                emit(name, "gauge", u8::from(value).into());
+            }
+        }
+        if let Some(coverage) = last.coverage() {
+            emit(
+                "tarnik_last_decode_timing_coverage_ratio",
+                "gauge",
+                coverage,
+            );
+        }
+        if let Some(rate) = last.scoped_decode() {
+            emit(
+                &format!(
+                    "tarnik_last_{}_decode_tokens_per_second",
+                    last.timing_scope()
+                ),
+                "gauge",
+                rate,
+            );
         }
         text
     }
@@ -190,6 +236,29 @@ impl Server {
             "last_prompt_tokens":last.prompt,"last_completion_tokens":last.completion,
             "last_timing_complete":last.details["timing_complete"],"last_finish_reason":last.finish_reason,
             "last_stop_reason":last.stop_reason,"last_response_id":last.response_id});
+        let scope = last.timing_scope();
+        v["last_timing_scope"] = json!(scope);
+        for key in [
+            "timing_coverage_pct",
+            "timed_tokens",
+            "untimed_tokens",
+            "injected_tokens",
+            "think_end_reason",
+            "think_budget_exhausted",
+            "think_loop_guard_hit",
+            "think_forced_close",
+            "phase1_limit",
+        ] {
+            if let Some(value) = last.details.get(key) {
+                v[format!("last_{key}")] = value.clone();
+            }
+        }
+        if let Some(rate) = last.scoped_decode() {
+            v[format!("last_{scope}_decode_tps")] = json!(rate);
+            if let Some(accept) = last.accept {
+                v[format!("last_{scope}_avg_accept")] = json!(accept);
+            }
+        }
         if let Some((first, count)) = *worker.live.lock().unwrap() {
             v["live_tokens"] = json!(count);
             let seconds = first.elapsed().as_secs_f64();

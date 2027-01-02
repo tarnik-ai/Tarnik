@@ -67,7 +67,28 @@ Instead:
 * `predicted_ms` sums the engine decode times when all stages report them. `reprefill_ms` covers subsequent prefill work. Decode throughput counts the tokens after each stage's first token and divides by the corresponding measured decode time. Legacy engines can supply a rate instead of milliseconds.
 * For a split or interrupted reply, `phases` counts generations. Each entry in `phase_details` contains `tokens`, `end` (eos, limit, loop_guard or engine_stop), `timed` and available engine durations in milliseconds.
 * `timing_complete` indicates whether all generations have decode timing coverage. A loop guard can close generation before DONE. Newer Linux CUDA engines provide optional native cancellation timing during the drain. The server uses it for normal phase rates only when the native token count equals the exposed phase count. When they differ, `phase_details` preserves the native work separately as `native_tokens`, `native_prefill_ms` and `native_decode_ms`, where reported. That phase remains untimed for reply-level rates. Older engines can omit cancellation statistics entirely. `timed_tokens + untimed_tokens + injected_tokens` equals the output count for a completed budgeted request. Injected tokens are the forced thinking closure and optional note.
-* When a loop ends with at most one token left, usage still counts all emitted tokens. Chat reports length, Messages reports max_tokens, and Responses reports incomplete. Ordinary one-stage replies retain their original shape.
+* When a loop ends with at most one token left, usage still counts all emitted tokens. Chat reports length, Messages reports max_tokens, and Responses reports incomplete. A single-stage response from a legacy four-column `DONE` with no additional diagnostics keeps an empty Responses `timings` object.
+
+## Decode coverage
+
+For Chat and Responses, read `timings` on the synchronous reply or final stream event. Messages keeps its usage-only format. A missing `timing_scope` on an older server means the scope is unknown. In particular, `timing_complete: false` rules out a full speed measurement.
+
+- `full` means all generated stages are covered and at least one decode step was measured. Use `full_decode_tokens_per_second` and, when available, `full_spec_avg_accept` for comparisons.
+- `partial` means only some stages contributed to `partial_decode_tokens_per_second` and `partial_spec_avg_accept`. Logs show `decode=n/a tok/s accept=n/a` followed by `decode_partial` and `accept_partial`.
+- `unavailable` means there are no usable decode steps. Both sets of scoped rates are omitted. A single token produced by prefill alone has no decode speed.
+
+The legacy Chat fields `decode_tokens_per_second` and `spec_avg_accept` retain their previous values, including partial measurements. Check `timing_scope` before using them. `timing_coverage_pct` is 100 times `timed_tokens / (timed_tokens + untimed_tokens)`, rounded to one decimal place and omitted when the denominator is zero. This is a fraction of generated tokens. It excludes injected tokens and does not estimate elapsed time. For instance, 656 timed tokens, 13,640 untimed tokens and 18 injected tokens give 4.6% coverage. Decode steps exclude the first token of each stage. `predicted_ms` is never extrapolated from a partial measurement.
+
+## Thinking diagnostics
+
+`phase1_limit` is the effective first generation cap after reserving space for an answer. The optional `think_end_reason` reports the observed transition.
+
+- `budget_exhausted` means the model was still thinking at its configured budget limit. There may be too little space left to insert the closing tokens.
+- `answer_reserve` means the server closed thinking at a lower cap to leave room for an answer, including when the configured budget exceeded the available room.
+- `loop_guard` means the repeating-thought detector fired. A guard can leave too little room for a forced close. Its native timings can still be complete.
+- `natural` means the model closed thinking on its own, including at a stage boundary.
+
+`think_budget_exhausted`, `think_loop_guard_hit` and `think_forced_close` distinguish the cause from the insertion of closing tokens. The reason can be absent when thinking is disabled or its ending was not observed. In logs, legacy `think_budget_hit` still means a forced close was inserted. `phase1_hit_max_new` only reports whether the first generation reached its cap. Neither alone establishes budget exhaustion. These diagnostics do not change `finish_reason`, usage or generated text.
 
 ## Engine protocol
 

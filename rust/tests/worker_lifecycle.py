@@ -174,7 +174,14 @@ class Lifecycle(unittest.TestCase):
             self.assertIn(b"engine ready", content)
             self.assertTrue(content.endswith(b"engine stopped"))
             self.assertNotIn(b"offline-fixture", content)
-            self.assertNotIn(b"--fixture", content)
+            # Tarnik logs the resolved worker arguments only in the startup configuration.
+            lines = content.splitlines()
+            config = json.loads(b"\n".join(line.removeprefix(b"[config] ").removesuffix(b" \\")
+                                          for line in lines if line.startswith(b"[config] ")))
+            self.assertTrue(config["api_key_set"])
+            self.assertNotIn("api_key", config)
+            self.assertIn("--fixture", config["launch_argv"])
+            self.assertFalse(any(b"--fixture" in line for line in lines if not line.startswith(b"[config] ")))
 
     def test_client_never_reads_stream(self):
         self.launch()
