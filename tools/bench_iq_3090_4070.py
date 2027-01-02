@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modification: disable model repository code execution by default.
 """
 End-to-end verification & benchmark suite for qwen4_fast_iq (RTX 3090 24GB & RTX 4070 12GB):
   1. Coherence + 0-diff bit-exact parity (nospec == dflash2 == hybrid) on Prose, Code, JSON, Agentic Code Edit.
@@ -28,7 +29,7 @@ except ImportError:
 
 def _load_tok(tok_dir: str):
     if AutoTokenizer is not None:
-        return AutoTokenizer.from_pretrained(tok_dir, trust_remote_code=True)
+        return AutoTokenizer.from_pretrained(tok_dir, trust_remote_code=False)
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from serve import LightweightQwen4Tokenizer
     return LightweightQwen4Tokenizer(Path(tok_dir))

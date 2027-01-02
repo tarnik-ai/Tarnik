@@ -3,11 +3,13 @@
 # shellcheck disable=SC2034  # Paths are consumed by the calling launchers.
 # A completed Linux SM86 build selects the pair. QWEN4_PYTHON requests the original stack.
 bin=./rust/target/release
-if [[ -z ${QWEN4_PYTHON:-} && $OSTYPE == linux* && -s $bin/.tarnik-sm86 ]] && cmp -s VERSION "$bin/.tarnik-sm86"; then
+if [[ -z ${QWEN4_PYTHON:-} && $OSTYPE == linux* && -s $bin/.tarnik-sm86 ]] &&
+    [[ $(head -n 1 "$bin/.tarnik-sm86") == "$(<VERSION)" ]]; then
     server=("$bin/tarnik-server")
     worker="$bin/qwen4_fast_iq"
-    if [[ ! -x ${server[0]} || ! -x $worker ]]; then
-        echo 'Incomplete SM86 build. Rebuild with bash tools/tarnik-linux-sm86.sh build or set QWEN4_PYTHON.' >&2
+    if [[ ! -x ${server[0]} || ! -x $worker || ! -x $bin/tarnik ]] ||
+        ! (printf '%s\n' "$(<VERSION)"; cd "$bin" && sha256sum tarnik tarnik-server qwen4_fast_iq) | cmp -s - "$bin/.tarnik-sm86"; then
+        echo 'Incomplete or mismatched SM86 build. Rebuild with bash tools/tarnik-linux-sm86.sh build or set QWEN4_PYTHON.' >&2
         exit 1
     fi
 else

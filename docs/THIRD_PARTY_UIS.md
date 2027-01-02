@@ -9,7 +9,7 @@
 ## 1. Start the server
 
 ```bash
-qwen4 chat                 # or: qwen4   /   python3 tools/serve.py
+tarnik chat                 # or: tarnik   /   python3 tools/serve.py
 curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer local"   # should list qwen4-35b-a3b
 ```
 
@@ -17,7 +17,7 @@ curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer local"   # sho
 |---|---|
 | **Base URL** (OpenAI-compatible) | `http://127.0.0.1:8080/v1` |
 | **Base URL** (Anthropic-compatible) | `http://127.0.0.1:8080` |
-| **API key** | `local` (loopback default). With `qwen4 --phone` / `0.0.0.0`, use the Bearer token it prints. |
+| **API key** | `local` (loopback default). With `tarnik --phone` / `0.0.0.0`, use the Bearer token it prints. |
 | **Model ID** | `qwen4-35b-a3b` (auto-discovered via `GET /v1/models`) |
 
 > [!IMPORTANT]
@@ -94,7 +94,7 @@ curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer local"   # sho
 2. **API Host** `http://127.0.0.1:8080/v1`, **API Key** `local`.
 3. **Model** `qwen4-35b-a3b`.
 
-On a phone, run `qwen4 --phone` and use the Tailscale/LAN URL plus the Bearer token it prints instead of `127.0.0.1` / `local`.
+On a phone, run `tarnik --phone` and use the Tailscale/LAN URL plus the Bearer token it prints instead of `127.0.0.1` / `local`.
 
 ## Any other OpenAI / Anthropic client
 
@@ -105,7 +105,7 @@ Jan, AnythingLLM, LobeChat, LibreChat, Msty, Enchanted (iOS/macOS), SillyTavern,
 | OpenAI Chat Completions / Responses | `http://127.0.0.1:8080/v1` | `local` | `qwen4-35b-a3b` |
 | Anthropic Messages | `http://127.0.0.1:8080` | `local` | `qwen4-35b-a3b` |
 
-For coding agents (OpenCode, Claude Code, Codex CLI, Pi, Hermes), use `qwen4 connect <tool> --write --check` instead. It backs up your config and merges the changes without overwriting anything. See [Coding Tools](../README.md#coding-tools).
+For OpenCode, Claude Code, Codex CLI, Pi and Hermes, preview settings with `tarnik connect <tool>`. Review the [configuration paths and backup policy](SAFETY.md#2-tool-configuration-and-backups) before running `tarnik connect <tool> --write --check`.
 
 ---
 
@@ -113,9 +113,9 @@ For coding agents (OpenCode, Claude Code, Codex CLI, Pi, Hermes), use `qwen4 con
 
 | Symptom | Fix |
 |---|---|
-| Connection refused | Check the server is running (`qwen4 doctor`). From Docker, see [Open WebUI → Docker](#open-webui). |
+| Connection refused | Check the server is running (`tarnik doctor`). From Docker, see [Open WebUI → Docker](#open-webui). |
 | `401 Unauthorized` | Off-localhost (`--phone` / `0.0.0.0`) requests need the Bearer token, not `local`. |
 | Model not listed | Type `qwen4-35b-a3b` manually, or check that `curl http://127.0.0.1:8080/v1/models` responds. |
-| Out of memory / very slow | Another engine is holding VRAM. Unload the app's built-in model, or `qwen4 stop` and restart. |
+| Out of memory / very slow | Another engine is holding VRAM. Unload the app's built-in model, or `tarnik stop` and restart. |
 
 More fixes: [`docs/TROUBLESHOOTING.md`](TROUBLESHOOTING.md) · Security defaults: [`docs/SAFETY.md`](SAFETY.md)

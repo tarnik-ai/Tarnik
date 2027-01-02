@@ -5267,7 +5267,9 @@ def _main(cleanup: ExitStack) -> None:
         found = False
         for ct in cand_tracks:
             for c in (Path.home() / ".qwen4_fast" / "models", repo_root / "models", Path.home() / "qwen4_fast" / "models"):
-                if (c / ct).exists() and (c / "tokenizer-compat" / "tokenizer.json").exists():
+                compat = c / "tokenizer-compat"
+                if (c / ct).exists() and (args.tokenizer or (
+                        (compat / "tokenizer.json").is_file() and (compat / "chat_template.jinja").is_file())):
                     models_dir = c.resolve()
                     found = True
                     break

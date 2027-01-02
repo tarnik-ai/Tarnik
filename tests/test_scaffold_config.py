@@ -22,6 +22,24 @@ class HarnessConfigTests(unittest.TestCase):
     def configure(self, tool, ctx=4096):
         scaffold.write_harness_config(self.root, tool, "http://localhost/v1", ctx)
 
+    def test_codex_preserves_quoted_project_profile_and_validates_both_files(self):
+        project = self.root / "work"
+        cfg = project / ".codex/config.toml"
+        cfg.parent.mkdir(parents=True)
+        user = self.root / ".codex/config.toml"
+        user.parent.mkdir()
+        user.write_text('model = "keep"\n')
+        cfg.write_text('profile = [')
+        with self.assertRaises(scaffold.ConfigError):
+            scaffold.write_harness_config(project, "codex", "http://localhost/v1", 4096)
+        self.assertEqual(user.read_text(), 'model = "keep"\n')
+        self.assertFalse(list(self.root.rglob("*.bak*")))
+        cfg.write_text('"profile" = "custom"\n')
+        for dry in (False, True):
+            scaffold.write_harness_config(project, "codex", "http://localhost/v1", 4096, project_only=dry)
+            self.assertEqual(scaffold.tomllib.loads(cfg.read_text())["profile"], "custom")
+        self.assertNotIn("profile", scaffold.tomllib.loads(user.read_text()))
+
     def test_invalid_json_never_replaced(self):
         for tool, name, data in (
             ("opencode", "opencode.json", b'{"keep":'),

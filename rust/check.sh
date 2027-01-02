@@ -7,6 +7,10 @@ unset TARNIK_TEST_SERVER
 python3 -c 'import sys; sys.exit(0 if __debug__ else "Python assertions are required")'
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/rust/target}"
 CARGO_TARGET_DIR=$(realpath -m "$CARGO_TARGET_DIR")
+# A standalone Cargo build would invalidate an installed SM86 pair.
+if [[ -f $CARGO_TARGET_DIR/release/.tarnik-sm86 ]]; then
+    CARGO_TARGET_DIR="$CARGO_TARGET_DIR/check"
+fi
 if [[ -n ${TARNIK_TOKENIZER_DIR:-} ]]; then
     TARNIK_TOKENIZER_DIR=$(realpath -e "$TARNIK_TOKENIZER_DIR")
 fi

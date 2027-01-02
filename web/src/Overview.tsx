@@ -1,4 +1,4 @@
-// Tarnik modification: link the build guide matching the source release.
+// Tarnik modification: link the build guide matching the source branch.
 import { Fragment, ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { GpuBenchmark } from './types';
 import {
@@ -9,7 +9,7 @@ import {
   RELEASES_URL,
   Segmented,
   SOURCE_COMMAND,
-  SOURCE_TAG,
+  SOURCE_REF,
   copyToClipboard,
   data,
   fmtExperts,
@@ -184,7 +184,7 @@ const CAPABILITIES: { icon: ReactNode; title: string; body: ReactNode }[] = [
     title: 'Agents & chat apps ready',
     body: (
       <>
-        OpenCode, Claude Code, Codex via <span className="mono">qwen4 connect</span>, plus Cherry Studio &amp; Open WebUI via <span className="mono">/v1</span>.
+        OpenCode, Claude Code, Codex via <span className="mono">tarnik connect</span>, plus Cherry Studio &amp; Open WebUI via <span className="mono">/v1</span>.
       </>
     ),
   },
@@ -337,7 +337,7 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
   const [flash, setFlash] = useState(false);
   const [copiedHint, setCopiedHint] = useState(false);
   const cmd = SOURCE_COMMAND;
-  const source = `${data.repoUrl}/blob/${SOURCE_TAG}`;
+  const source = `${data.repoUrl}/blob/${SOURCE_REF}`;
 
   useEffect(() => {
     if (installTrigger <= 0) return;
@@ -378,9 +378,9 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
           <span className="nowrap">Qwen4-35B-A3B,</span> compiled for your machine.
         </h1>
         <p className="hero-lead">
-          Community {SOURCE_TAG} ships source code and a Linux SM86 build helper. Clone the source with Git,
-          then follow the <ExtLink href={`${source}/install.md`}>Linux CUDA guide</ExtLink>. Supply your own model files.
-          This release has no prebuilt engines.
+          Try the unified <span className="mono">tarnik</span> CLI in Community 0.7.0 on {SOURCE_REF}.
+          Follow the <ExtLink href={`${source}/install.md`}>Linux CUDA guide</ExtLink> to build from source on SM86
+          and use your own model files. For stable versions, see <ExtLink href={RELEASES_URL}>Releases</ExtLink>.
         </p>
 
         <div className="install">
@@ -1096,7 +1096,7 @@ const UI_GUIDES: UiGuide[] = [
     why: 'A lightweight chat client for desktop and phone, with qwen4_fast doing the inference.',
     tip: (
       <>
-        On a phone, run <span className="mono">qwen4 --phone</span> and use its Tailscale / LAN URL and Bearer token
+        On a phone, run <span className="mono">tarnik --phone</span> and use its Tailscale / LAN URL and Bearer token
         instead of <span className="mono">127.0.0.1</span> / <span className="mono">local</span>.
       </>
     ),
@@ -1114,7 +1114,7 @@ const UI_GUIDES: UiGuide[] = [
     hrefLabel: 'docs/THIRD_PARTY_UIS.md',
     steps: [
       <>
-        Start the server: <span className="mono">qwen4 chat</span> (or <span className="mono">python3 tools/serve.py</span>
+        Start the server: <span className="mono">tarnik chat</span> (or <span className="mono">python3 tools/serve.py</span>
         ).
       </>,
       <>

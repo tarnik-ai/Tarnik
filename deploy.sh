@@ -9,9 +9,9 @@
 #      + fast SHA-256-verified prebuilt release binary with automatic tag-tracked upgrades
 #      & .prev atomic swap (1-2s; --build-from-source available).
 #   4. Aggregate GB / MB/s / ETA resumable weight download (~/.qwen4_fast/models shared cache).
-#   5. Straight into warm server daemon + chosen coding harness (installs Day-2 `qwen4` CLI!).
+#   5. Install tarnik, then launch the server and selected coding client.
 # Legacy compatibility: QWEN4_* env vars, ~/.qwen4_fast cache/state paths, qwen4_fast_*
-# binary/asset names and the `qwen4` CLI are retained; the product brand is Tarnik.
+# binary/asset names and the `qwen4` alias are retained.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,7 +26,6 @@ HF_REPO="${QWEN4_HF_REPO:-chenwainuo/Qwen4-35B-A3B-qwen4_fast}"
 MODELS_DIR="${QWEN4_MODELS_DIR:-}"
 TRACK="auto"
 SKIP_RUN=0
-RUN_BENCH=0
 SERVE=0
 SERVE_HOST="127.0.0.1"
 SERVE_PORT="8080"
@@ -46,7 +45,7 @@ while [[ $# -gt 0 ]]; do
     --fp4)               PREC_FLAG="--fp4"; shift ;;
     --fp6)               PREC_FLAG="--fp6"; shift ;;
     --skip-run)          SKIP_RUN=1; shift ;;
-    --bench)             RUN_BENCH=1; shift ;;
+    --bench)             shift ;;  # Default action unless --serve or --skip-run is set.
     --serve)             SERVE=1; shift ;;
     --harness)           HARNESS="$2"; SERVE=1; shift 2 ;;
     --project)           PROJECT_NAME="$2"; SERVE=1; shift 2 ;;
@@ -66,7 +65,7 @@ Usage: bash deploy.sh [options]
   --track <t>             auto|nvfp4|ud_iq4_xs|iq3_xxs
   --fp6 | --fp4           Blackwell precision preset (default: --fp6)
   --bench                 Run full 0-diff parity + step profile benchmark
-  --skip-run              Install binary & weights only
+  --skip-run              Install engine, weights and tarnik without launching the server
   --build-from-source     Build locally. Linux SM86 IQ uses Rust when Cargo is available.
   --force-upgrade         Re-download the prebuilt engine even if already installed
   QWEN4_RELEASE_TAG       Exact prebuilt release tag (default: latest stable)
@@ -76,6 +75,7 @@ EOF
     *) echo "Unknown arg: $1 (try --help)" >&2; exit 1 ;;
   esac
 done
+if (( SKIP_RUN )); then SERVE=0; fi
 
 echo ""
 echo "=== Tarnik Setup ==="
@@ -396,8 +396,8 @@ if (( IS_MAC_ARM == 1 )) && command -v tmutil >/dev/null 2>&1; then
   tmutil addexclusion "${MODELS_DIR}" 2>/dev/null || true
 fi
 
-# Install convenient Day-2 `qwen4` CLI command
-"${PY_BIN}" tools/scaffold.py --install-shim >/dev/null 2>&1 || true
+# Install both entry points even with --skip-run. Report installation failures.
+"${PY_BIN}" tools/scaffold.py --install-shim
 
 # ----------------------------------------------------------------------------
 # Step 4: Launch chosen harness (when --serve) OR run live-streaming parity bench!
@@ -416,7 +416,7 @@ if (( SERVE == 1 )); then
   exec "${PY_BIN}" tools/scaffold.py "${APPLY_ARGS[@]}"
 fi
 
-if (( SKIP_RUN == 0 || RUN_BENCH == 1 )); then
+if (( SKIP_RUN == 0 )); then
   echo ""
   echo "[3/3] Running verification benchmark (streaming live output)..."
   if (( IS_MAC_ARM == 1 )); then
@@ -483,4 +483,4 @@ fi
 echo ""
 echo "=== Deploy complete! ==="
 echo "Start coding (OpenCode / Browser Chat UI / Phone QR) anytime with:"
-echo "  qwen4   (or: ${PY_BIN} tools/scaffold.py --models-dir \"${MODELS_DIR}\" --track \"${SERVE_TRACK}\" ${PREC_FLAG} --port ${SERVE_PORT})"
+echo "  tarnik  (or: ${PY_BIN} tools/scaffold.py --models-dir \"${MODELS_DIR}\" --track \"${SERVE_TRACK}\" ${PREC_FLAG} --port ${SERVE_PORT})"

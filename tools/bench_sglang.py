@@ -1,3 +1,4 @@
+# Tarnik modification: disable model repository code execution by default.
 import json, time
 import sglang as sgl
 
@@ -12,7 +13,7 @@ def run_mode(name, spec_kwargs):
     t_load0 = time.perf_counter()
     eng = sgl.Engine(
         model_path="/root/models/qwen4_nvfp4",
-        trust_remote_code=True,
+        trust_remote_code=False,
         json_model_override_args='{"architectures": ["Qwen4ExpForConditionalGeneration"], "model_type": "qwen4_exp", "text_config": {"model_type": "qwen4_exp_text"}}',
         quantization="modelopt_mixed",
         ple_offload_embedding=True,

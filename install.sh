@@ -51,7 +51,12 @@ main() {
 
   cd "${install_dir}"
 
-  # Reattach controlling terminal when invoked via `curl ... | bash` so interactive setup & OpenCode TUI work cleanly!
+  for arg in "$@"; do
+    if [[ "$arg" == --skip-run ]]; then
+      exec bash deploy.sh "$@"
+    fi
+  done
+  # Reattach the terminal only for interactive setup.
   if [[ ! -t 0 ]] && { : </dev/tty; } 2>/dev/null; then
     exec bash deploy.sh --serve "$@" </dev/tty
   else

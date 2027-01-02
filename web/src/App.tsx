@@ -35,9 +35,9 @@ const OPENCODE_SNIPPET = `{
   }
 }`;
 
-const CONNECT_CMDS = `qwen4 connect opencode --write
-qwen4 connect claude
-qwen4 connect codex --write --check`;
+const CONNECT_CMDS = `tarnik connect opencode --write
+tarnik connect claude
+tarnik connect codex --write --check`;
 
 function GitHubMark() {
   return (
@@ -232,7 +232,7 @@ export default function App() {
                 Connect your agent
               </h2>
               <p className="footer-p">
-                <span className="mono">qwen4 connect</span> backs up and merges configs for OpenCode, Claude Code,
+                <span className="mono">tarnik connect</span> backs up and merges configs for OpenCode, Claude Code,
                 Codex, Pi and Hermes against the local server on <span className="mono">127.0.0.1:8080</span>.
                 Without <span className="mono">--write</span> it only previews; <span className="mono">--check</span>{' '}
                 runs a live smoke test.

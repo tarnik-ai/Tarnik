@@ -1,5 +1,6 @@
 """Offline Linux launch differential. No real devices, weights, or worker processes."""
 import contextlib
+import hashlib
 import io
 import itertools
 import json
@@ -42,7 +43,8 @@ esac
 """)
         probe.chmod(0o755)
         models = root / "models"
-        for path in ["tokenizer-compat/tokenizer.json", "iq3_xxs/qwen4_iq.q4iq",
+        for path in ["tokenizer-compat/tokenizer.json", "tokenizer-compat/chat_template.jinja",
+                     "iq3_xxs/qwen4_iq.q4iq",
                      "ud_iq4_xs/qwen4_ud_iq4xs.q4iq", "nvfp4/qwen4_gpu.q4b",
                      "iq3_xxs/expert_profile_q4ep.bin", "custom trunk.gguf"]:
             (models / path).parent.mkdir(exist_ok=True, parents=True)
@@ -200,13 +202,48 @@ esac
         paired.mkdir(parents=True)
         server = shutil.copy(binary, paired / "tarnik-server")
         version = subprocess.check_output([server, "--version"], text=True).split()[-1]
-        (paired / ".tarnik-sm86").write_text(version + "\n")
+        shutil.copy(launcher or binary, paired / "tarnik")
         (paired / "qwen4_fast_iq").write_bytes(b"GEN_S")
+        stamp = version + "\n" + "".join(
+            f"{hashlib.sha256((paired / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in ("tarnik", "tarnik-server", "qwen4_fast_iq"))
+        (paired / ".tarnik-sm86").write_text(stamp)
         (root / "VERSION").write_text(version + "\n")
         (root / "rust/Cargo.toml").touch()
         (root / "tools").mkdir()
         scaffold = shutil.copy(Path(serve.__file__).with_name("scaffold.py"), root / "tools")
         (paired / "qwen4_fast_iq").chmod(0o700)
+        if launcher:
+            config.write_text("max_seq = 2048\n")
+            shutil.copy(serve.__file__, root / "tools")
+            cli_env = dict(env, QWEN4_PYTHON=sys.executable, QWEN4_NONINTERACTIVE="1")
+            def invoke(program, *flags):
+                return subprocess.check_output([program, *flags], cwd=models, env=cli_env,
+                                               text=True, timeout=15)
+            native = paired / "tarnik"
+            invoke(native, "--install-shim")
+            installed = root / ".local/bin/tarnik"
+            old = root / ".local/bin/qwen4"
+            for program in (native, installed, old):
+                assert invoke(program, "--version").strip() == "tarnik " + version
+                assert "tarnik connect" in invoke(program, "--help")
+                assert "tarnik connect codex" in invoke(program, "connect", "codex")
+                for sub in ("api", "chat", "opencode", "status", "stop", "doctor", "update"):
+                    assert "usage: tarnik" in invoke(program, sub, "--help")
+                assert "--port" in invoke(program, "serve", "--python", "--help")
+                assert "demo" in invoke(program, "profiles").splitlines()
+                assert "max_seq" in invoke(program, "import", script)
+                assert invoke(program, "hardware").strip()
+                for action in (["preview"], ["serve", "--dry-run"], ["serve", "--rust", "--dry-run"]):
+                    defaults = json.loads(invoke(program, *action, "--json", "--models-dir", models))
+                    assert defaults["max_seq"] == 2048
+                    plan = json.loads(invoke(program, *action, "--track", "iq3_xxs", "--json",
+                                             "--models-dir", models, "--profile", "demo", "--ctx-size", "32k"))
+                    assert plan["max_seq"] == 32768 and Path(plan["argv"][0]) == paired / "qwen4_fast_iq"
+            invoke(installed, "connect", "codex", "--write")
+            assert (models / ".codex/config.toml").is_file()
+            assert "[profiles.qwen4_fast]" in (root / ".codex/config.toml").read_text()
+            print("Native tarnik, installed tarnik and qwen4 alias matched outside the project")
         config = root / "rollback.toml"
         config.write_text('engine_dir = "."\n')
         for command in ([server], [sys.executable, scaffold, "serve"]):
@@ -222,6 +259,10 @@ esac
         (models / "qwen4_fast_iq").touch()
         for expected in (paired, root):
             if expected == root:
+                (paired / "qwen4_fast_iq").write_bytes(b"different worker")
+                failed = subprocess.run([server, *args, "--track", "iq3_xxs"], cwd=models, env=env,
+                                        capture_output=True, timeout=10)
+                assert failed.returncode != 0 and not failed.stdout
                 (paired / ".tarnik-sm86").unlink()
             preview = json.loads(subprocess.check_output(
                 [sys.executable, scaffold, "serve", "--rust", *args, "--track", "iq3_xxs", "--config", config],

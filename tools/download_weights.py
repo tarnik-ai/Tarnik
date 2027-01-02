@@ -9,8 +9,8 @@ Features:
     NEVER downloads the 27-45 GB weights twice.
   - Offline size probe for --resolve-only and content digest checks during installation.
   - Preflight checks BEFORE byte 1: free disk space (+2 GiB margin) and host/WSL2 RAM.
-  - Pure-stdlib resumable HTTP download with 4-connection byte-range parallelism for large
-    files (>64 MiB), atomic .part -> final rename, and a single clean aggregate progress bar
+  - Pure-stdlib resumable HTTP download with up to 8 concurrent byte ranges by default
+    for large files (>=64 MiB), atomic .part -> final rename, and a single progress bar
     showing total GiB / total GiB, rolling MB/s, and exact remaining ETA.
 """
 from __future__ import annotations
@@ -66,20 +66,14 @@ def _default_shared_models_dir() -> Path:
 
 
 def _track_core_markers(track: str) -> List[str]:
+    tokenizer = ["tokenizer-compat/tokenizer.json", "tokenizer-compat/chat_template.jinja"]
     if track == "nvfp4":
-        return ["nvfp4/qwen4_gpu.q4b", "nvfp4/dflash2.q4b", "tokenizer-compat/tokenizer.json"]
-    if track == "ud_iq4_xs":
-        return [
-            "ud_iq4_xs/qwen4_ud_iq4xs.q4iq",
-            "iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
-            "iq3_xxs/dflash2_q4.q4iq",
-            "tokenizer-compat/tokenizer.json",
-        ]
+        return ["nvfp4/qwen4_gpu.q4b", "nvfp4/dflash2.q4b", *tokenizer]
     return [
-        "iq3_xxs/qwen4_iq.q4iq",
+        "ud_iq4_xs/qwen4_ud_iq4xs.q4iq" if track == "ud_iq4_xs" else "iq3_xxs/qwen4_iq.q4iq",
         "iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf",
         "iq3_xxs/dflash2_q4.q4iq",
-        "tokenizer-compat/tokenizer.json",
+        *tokenizer,
     ]
 
 
@@ -90,6 +84,54 @@ def _has_nvfp4_ple(files: Iterable[Tuple[str, int]]) -> bool:
                for name, size in files)
 
 
+_PLE_SHAPE = [1_250_028, 128]
+
+
+def _complete_nvfp4_ple(models_dir: Path, manifest=None) -> bool:
+    """Mirror hostio's FP8 header checks without reading the 20 GB payload."""
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate safetensors key")
+        return result
+
+    seen = set()
+    try:
+        for path in (models_dir / "nvfp4/ple_fp8").glob("*.safetensors"):
+            if not path.is_file():
+                continue
+            if manifest is not None and path.relative_to(models_dir).as_posix() not in manifest:
+                return False
+            with path.open("rb") as f:
+                size = int.from_bytes(f.read(8), "little")
+                payload = os.fstat(f.fileno()).st_size - 8 - size
+                if not 0 < size <= 256 << 20 or payload < 0:
+                    return False
+                header = json.loads(f.read(size).decode("utf-8"), object_pairs_hook=unique)
+            ranges = []
+            for name, tensor in header.items():
+                _, marker, suffix = name.rpartition("ngram_embedding.shard_")
+                if not marker:
+                    continue
+                if not re.fullmatch(r"[0-9]+(?:\.weight)?", suffix):
+                    return False
+                shard = int(suffix.split(".")[0])
+                start, end = tensor["data_offsets"]
+                if (shard >= 128 or shard in seen or tensor["dtype"] != "F8_E4M3"
+                        or tensor["shape"] != _PLE_SHAPE or any(type(n) is not int for n in tensor["shape"])
+                        or type(start) is not int or type(end) is not int or start < 0 or end > payload
+                        or end - start != _PLE_SHAPE[0] * _PLE_SHAPE[1]):
+                    return False
+                seen.add(shard)
+                ranges.append((start, end))
+            ranges.sort()
+            if any(a[1] > b[0] for a, b in zip(ranges, ranges[1:])):
+                return False
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return False
+    return len(seen) == 128
+
+
 def verify_manifest(models_dir: Path, track: str) -> Tuple[bool, int]:
     """Return (is_complete, total_bytes) using <track>/.complete.json if valid."""
     manifest_p = models_dir / track / ".complete.json"
@@ -98,9 +140,9 @@ def verify_manifest(models_dir: Path, track: str) -> Tuple[bool, int]:
     try:
         data = json.loads(manifest_p.read_text(encoding="utf-8"))
         files = data.get("files") or {}
-        if not set(_track_core_markers(track)).issubset(files):
+        if any(int(files.get(name, 0)) <= 0 for name in _track_core_markers(track)):
             return False, 0
-        if track == "nvfp4" and not _has_nvfp4_ple(files.items()):
+        if track == "nvfp4" and not _complete_nvfp4_ple(models_dir, files):
             return False, 0
         total = 0
         for rel, expected_sz in files.items():
@@ -120,11 +162,10 @@ def _has_existing_track_files(models_dir: Path, track: str) -> bool:
         # A surviving sibling cannot replace a file missing from a manifest.
         if (models_dir / track / ".complete.json").exists():
             return False
-        if not _has_nvfp4_ple((p.relative_to(models_dir).as_posix(), p.stat().st_size)
-                              for p in models_dir.glob("nvfp4/ple_fp8/*.safetensors") if p.is_file()):
+        if not _complete_nvfp4_ple(models_dir):
             return False
-    markers = _track_core_markers(track)
-    return all((models_dir / m).is_file() and (models_dir / m).stat().st_size > 1024 for m in markers)
+    return all((models_dir / m).is_file() and (models_dir / m).stat().st_size > (0 if m.endswith(".jinja") else 1024)
+               for m in _track_core_markers(track))
 
 
 def resolve_models_dir(explicit: Optional[str], track: str, repo_root: Path) -> Tuple[Path, bool]:
@@ -300,7 +341,7 @@ def fetch_remote_file_list(repo_id: str, track: str) -> Tuple[str, List[Tuple[st
                 "[a-f0-9]{64}" if lfs else "[a-f0-9]{40}", digest or ""):
             raise ValueError(f"Missing size or digest for {rname}")
         out.append((rname, size, digest))
-    missing = set(_track_core_markers(track)) - {name for name, _, _ in out}
+    missing = set(_track_core_markers(track)) - {name for name, size, _ in out if size > 0}
     if track == "nvfp4" and not _has_nvfp4_ple((name, size) for name, size, _ in out):
         missing.add("nvfp4/ple_fp8/*.safetensors")
     if missing:
@@ -403,6 +444,10 @@ class AggregateProgress:
                 sys.stdout.flush()
 
 
+class _RangeUnsupported(RuntimeError):
+    pass
+
+
 def _download_range_chunk(
     url: str,
     dest_path: Path,
@@ -419,6 +464,8 @@ def _download_range_chunk(
             hdrs["Range"] = f"bytes={cur}-{end}"
             req = urllib.request.Request(url, headers=hdrs)
             with _urlopen(req, timeout=45) as resp:
+                if resp.status == 200:
+                    raise _RangeUnsupported("Server ignored Range")
                 if resp.status != 206 or not resp.headers.get("Content-Range", "").startswith(f"bytes {cur}-{end}/"):
                     raise RuntimeError("Invalid range response")
                 with open(dest_path, "r+b") as f:
@@ -434,6 +481,8 @@ def _download_range_chunk(
             if cur > end:
                 return
             raise RuntimeError(f"Short read at offset {cur}/{end}")
+        except _RangeUnsupported:
+            raise
         except Exception:
             if attempt + 1 >= max_retries:
                 raise
@@ -601,6 +650,19 @@ def _download_via_hf_xet(
     return True
 
 
+def _chunk_state(part: Path, size: int) -> Tuple[int, set]:
+    try:
+        if part.stat().st_size == size:
+            state = json.loads(part.with_suffix(".part.json").read_text(encoding="utf-8"))
+            chunk, done = state["chunk_sz"], state["done"]
+            if (state["size"] == size and type(chunk) is int and 0 < chunk <= size
+                    and isinstance(done, list) and all(type(i) is int and 0 <= i * chunk < size for i in done)):
+                return chunk, set(done)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return 0, set()
+
+
 def download_file_resumable(
     repo_id: str,
     revision: str,
@@ -639,33 +701,16 @@ def download_file_resumable(
             # Fall through seamlessly to stdlib resumable HTTP Range downloader
             pass
 
-    # Use parallel range streams for fresh large files (> 64 MiB) when not resuming a single-stream .part
-    use_parallel = (workers > 1) and (expected_size >= 64 * MIB) and not (part_path.exists() and not state_path.exists())
-    if use_parallel:
-        # Check if server supports Range + preallocate / resume per-chunk state
-        chunk_sz = max(32 * MIB, (expected_size + workers * 4 - 1) // (workers * 4))
-        ranges: List[Tuple[int, int]] = []
-        off = 0
-        while off < expected_size:
-            end = min(expected_size - 1, off + chunk_sz - 1)
-            ranges.append((off, end))
-            off = end + 1
-
-        done_chunks = set()
-        if part_path.exists() and part_path.stat().st_size == expected_size and state_path.exists():
-            try:
-                st = json.loads(state_path.read_text(encoding="utf-8"))
-                if st.get("size") == expected_size and st.get("chunk_sz") == chunk_sz:
-                    done_chunks = set(int(x) for x in st.get("done", []))
-            except Exception:
-                done_chunks = set()
-        else:
-            with open(part_path, "wb") as f:
+    # A preallocated file is only complete when its recorded ranges are complete.
+    if state_path.exists() or (workers > 1 and expected_size >= 64 * MIB and not part_path.exists()):
+        chunk_sz, done_chunks = _chunk_state(part_path, expected_size)
+        if not chunk_sz:
+            chunk_sz = max(32 * MIB, (expected_size + workers * 4 - 1) // (workers * 4))
+            state_path.write_text(json.dumps({"size": expected_size, "chunk_sz": chunk_sz, "done": []}),
+                                  encoding="utf-8")
+            with part_path.open("wb") as f:
                 f.truncate(expected_size)
-            state_path.write_text(
-                json.dumps({"size": expected_size, "chunk_sz": chunk_sz, "done": []}),
-                encoding="utf-8",
-            )
+        ranges = [(off, min(expected_size, off + chunk_sz) - 1) for off in range(0, expected_size, chunk_sz)]
 
         state_lock = threading.Lock()
         pending = [(idx, s, e) for idx, (s, e) in enumerate(ranges) if idx not in done_chunks]
@@ -675,29 +720,30 @@ def download_file_resumable(
             _download_range_chunk(url, part_path, s, e, progress)
             with state_lock:
                 done_chunks.add(idx)
-                state_path.write_text(
-                    json.dumps({"size": expected_size, "chunk_sz": chunk_sz, "done": sorted(done_chunks)}),
-                    encoding="utf-8",
-                )
+                tmp = state_path.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps({"size": expected_size, "chunk_sz": chunk_sz, "done": sorted(done_chunks)}),
+                               encoding="utf-8")
+                os.replace(tmp, state_path)
 
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
                 futs = [ex.submit(_worker, item) for item in pending]
                 for fut in concurrent.futures.as_completed(futs):
                     fut.result()
-        except Exception:
-            # Clean fallback to resumable single-stream if parallel fails
-            state_path.unlink(missing_ok=True)
+        except _RangeUnsupported:
+            # Only a server ignoring Range requires a restart. Keep partials on transport failures.
             part_path.unlink(missing_ok=True)
+            state_path.unlink(missing_ok=True)
             _download_single_stream(url, part_path, expected_size, progress)
-        state_path.unlink(missing_ok=True)
     else:
         _download_single_stream(url, part_path, expected_size, progress)
 
     if not _matches(part_path, expected_size, digest):
         part_path.unlink(missing_ok=True)
+        state_path.unlink(missing_ok=True)
         raise RuntimeError(f"Digest mismatch for {rname} at {revision}")
     os.replace(part_path, dest_path)
+    state_path.unlink(missing_ok=True)
 
 
 def check_preflight(models_dir: Path, track: str, remaining_bytes: int, is_apple_silicon: bool) -> None:
@@ -741,12 +787,14 @@ def main() -> None:
     ap.add_argument("--resolve-only", action="store_true", help="Print resolved models_dir and cache status JSON, then exit")
     ap.add_argument("--apple-silicon", action="store_true", help="Running on Apple Silicon unified memory")
     args = ap.parse_args()
+    if args.workers < 1:
+        ap.error("--workers must be positive")
 
     models_dir, has_files = resolve_models_dir(args.models_dir, args.track, repo_root)
     manifest_ok, manifest_bytes = verify_manifest(models_dir, args.track)
     if args.track == "nvfp4" and not has_files and (models_dir / args.track).is_dir():
-        print("Incomplete NVFP4 cache. Check both .q4b files, tokenizer-compat/tokenizer.json "
-              "and nvfp4/ple_fp8/*.safetensors.", file=sys.stderr)
+        print("Incomplete NVFP4 cache. Check both .q4b files, tokenizer.json and chat_template.jinja "
+              "under tokenizer-compat, and all 128 shards in nvfp4/ple_fp8/*.safetensors.", file=sys.stderr)
 
     if args.resolve_only:
         print(json.dumps({
@@ -798,15 +846,8 @@ def main() -> None:
             state_p = part_p.with_suffix(".part.json")
             if part_p.exists():
                 if state_p.exists():
-                    try:
-                        st = json.loads(state_p.read_text(encoding="utf-8"))
-                        csz = int(st.get("chunk_sz", 0))
-                        done_list = st.get("done", [])
-                        if csz > 0:
-                            est = min(sz, len(done_list) * csz)
-                            already_bytes += est
-                    except Exception:
-                        pass
+                    csz, done = _chunk_state(part_p, sz)
+                    already_bytes += sum(min(csz, sz - i * csz) for i in done)
                 else:
                     already_bytes += min(sz, part_p.stat().st_size)
             to_fetch.append((rname, sz, digest))
@@ -837,6 +878,8 @@ def main() -> None:
             )
             sys.exit(130)
 
+    if args.track == "nvfp4" and not _complete_nvfp4_ple(models_dir, {r for r, _, _ in files}):
+        sys.exit("ERROR: Invalid or incomplete nvfp4/ple_fp8 (expected 128 distinct FP8 shards).")
     manifest_p.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=manifest_p.parent, encoding="utf-8", delete=False) as f:
         json.dump({"repo_id": args.repo, "track": args.track, "revision": revision,

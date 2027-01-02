@@ -20,12 +20,13 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ## 快速开始
 
+- **主线测试版 [0.7.0](https://github.com/tarnik-ai/Tarnik/tree/main)** 统一使用 `tarnik`，保留 `qwen4` 别名。Linux SM86 升级时请运行 `bash tools/tarnik-linux-sm86.sh build`，再按下文安装命令。每个用户只管理一个后台服务，切换端口或服务端前请执行 `tarnik stop`。
 - **正式版 [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1)** 新增 `--cors`、Responses 和 Messages 图像输入、[生成中实时遥测](../api-telemetry.md#live-generation)及 [CUDA IQ 可选缓存模式](../native-stdin.md)。请用同一提交构建服务端和推理进程。参见[实测结果和限制](../../upstream-assets-research-report.md#工作区实施与验收)。
 - **上一版 [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0)** 新增 Rust 命令行、TOML 配置和 [Agent-Venus 直读说明](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)。Bartowski IQ4_XS 已通过 GPU 文本生成测试，lavendercomputing GSQ-RCO IQ3_XXS 已通过 CPU 加载验证。详见[双语更新记录](../../CHANGELOG.md)。
 - **历史版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 保留源码和 Windows 安装包。升级前请保留旧版目录和配置，回退时用原来的推理进程和服务端重新启动。
 - **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
 
-0.6.1 提供源码、[Linux SM86 构建启动脚本](../../tools/tarnik-linux-sm86.sh)和校验文件。请在新目录中按发布页步骤[从源码构建](../../install.md)，推理进程与可选 Rust 组件使用同一标签，可复用已有模型。参阅[实例遥测说明](../api-telemetry.md)。
+0.6.1 提供源码、[Linux SM86 构建启动脚本](https://github.com/tarnik-ai/Tarnik/blob/v0.6.1/tools/tarnik-linux-sm86.sh)和校验文件。请在新目录中按发布页步骤[从源码构建](../../install.md)，推理进程与可选 Rust 组件使用同一标签，可复用已有模型。参阅[实例遥测说明](../api-telemetry.md)。
 
 **从 0.6.0 升级前**，若要监听非回环地址或允许网页跨域访问，请先设置 `QWEN4_API_KEY`。
 
@@ -37,7 +38,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ### 其他版本的预编译安装方式
 
-以下命令依赖对应平台的预编译引擎，不适用于 0.6.0 和 0.6.1 源码版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
+以下命令依赖对应平台的预编译引擎，不适用于 0.6.0、0.6.1 源码版和 0.7.0 主线测试版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
 
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash
@@ -51,18 +52,32 @@ irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex
 
 安装器会校验下载包的 SHA-256，复用 `~/.qwen4_fast/models`。启动后访问 `http://127.0.0.1:8080/version` 核对引擎版本。[API 调用示例](../../README.md#getting-started)。
 
-### 日常命令（`qwen4`）
+### 日常命令（`tarnik`）
+
+当前主线统一使用 `tarnik`，保留 `qwen4` 兼容旧脚本。已发布的 0.6.1 沿用原有入口。手动安装请在源码根目录用项目的 Python 环境运行 `python3 tools/scaffold.py --install-shim`。Linux 和 macOS 请把 `~/.local/bin` 加入 `PATH`，Windows 对应目录为 `%USERPROFILE%\.qwen4_fast\bin`。
+
+引擎和权重就绪后，在目标项目目录运行以下命令。先预览 Codex 配置，确认后用 `--write` 写入。
+
+```bash
+tarnik api --host 127.0.0.2 --port 18222
+tarnik status
+tarnik connect codex
+tarnik connect codex --write
+tarnik stop
+```
+
+安装 [Rust CLI 和服务端](../../rust/README.md#cli-and-profiles)后，可用 `tarnik preview` 预览启动参数，`tarnik profiles` 列出配置，`tarnik import SCRIPT` 导入启动命令，`tarnik hardware` 查询硬件。
 
 | 命令 | 说明 |
 |---|---|
-| `qwen4` / `qwen4 opencode` | 秒级复用后台热引擎（`<1s`）并在项目中启动 OpenCode |
-| `qwen4 chat` / `qwen4 --phone` | 打开本地浏览器聊天界面，或开启 Tailscale/局域网手机端（Bearer 令牌 + 二维码） |
-| `qwen4 connect <tool>` / `qwen4 doctor` | 一键接入 Claude Code、Codex、Pi、Hermes、Cline（`--write` / `--check`）；环境自检 |
-| `qwen4 update` / `qwen4 stop` | 仅更新有对应平台安装包的预编译引擎，服务脚本需另行匹配版本。停止后台守护进程并释放显存 |
+| `tarnik` / `tarnik opencode` | 选择客户端，或复用后台服务并在项目中启动 OpenCode |
+| `tarnik chat` / `tarnik --phone` | 打开本地浏览器聊天界面，或开启 Tailscale/局域网手机端（Bearer 令牌 + 二维码） |
+| `tarnik connect <tool>` / `tarnik doctor` | 一键接入 Claude Code、Codex、Pi、Hermes、Cline（`--write` / `--check`）；环境自检 |
+| `tarnik update` / `tarnik stop` | 仅更新有对应平台安装包的预编译引擎，服务脚本需另行匹配版本。停止后台守护进程并释放显存 |
 
 ### Rust 服务端与回退
 
-在 Linux SM86 机器上执行 `bash tools/tarnik-linux-sm86.sh build`。主线脚本完成构建和检查后，`qwen4` 的 IQ 启动命令和 `run-*.sh` 会选择配套的 Rust 服务端和推理进程。构建不会覆盖已有的根目录原生引擎。需要另行构建回退引擎时执行 `bash tools/build_iq.sh`。
+在 Linux SM86 机器上执行 `bash tools/tarnik-linux-sm86.sh build`。主线脚本完成构建和检查后，`tarnik` 的 IQ 启动命令和 `run-*.sh` 会选择配套的 Rust 服务端和推理进程。构建不会覆盖已有的根目录原生引擎。需要另行构建回退引擎时执行 `bash tools/build_iq.sh`。 用 `rust/target/release/qwen4_fast_iq --version` 检查配套引擎。旧版标记只有版本号，升级后请重新构建。单独替换服务端、CLI 或推理进程后，也需要重新构建配套程序。
 
 仅构建服务端和命令行工具可用以下命令，无需模型或 GPU。
 
@@ -74,7 +89,7 @@ rust/target/release/tarnik --help
 
 `tarnik preview --config 文件.toml --validate-models` 可检查启动参数和模型头。将 `preview` 换成 `serve` 即可前台启动。配置文件中的相对路径以该文件所在目录为基准。
 
-已有匹配的原生引擎、权重和分词器时，先停止自己启动的实例。若 `qwen4` 绑定当前目录，使用 `qwen4 serve --rust` 在前台启动，`--rust` 紧跟 `serve`。按 Ctrl+C 退出。已准备好原生引擎和 Python 环境时，使用 `qwen4 serve --python` 切回 Python。示例脚本可显式设置 `QWEN4_PYTHON=./.venv/bin/python`。手动安装可按 [Rust 服务端说明](../../rust/README.md#build-and-preview)直接运行可执行文件。
+已有匹配的原生引擎、权重和分词器时，先停止自己启动的实例。若 `tarnik` 绑定当前目录，使用 `tarnik serve --rust` 在前台启动，`--rust` 紧跟 `serve`。按 Ctrl+C 退出。已准备好原生引擎和 Python 环境时，使用 `tarnik serve --python` 切回 Python。示例脚本可显式设置 `QWEN4_PYTHON=./.venv/bin/python`。手动安装可按 [Rust 服务端说明](../../rust/README.md#build-and-preview)直接运行可执行文件。
 
 暂无 GPU 时可做 [Linux CPU 验证](../../rust/README.md#reproduce-on-linux-without-a-gpu)。[EXLR8 文本示例](../../rust/exlr8/README.md)覆盖 Qwen4 和 Mistral 5 Nano 的实验路径。验证使用合成张量，真实权重的生成质量与 GPU 性能仍待测试。
 
@@ -177,7 +192,7 @@ rust/target/release/tarnik --help
 
 IQ3 等低比特模型在部分任务中可能反复思考并耗尽输出额度。建议给 `tools/serve.py` 加上 `--thinking-budget 16384`，为正式回答留出空间。根目录 `run-*.sh` 已设置此值。服务端原始默认值为 `0`，表示不单独限制思考，仍受总输出和上下文限制。详见[本分支的配置建议](../../readme-fork.md)。
 
-**OpenCode** 为首选开箱即用体验（`qwen4 opencode` 自动初始化项目并合并 `opencode.json`）。本地守护进程原生兼容 **OpenAI `/v1/chat/completions`**、**Anthropic `/v1/messages`** 与 **OpenAI `/v1/responses`**，通过 `qwen4 connect <tool> [--write] [--check]` 无损接入：
+**OpenCode** 为首选开箱即用体验（`tarnik opencode` 自动初始化项目并合并 `opencode.json`）。本地守护进程原生兼容 **OpenAI `/v1/chat/completions`**、**Anthropic `/v1/messages`** 与 **OpenAI `/v1/responses`**，通过 `tarnik connect <tool> [--write] [--check]` 无损接入：
 
 - **编程代理：** OpenCode（默认）· Claude Code（`/v1/messages`）· Codex CLI（`/v1/responses`）· Pi · Hermes · Cline
 - **第三方桌面/网页 UI：** 直接填写 `http://127.0.0.1:8080/v1`、密钥 `local`、模型 `qwen4-35b-a3b` 即可连接 **Strata Desktop**、**Unsloth Studio**、**Cherry Studio**、**Open WebUI**、**Chatbox** 等任意 OpenAI/Anthropic 客户端（先停止客户端自带本地模型以释放显存）。详见 **[`docs/THIRD_PARTY_UIS.md`](../THIRD_PARTY_UIS.md)**。

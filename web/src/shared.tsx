@@ -1,4 +1,4 @@
-// Tarnik modification: pin the Community source release for every platform.
+// Tarnik modification: use the same Community source ref for the command and guide.
 import { ReactNode, useEffect, useRef, useState } from 'react';
 import rawData from './data/benchmarks.json';
 import { BenchmarkDataset, GpuBenchmark } from './types';
@@ -12,8 +12,8 @@ export const VERIFY_ASOF = data.generatedAt.slice(0, 10);
 export const RELEASES_URL = `${data.repoUrl}/releases`;
 export const KLD_RECEIPT = 'benchmarks/quality/kld_vs_bf16.json';
 
-export const SOURCE_TAG = 'v0.6.1';
-export const SOURCE_COMMAND = `git clone --branch ${SOURCE_TAG} --depth 1 ${data.repoUrl}.git Tarnik-${SOURCE_TAG}`;
+export const SOURCE_REF = 'main';
+export const SOURCE_COMMAND = `git clone --branch ${SOURCE_REF} --depth 1 ${data.repoUrl}.git Tarnik-${SOURCE_REF}`;
 
 /* ---------- Apple Silicon receipts (Wave 12 / 13) ---------- */
 

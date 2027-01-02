@@ -6,8 +6,8 @@ before choosing a binary, quantization or PLE format.
 Start every diagnosis with the built-in health check and daemon log:
 
 ```bash
-qwen4 doctor                 # checks GPU/Metal, binary, shared cache, port, and live /health
-qwen4 status                 # shows warm daemon PID, port, backend, and context window
+tarnik doctor                 # checks GPU/Metal, binary, shared cache, port, and live /health
+tarnik status                 # shows warm daemon PID, port, backend, and context window
 tail -n 80 ~/.qwen4_fast/server.log
 ```
 
@@ -16,7 +16,7 @@ tail -n 80 ~/.qwen4_fast/server.log
 ## 1. Installation & Weight Downloads
 
 ### Slow weight downloads or `hf_xet` fallback
-`tools/download_weights.py` uses **`hf_xet`** (Hugging Face's content-addressed chunked CAS transfer) for `5×–30×` faster downloads with a single-line aggregate ETA bar, falling back automatically to 4-connection resumable HTTP byte-range downloads if `hf_xet` is unavailable.
+`tools/download_weights.py` tries `hf_xet` for fresh large downloads when available. The HTTP fallback uses up to eight concurrent byte ranges by default for files of at least 64 MiB. Set `--workers 1` on the downloader to limit HTTP transfers to one at a time.
 - **Speed up rate-limited downloads:** export a free Hugging Face read token (`export HF_TOKEN=hf_...` on Linux/macOS, `$env:HF_TOKEN="hf_..."` in PowerShell) before running `install.sh` / `deploy.ps1`.
 - **Ensure `hf_xet` is installed in the isolated venv:**
   ```bash
@@ -24,7 +24,7 @@ tail -n 80 ~/.qwen4_fast/server.log
   ```
 
 ### Interrupted download (`Ctrl+C` or network drop)
-Downloads write to `.part` files and atomically rename on completion, guarded by `<track>/.complete.json`. Simply **re-run the same install command** — completed files and byte ranges resume automatically without re-downloading.
+Re-run the installer with the same model directory. The HTTP downloader resumes a sequential `.part` from its current length. For preallocated files it uses `.part.json` to fetch missing ranges, even after a change to `--workers`. An interrupted range may be fetched again. If the server ignores range requests, the file restarts from the beginning. The downloader checks the digest before replacing the destination and records completed installs in `<track>/.complete.json`.
 
 ### Avoiding duplicate 27–45 GB downloads across clones
 `qwen4_fast` stores weights in a **machine-wide shared cache** (`~/.qwen4_fast/models`) and automatically detects legacy `./models` or `~/qwen4_fast/models` folders. To move the cache to a secondary SSD:
@@ -33,12 +33,13 @@ export QWEN4_MODELS_DIR="/mnt/nvme/qwen4_models"
 bash deploy.sh --serve --models-dir "$QWEN4_MODELS_DIR"
 ```
 
-### Windows PowerShell execution policy or `qwen4` not found
+### Windows PowerShell execution policy or `tarnik` not found
 - If running `deploy.ps1` locally is blocked by execution policy:
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\deploy.ps1
   ```
-- `deploy.ps1` installs `qwen4.cmd` into `%USERPROFILE%\.qwen4_fast\bin` and creates a Desktop launcher (`Start qwen4_fast.cmd`). If `qwen4` is not recognized in a fresh shell, add `%USERPROFILE%\.qwen4_fast\bin` to your User `PATH` and reopen PowerShell.
+- On main, `deploy.ps1` installs `tarnik.cmd` and its compatibility alias `qwen4.cmd` into `%USERPROFILE%\.qwen4_fast\bin` and creates `Start Tarnik.cmd` on the Desktop. Put the bin directory first on your user `PATH` and reopen PowerShell. Check `Get-Command tarnik` if another installation takes precedence.
+- To repair the launchers from a source installation, run `python tools\scaffold.py --install-shim` using its interpreter. Older pinned tags retain their own commands. To uninstall the launchers, stop your daemon, verify their paths and remove the two scripts and the desktop shortcut. Restore any previous commands from their backups. Keep the model cache.
 
 ---
 
@@ -71,7 +72,7 @@ memory=24GB
 ### Multi-GPU machines (picking a specific GPU)
 `deploy.sh` and `tools/serve.py` automatically select your highest-VRAM NVIDIA GPU unless `CUDA_VISIBLE_DEVICES` is set:
 ```bash
-CUDA_VISIBLE_DEVICES=1 qwen4 opencode
+CUDA_VISIBLE_DEVICES=1 tarnik opencode
 ```
 
 ---
@@ -96,7 +97,7 @@ make -f Makefile.metal
 ## 4. Local Server, Context Limits & Coding Tools
 
 ### `Port 8080 is already in use`
-- Check if `qwen4_fast` itself is already running (`qwen4 status` / `qwen4 stop`).
+- Check if `qwen4_fast` itself is already running (`tarnik status` / `tarnik stop`).
 - Or pass `--port 8081` (or let `tools/serve.py --auto-port` pick the next open port automatically).
 
 ### `context_length_exceeded` in OpenCode / Claude Code / Codex
@@ -105,15 +106,15 @@ make -f Makefile.metal
 - On 12–16 GB NVIDIA GPUs, increase context up to `256K` with `--kv int4`; on 24–48 GB GPUs, up to `1M` with `--kv int4`.
 
 ### Claude Code prompts for Anthropic cloud login
-Run `qwen4 connect claude --write --check`. It writes project-local `.claude/settings.local.json` (`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=local`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`) and seeds `"hasCompletedOnboarding": true` in `~/.claude.json` if missing.
+Run `tarnik connect claude --write --check`. It writes project-local `.claude/settings.local.json` (`ANTHROPIC_BASE_URL=http://127.0.0.1:8080`, `ANTHROPIC_AUTH_TOKEN=local`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`) and seeds `"hasCompletedOnboarding": true` in `~/.claude.json` if missing.
 
 ### Phone / Tailscale QR returns `401 Unauthorized`
-Off-localhost requests require the persistent Bearer token displayed when launching `qwen4 --phone` (`Authorization: Bearer <token>` or `x-api-key: <token>`). Loopback (`127.0.0.1`) requires no key. Re-run `qwen4 --phone` to print the current URL, QR code, and token.
+Off-localhost requests require the persistent Bearer token displayed when launching `tarnik --phone` (`Authorization: Bearer <token>` or `x-api-key: <token>`). Loopback (`127.0.0.1`) requires no key. Re-run `tarnik --phone` to print the current URL, QR code, and token.
 
 ### Updating to the latest release
 ```bash
-qwen4 update --check
-qwen4 update
+tarnik update --check
+tarnik update
 ```
 
 Tarnik checks [stable releases](https://github.com/tarnik-ai/Tarnik/releases) by default. Before the first stable release, select a published candidate with `QWEN4_RELEASE_TAG` or [build from source](../install.md). A missing tag, platform archive or SHA-256 entry is a failed update. Keep the working installation and check the release page before retrying. Never substitute an upstream binary. The updater replaces binaries only. Use launcher scripts from the same tag. See [installation and rollback](releases/0.5.0/RELEASE-READINESS.md).

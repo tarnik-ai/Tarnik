@@ -54,9 +54,7 @@ fn parse(source: &str) -> Result<Config, String> {
         }
         "serve.py" | "tarnik-server" => (),
         _ => {
-            return Err(
-                "expected a serve.py, qwen4 serve, tarnik serve or tarnik-server command".into(),
-            );
+            return Err("expected a tarnik serve, tarnik-server or serve.py command".into());
         }
     }
     let matches = Args::command()

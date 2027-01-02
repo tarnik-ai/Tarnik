@@ -9,7 +9,7 @@
 
 .DESCRIPTION
   Fast, resumable, zero-double-download Windows onboarding:
-    1. Detects highest-VRAM NVIDIA GPU & VRAM automatically.
+    1. Detects the first visible NVIDIA GPU, or highest VRAM if unrestricted.
     2. Downloads SHA-256-verified prebuilt Windows engine + CUDA runtime DLLs (zero Visual Studio
        / CUDA Toolkit) with tag-tracked automatic upgrades & .prev backup before swap.
     3. Syncs launcher scripts to the installed release tag (serve.py, scaffold.py, download_weights.py, chat_ui.html).
@@ -289,7 +289,29 @@ $ForceUpgrade = ($env:QWEN4_FORCE_BINARY_UPDATE -eq "1") -or ($CliArgs -contains
 Write-Host ""
 Write-Host "=== Tarnik Windows Setup ===" -ForegroundColor Green
 
-# 1. Detect highest-VRAM NVIDIA GPU via nvidia-smi
+function Select-VisibleGpu {
+    param([string[]]$Rows, $Mask)
+    $filtered = $null -ne $Mask -and $Mask.Trim() -cne 'all'
+    if ($filtered) { $first = ($Mask -split ',')[0].Trim() }
+    $best = $null
+    foreach ($ln in $Rows) {
+        $p = $ln.Trim() -split '\s*,\s*'
+        if ($p.Count -ne 5 -or $p[0] -notmatch '^[0-9]+$' -or
+            $p[2] -notmatch '^[0-9]+$' -or $p[3] -notmatch '^[0-9]+\.[0-9]+$') { continue }
+        if ($filtered) {
+            if ($first -cne $p[0] -and -not ($first -cmatch '^GPU-[0-9a-fA-F-]+$' -and
+                    $p[4].StartsWith($first, [StringComparison]::Ordinal))) { continue }
+            if ($best) { throw 'Ambiguous GPU UUID prefix in CUDA_VISIBLE_DEVICES.' }
+        }
+        if (-not $best -or [int]$p[2] -gt $best.VramMb) {
+            $best = @{ Index = $p[0]; Name = $p[1]; VramMb = [int]$p[2]; CcRaw = $p[3] }
+        }
+    }
+    if (-not $best) { throw 'No usable NVIDIA GPU. Check CUDA_VISIBLE_DEVICES and nvidia-smi.' }
+    return $best
+}
+
+# 1. Match the first device visible to the worker.
 $nvidiaSmi = Get-Command "nvidia-smi" -ErrorAction SilentlyContinue
 if (-not $nvidiaSmi) {
     $fallbackSmi = "C:\Windows\System32\nvidia-smi.exe"
@@ -299,17 +321,9 @@ if (-not $nvidiaSmi) {
     throw "nvidia-smi not found. Please install the latest NVIDIA GeForce driver for your GPU first."
 }
 
-$gpuLines = & $nvidiaSmi --query-gpu=index,name,memory.total,compute_cap --format=csv,noheader,nounits
-$best = $null
-foreach ($ln in $gpuLines) {
-    $t = $ln.Trim()
-    if (-not $t) { continue }
-    $p = $t -split ","
-    $v = [int][double]$p[2].Trim()
-    if (-not $best -or $v -gt $best.VramMb) {
-        $best = @{ Index = $p[0].Trim(); Name = $p[1].Trim(); VramMb = $v; CcRaw = $p[3].Trim() }
-    }
-}
+$gpuLines = & $nvidiaSmi --query-gpu=index,name,memory.total,compute_cap,uuid --format=csv,noheader,nounits
+if ($LASTEXITCODE -ne 0) { throw 'nvidia-smi GPU query failed.' }
+$best = Select-VisibleGpu -Rows $gpuLines -Mask $env:CUDA_VISIBLE_DEVICES
 $GpuName = $best.Name
 $VramMb  = $best.VramMb
 $CcRaw   = $best.CcRaw
@@ -543,12 +557,12 @@ $ModelsDir = $resJson.models_dir
 & $Py (Join-Path $InstallDir "tools\download_weights.py") --repo $HfRepo --track $Track --models-dir $ModelsDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 7. Install Day-2 `qwen4.cmd` shim + UTF-8 Desktop shortcut
+# 7. Install tarnik.cmd and the qwen4.cmd alias from the matching launcher.
 & $Py (Join-Path $InstallDir "tools\scaffold.py") --install-shim
 Assert-Ok "Installing CLI shim"
 $Desktop = [Environment]::GetFolderPath("Desktop")
 if ($Desktop -and (Test-Path $Desktop)) {
-    $CmdPath = Join-Path $Desktop "Start qwen4_fast.cmd"
+    $CmdPath = Join-Path $Desktop "Start Tarnik.cmd"
     $CmdContent = "@echo off`r`nchcp 65001 >nul`r`ncd /d `"$InstallDir`"`r`n`"$Py`" tools\scaffold.py --models-dir `"$ModelsDir`" $ExtraServeArgs --port $Port`r`npause`r`n"
     $tmpCmd = "$CmdPath.$([Guid]::NewGuid().ToString('N')).tmp"
     try {
@@ -563,7 +577,7 @@ if ($Desktop -and (Test-Path $Desktop)) {
 Write-Host ""
 Write-Host "[4/4] Booting local server & launching your selected client..." -ForegroundColor Green
 & $Py (Join-Path $InstallDir "tools\scaffold.py") --models-dir $ModelsDir --track $Track --port $Port --apply-choices $ChoicesFile
-Assert-Ok "Launching qwen4_fast"
+Assert-Ok "Launching Tarnik"
 } finally {
     Pop-Location
 }

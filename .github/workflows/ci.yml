@@ -35,6 +35,8 @@ jobs:
           bash -n install.sh
           bash -n deploy.sh
           bash -n tools/build_iq.sh
+          bash -n tools/tarnik-linux-sm86.sh
+          bash -n tools/launch_paths.sh
           bash tools/build_version.sh
           grep -qE '^main "\$@"$' install.sh
 
@@ -91,24 +93,21 @@ jobs:
           with tempfile.TemporaryDirectory() as td:
               root = Path(td)
               md = root / "models"
-              (md / "iq3_xxs").mkdir(parents=True)
-              sample = md / "iq3_xxs" / "qwen4_iq.q4iq"
-              sample.write_bytes(b"0" * 2048)
+              files = dict.fromkeys(dw._track_core_markers("iq3_xxs"), 2048)
+              for name, size in files.items():
+                  path = md / name
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  path.write_bytes(b"0" * size)
               manifest = md / "iq3_xxs" / ".complete.json"
-              manifest.write_text(
-                  json.dumps({"files": {"iq3_xxs/qwen4_iq.q4iq": 2048}}),
-                  encoding="utf-8",
-              )
-              ok, total = dw.verify_manifest(md, "iq3_xxs")
-              assert ok is True and total == 2048
+              manifest.write_text(json.dumps({"files": files}), encoding="utf-8")
+              assert dw.verify_manifest(md, "iq3_xxs") == (True, sum(files.values()))
 
-              # Corrupted size must fail manifest verification
-              manifest.write_text(
-                  json.dumps({"files": {"iq3_xxs/qwen4_iq.q4iq": 4096}}),
-                  encoding="utf-8",
-              )
-              ok_bad, _ = dw.verify_manifest(md, "iq3_xxs")
-              assert ok_bad is False
+              template = md / "tokenizer-compat/chat_template.jinja"
+              template.write_bytes(b"short")
+              assert dw.verify_manifest(md, "iq3_xxs") == (False, 0)
+              template.unlink()
+              manifest.write_text(json.dumps({"files": {"iq3_xxs/qwen4_iq.q4iq": 2048}}), encoding="utf-8")
+              assert dw.verify_manifest(md, "iq3_xxs") == (False, 0)
 
               # resolve_models_dir + CLI --resolve-only
               resolved, cached = dw.resolve_models_dir(str(md), "iq3_xxs", repo_root)
@@ -185,6 +184,15 @@ jobs:
           "$RUNNER_TEMP/gguf"
           g++ -std=c++17 -Icsrc tests/test_generation_cancel.cpp -o "$RUNNER_TEMP/cancel"
           "$RUNNER_TEMP/cancel"
+
+  rust-cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check Rust workspace, Host and Python/Rust protocol parity
+        run: |
+          rustup component add rustfmt clippy
+          bash rust/check.sh
 
   build-macos-metal:
     runs-on: macos-15

@@ -65,7 +65,7 @@ class InstallerTests(unittest.TestCase):
                     self.assertNotIn("launched", result.stdout)
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(f"launched {tag} --serve --skip-run", result.stdout)
+                    self.assertIn(f"launched {tag} --skip-run", result.stdout)
 
     @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Bash required")
     def test_installer_never_pulls_existing_fork(self):
@@ -155,6 +155,10 @@ cp "$HOME/${url##*/}" "$out" && printf 200
             self.assertEqual(target.read_bytes(), b"new")
             self.assertEqual((root / "qwen4_fast_iq.prev").read_bytes(), b"old")
             self.assertEqual(json.loads(state.read_text())["binary_release_tag"], tag)
+            for name in ("tarnik", "qwen4"):
+                launcher = root / ".local/bin" / name
+                help_text = subprocess.check_output([launcher, "connect", "--help"], env=env, text=True, timeout=10)
+                self.assertIn("usage: tarnik connect", help_text)
             for url in (root / "calls").read_text().splitlines():
                 self.assertTrue(url.startswith(f"https://github.com/tarnik-ai/Tarnik/releases/download/{tag}/"), url)
             env.pop("QWEN4_RELEASE_TAG")
@@ -178,7 +182,7 @@ cp "$HOME/${url##*/}" "$out" && printf 200
                 (root / "cargo").write_text("#!/bin/sh\nexit 1\n")
                 (root / "cargo").chmod(0o755)
                 (root / "tools/tarnik-linux-sm86.sh").write_text('test "$1" = build && echo BUILT_RUST_PAIR\n')
-                result = subprocess.run(["bash", "deploy.sh", "--skip-run", "--build-from-source"],
+                result = subprocess.run(["bash", "deploy.sh", "--skip-run", "--bench", "--harness", "opencode", "--build-from-source"],
                                         cwd=root, env=env, text=True, capture_output=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("BUILT_RUST_PAIR", result.stdout)
@@ -194,11 +198,21 @@ $tokens = $null
 $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:QWEN4_TEST_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw ($errors | Out-String) }
-foreach ($name in @('Publish-LauncherFile', 'Sync-ReleaseLaunchers', 'Resolve-LatestRelease', 'Install-ReleaseFiles',
+foreach ($name in @('Select-VisibleGpu', 'Publish-LauncherFile', 'Sync-ReleaseLaunchers', 'Resolve-LatestRelease', 'Install-ReleaseFiles',
                     'Backup-AndSwapFile', 'Verify-ReleaseSha256', 'Write-StateBinaryTag', 'Read-StateBinaryTag')) {
     $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (-not $fn) { throw "Missing function $name" }
     . ([scriptblock]::Create($fn.Extent.Text))
+}
+$rows = @('0, Small, 12000, 8.6, GPU-ab12', '1, Large, 32000, 12.0, GPU-ab34')
+if ((Select-VisibleGpu $rows $null).Index -ne '1') { throw 'Expected largest GPU' }
+foreach ($mask in @('0', '0,1', 'GPU-ab12', 'GPU-ab1')) {
+    if ((Select-VisibleGpu $rows $mask).Index -ne '0') { throw "Ignored GPU mask $mask" }
+}
+foreach ($mask in @('', '-1', '3', 'GPU-ab', 'GPU-ff', 'none')) {
+    $refused = $false
+    try { Select-VisibleGpu $rows $mask } catch { $refused = $true }
+    if (-not $refused) { throw "Accepted unavailable or ambiguous GPU mask $mask" }
 }
 $RepoOwner = 'owner'
 $RepoName = 'repo'
@@ -281,12 +295,12 @@ Sync-ReleaseLaunchers -Tag 'v1'
 if ($script:downloads.Count -ne 5 -or @($script:downloads | Where-Object { $_ -notlike 'https://raw.githubusercontent.com/owner/repo/v1/*' }).Count) { throw 'Wrong release tag' }
 $backup = @(Get-ChildItem -LiteralPath (Join-Path $InstallDir 'tools') -Filter 'scaffold.py.bak.*')
 if ($backup.Count -ne 1 -or [IO.File]::ReadAllText($backup[0].FullName) -ne 'custom scaffold') { throw 'Original script missing' }
-$desktop = Join-Path $InstallDir 'Start qwen4_fast.cmd'
+$desktop = Join-Path $InstallDir 'Start Tarnik.cmd'
 $staged = Join-Path $InstallDir 'desktop.tmp'
 [IO.File]::WriteAllText($desktop, 'custom desktop launcher')
 [IO.File]::WriteAllText($staged, 'new desktop launcher')
 Publish-LauncherFile -SrcFile $staged -DestFile $desktop
-$backup = @(Get-ChildItem -LiteralPath $InstallDir -Filter 'Start qwen4_fast.cmd.bak.*')
+$backup = @(Get-ChildItem -LiteralPath $InstallDir -Filter 'Start Tarnik.cmd.bak.*')
 if ($backup.Count -ne 1 -or [IO.File]::ReadAllText($backup[0].FullName) -ne 'custom desktop launcher') { throw 'Original desktop launcher missing' }
 '''
         with tempfile.TemporaryDirectory() as tmp:

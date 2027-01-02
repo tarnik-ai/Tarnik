@@ -1,9 +1,16 @@
 # Tarnik Changelog / 更新记录
 
-## Unreleased / 尚未发布
+## Tarnik Community 0.7.0 · main · Unreleased / 尚未发布
 
-- The Linux SM86 source helper selects the Rust server and Rust Host for IQ after a successful build. CUDA workers linked with the Linux Rust Host now use Rust for the stdin request loop, delta prompt state and hybrid suffix index. Rust also owns IQ text snapshots and growing host KV mappings. CUDA kernels and the native build remain available. Use `qwen4 serve --python` with the original engine to roll back.
-- Linux SM86 源码脚本构建成功后，IQ 默认使用 Rust 服务端与 Rust Host。链接 Linux Rust Host 的 CUDA 推理进程由 Rust 处理标准输入请求循环、增量提示和混合解码后缀索引。IQ 的文本快照及按需增长的 KV 主存映射也由 Rust 管理。保留 CUDA 内核和原生构建，配合原生引擎使用 `qwen4 serve --python` 可回退。
+- Use `tarnik` for launch previews, serving, background processes and client setup. Run `python3 tools/scaffold.py --install-shim` in the project environment to install both `tarnik` and the `qwen4` alias. Existing engine names, `QWEN4_*` settings and model directories still work.
+- 统一使用 `tarnik` 预览配置、启动服务、管理后台进程和连接客户端。在项目环境运行 `python3 tools/scaffold.py --install-shim`，同时安装 `tarnik` 和兼容别名 `qwen4`。原有引擎文件名、`QWEN4_*` 设置和模型目录继续有效。
+
+- The Linux SM86 source helper selects the Rust server and Rust Host for IQ after a successful build. CUDA workers linked with the Linux Rust Host now use Rust for the stdin request loop, delta prompt state and hybrid suffix index. Rust also owns IQ text snapshots and growing host KV mappings. CUDA kernels and the native build remain available. Use `tarnik serve --python` with the original engine to roll back.
+- Linux SM86 源码脚本构建成功后，IQ 默认使用 Rust 服务端与 Rust Host。链接 Linux Rust Host 的 CUDA 推理进程由 Rust 处理标准输入请求循环、增量提示和混合解码后缀索引。IQ 的文本快照及按需增长的 KV 主存映射也由 Rust 管理。保留 CUDA 内核和原生构建，配合原生引擎使用 `tarnik serve --python` 可回退。
+- Rebuild with `bash tools/tarnik-linux-sm86.sh build` when upgrading. The helper stages the CLI, server and worker separately from the running installation and records their SHA-256 hashes. An old version-only marker cannot verify the set.
+- 升级时请运行 `bash tools/tarnik-linux-sm86.sh build`。脚本先在独立目录构建 CLI、服务端和推理进程，再用 SHA-256 校验三者是否配套。旧标记只有版本号，需要重新构建。
+- The launcher manages one background server per user. Stop it before changing ports or backends. Client setup uses the running address and checks Codex TOML before writing. Fixes also cover installer options, Windows GPU selection, and incomplete model downloads. Benchmark and evaluation scripts disable remote model code.
+- 每个用户只管理一个后台服务，切换端口或服务端前请先执行 `tarnik stop`。客户端配置使用实际监听地址，写入前会校验 Codex TOML。修复了安装参数、Windows 选卡、模型完整性校验和断点续传问题。基准和评估脚本禁用远程模型代码。
 
 ## Tarnik Community 0.6.1 · 2027-01-02
 

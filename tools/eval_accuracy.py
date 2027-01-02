@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modification: disable model repository code execution by default.
 """
 Deterministic Accuracy & Quality Gate Harness for qwen4_fast.
 
@@ -46,7 +47,7 @@ def load_tokenizer(path=MODEL_DIR):
         from serve import LightweightQwen4Tokenizer
         return LightweightQwen4Tokenizer(p)
     from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+    return AutoTokenizer.from_pretrained(path, trust_remote_code=False)
 
 
 def get_stop_ids(tok):

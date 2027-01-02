@@ -9,7 +9,7 @@ Tarnik runs inference on your local engine. The Python server and the [Rust serv
 | Mode | Bind Address | Authentication | Intended Use |
 |---|---|---|---|
 | **Default local launcher** | `127.0.0.1:8080` | Keyless access requires a loopback connection, a matching local Host and port, and a direct client or same-origin page. | Local clients and browser UI |
-| **Phone / LAN (`qwen4 --phone` / `--lan`)** | `0.0.0.0:8080` | Remote clients need `Authorization: Bearer <token>` or `x-api-key` for protected routes. | Private Tailscale mesh or trusted home LAN |
+| **Phone / LAN (`tarnik --phone` / `--lan`)** | `0.0.0.0:8080` | Remote clients need `Authorization: Bearer <token>` or `x-api-key` for protected routes. | Private Tailscale mesh or trusted home LAN |
 
 Use a protected endpoint such as `/v1/models` when checking remote access. `/health` can return a minimal liveness response without a key.
 
@@ -21,7 +21,7 @@ Without an API key, both servers reject non-loopback binds and refuse to enable 
 
 With a key, `--host 0.0.0.0` defaults to `--cors '*'` for HTTP(S) origins. Other binds default to browser origins on `localhost`, `127.0.0.1` and `[::1]`. **Every cross-origin API call needs a valid key**, including calls to the loopback interface. Browsers can send an allowed `OPTIONS` preflight without a key. A rejected origin gets no CORS headers. `/health` can still return bare liveness without exposing model details.
 
-Set `QWEN4_API_KEY` in the server environment. Add one of these options to `qwen4 serve`, `qwen4 serve --rust`, `tarnik serve` or `tarnik-server`.
+Set `QWEN4_API_KEY` in the server environment. Add one of these options to `tarnik serve`, `tarnik serve --rust`, `tarnik serve --python` or `tarnik-server`.
 
 - `--cors https://ai.tarnik.au` permits that site alone for cross-origin access.
 - `--cors 'https://app.example,http://localhost:3000'` permits two origins. Include the scheme and any non-default port. Leave out paths and credentials.
@@ -31,18 +31,20 @@ Set `QWEN4_API_KEY` in the server environment. Add one of these options to `qwen
 An explicit list replaces the defaults. The CLI takes precedence over the Rust profile or TOML setting (`cors = "https://ai.tarnik.au"`), then `QWEN4_CORS_ORIGINS`, then the bind default. Keep keys out of TOML. Restart the server to apply changes.
 
 **Operational recommendations**
-- **Prefer Tailscale over raw LAN or port-forwarding.** When Tailscale is installed, `qwen4 --phone` automatically detects your `100.x.y.z` Tailscale IP so traffic stays end-to-end WireGuard-encrypted.
+- **Prefer Tailscale over raw LAN or port-forwarding.** When Tailscale is installed, `tarnik --phone` automatically detects your `100.x.y.z` Tailscale IP so traffic stays end-to-end WireGuard-encrypted.
 - **Do not expose port `8080` directly to the public internet.** Both servers use plain HTTP. For remote clients behind a reverse proxy, [terminate TLS and enforce access control](https://cheatsheetseries.owasp.org/cheatsheets/REST_Security_Cheat_Sheet.html#https) at the proxy. Check its [upstream Host header](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header). The server may treat the proxy as a local client when it connects over loopback.
 - **Optional web search.** Inference runs locally. When you enable Web Search, the chat UI sends a search query through `/v1/search` to DuckDuckGo. The query can include the first 300 characters of your message. Leave search off for private prompts. Downloads, updates and installation can also contact external services.
 
 ---
 
-## 2. Non-Destructive Tool Configuration
+## 2. Tool configuration and backups
 
-`qwen4 connect <tool> [--write] [--check]` and project scaffolding follow strict non-clobbering rules:
-- **Preview before writing:** Running `qwen4 connect <tool>` without `--write` shows the exact config diff/snippet before modifying any file.
-- **Project-scoped where supported:** OpenCode (`opencode.json`), Claude Code (`.claude/settings.local.json`), and Codex (`.codex/config.toml`) are written inside the active project folder so your global cloud subscriptions and default profiles stay untouched.
-- **Backups on shared user files:** When updating shared configs (`~/.codex/config.toml`, `~/.hermes/config.yaml`, `~/.pi/agent/models.json`, `~/.claude.json`), `qwen4_fast` creates timestamped/named backups (e.g., `.bak`) and merges only the `qwen4_fast` provider/profile section — preserving existing keys, gateways, and cloud providers.
+Run `tarnik connect <tool>` to preview the endpoint, target paths and sample settings. The preview is illustrative. Add `--write` to apply settings and `--check` to send test requests. Project setup can also write these files.
+
+- OpenCode updates the project’s `opencode.json`. Claude Code updates `.claude/settings.local.json` and may set the onboarding flag in `~/.claude.json`.
+- Codex updates the `qwen4_fast` provider and profile in `~/.codex/config.toml`. It adds a project profile in `.codex/config.toml` only if no root profile is set. Both configurations are validated before writing. Safe TOML merging needs Python 3.11+ or `tomli`.
+- Pi updates `~/.pi/agent/models.json`. Hermes updates the model settings in `~/.hermes/config.yaml`, which can change the default model.
+- Managed values may change. Before replacing an existing configuration, the launcher saves a sibling `.bak` or numbered backup. Files are replaced individually. Review each changed file and restore its backup if needed.
 
 ---
 
@@ -54,7 +56,7 @@ An explicit list replaces the defaults. The CLI takes precedence over the Rust p
   - `iq3_xxs/` — packed via `tools/pack_gguf_iq.py` from [`alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF`](https://huggingface.co/alesha-pro/Qwen4-35B-A3B-GSQ-RCO-Uncensored-GGUF) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2).
   - `tokenizer-compat/` — derived directly from official [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B).
   - You can also re-pack directly from upstream safetensors or any GGUF quant (`IQ4_XS` through `Q8_0`) offline using `tools/pack_weights.py` / `tools/pack_gguf_iq.py`.
-- **Download Integrity:** `tools/download_weights.py` uses atomic `.part` → final file renames and verifies every downloaded file size against `<track>/.complete.json` before marking a track ready.
+- **Download integrity.** The installer checks size and digest before publishing a downloaded file. Offline discovery checks local files and sizes, including the chat template and all 128 NVFP4 PLE shard headers. Legacy offline caches may lack digests. Benchmark and evaluation loaders disable `trust_remote_code` by default. Use trusted models and templates.
 - **Binary Provenance & SHA-256 Verification:** Prebuilt release archives (`qwen4_fast-linux-x86_64.tar.gz`, `qwen4_fast-windows-x86_64.zip`, `qwen4_fast-macos-arm64.tar.gz`) are built transparently in GitHub Actions (`.github/workflows/build-release.yml`) alongside `SHA256SUMS.txt` and `release-manifest.json`. Both `deploy.sh` and `deploy.ps1` verify SHA-256 checksums against `SHA256SUMS.txt` before extracting binaries and refuse mismatched archives. You can pin a specific release tag via `QWEN4_RELEASE_TAG=v0.3.0`, or compile locally from source with `bash deploy.sh --build-from-source`.
 
 ---

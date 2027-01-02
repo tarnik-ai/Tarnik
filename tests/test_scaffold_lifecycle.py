@@ -44,6 +44,7 @@ class ForegroundTests(unittest.TestCase):
             server.parent.mkdir(parents=True)
             server.touch(mode=0o700)
             (root / "VERSION").write_text("1.0.0")
+            server.with_name("tarnik").touch(mode=0o700)
             stamp = server.with_name(".tarnik-sm86")
             stamp.write_text("0.9.0")
             self.assertFalse(scaffold._sm86_default(root, "auto"))
@@ -51,6 +52,11 @@ class ForegroundTests(unittest.TestCase):
             with self.assertRaisesRegex(scaffold.ConfigError, "qwen4_fast_iq"):
                 scaffold._sm86_default(root, "auto")
             server.with_name("qwen4_fast_iq").touch(mode=0o700)
+            with self.assertRaisesRegex(scaffold.ConfigError, "Mismatched"):
+                scaffold._sm86_default(root, "auto")
+            digest = scaffold.hashlib.sha256(b"").hexdigest()
+            stamp.write_text("1.0.0\n" + "".join(f"{digest}  {name}\n" for name in
+                                                ("tarnik", "tarnik-server", "qwen4_fast_iq")))
             self.assertFalse(scaffold._sm86_default(root, "nvfp4"))
             for flags, program in (([], str(server)), (["--python"], sys.executable)):
                 with patch.object(scaffold, "__file__", str(root / "tools/scaffold.py")), \
@@ -73,8 +79,8 @@ class ForegroundTests(unittest.TestCase):
                 system.execv.side_effect = SystemExit(0)
                 with self.assertRaises(SystemExit):
                     scaffold.main()
-                default = [] if override else ["--engine-dir", str(root)]
-                system.execv.assert_called_once_with(server, [server, *default, *flags, *override])
+                self.assertEqual(system.environ.__setitem__.call_args.args, ("_TARNIK_LAUNCHER_ROOT", str(root)))
+                system.execv.assert_called_once_with(server, [server, "--user-config", *flags, *override])
 
     def test_rust_serve_start_error_explains_build_and_rollback(self):
         with patch.object(sys, "argv", ["qwen4", "serve", "--rust", "--api-key", "private"]), \
@@ -99,7 +105,7 @@ class ForegroundTests(unittest.TestCase):
             spawn.return_value.wait.side_effect = [KeyboardInterrupt, 17]
             with self.assertRaises(SystemExit) as exit:
                 scaffold.main()
-            spawn.assert_called_once_with([server, "--engine-dir", str(root), "--port", "18080"])
+            spawn.assert_called_once_with([server, "--user-config", "--port", "18080"])
             self.assertEqual(exit.exception.code, 17)
 
 
@@ -162,14 +168,74 @@ class LauncherTests(unittest.TestCase):
         home = self.root / "home with spaces"
         self.mock(patch.object(Path, "home", return_value=home))
         self.mock(patch.object(scaffold, "STATE_DIR", home / ".qwen4_fast"))
-        shim = scaffold.install_qwen4_cli_shim(self.root, sys.executable)
+        shim = scaffold.install_cli_shims(self.root, sys.executable)
         quoted = f'cmd /c "{shim}"' if os.name == "nt" else f"'{shim}'"
-        for found, hint in ((None, quoted), (str(self.root / "other"), quoted), (str(shim), "qwen4")):
+        for found, hint in ((None, quoted), (str(self.root / "other"), quoted), (str(shim), "tarnik")):
             with self.subTest(found=found), patch.object(scaffold.shutil, "which", return_value=found), \
                  patch.object(scaffold, "scaffold_project_files", return_value=[]), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 scaffold.launch_harness_session("api", self.root, 8080, self.health, False, "")
                 self.assertIn(f"{hint} stop", output.getvalue())
+
+    def test_noninteractive_opencode_never_installs(self):
+        with patch.object(scaffold, "_can_prompt", return_value=False), \
+             patch.object(scaffold, "_find_bin", return_value=None), \
+             patch.object(scaffold, "ensure_harness_installed") as install:
+            self.assertFalse(scaffold.collect_choices_interactive("opencode")["install_cli"])
+            install.assert_not_called()
+
+    def test_locked_or_live_daemon_cannot_be_replaced(self):
+        with scaffold._daemon_start_lock(), self.assertRaisesRegex(SystemExit, "lock"):
+            self.start()
+        record = json.dumps({"port": 8080, "pid": os.getpid()})
+        self.server.write_text(record)
+        self.probe.return_value = ("free", {})
+        for port in (8080, 8081):
+            with self.assertRaisesRegex(SystemExit, "managed daemon"):
+                self.start(port=port)
+        self.assertEqual(self.server.read_text(), record)
+        self.spawn.assert_not_called()
+
+    def test_corrupt_daemon_record_is_preserved(self):
+        for data in ('{"pid":', '{"pid": "bad"}'):
+            self.server.write_text(data)
+            with self.assertRaises(scaffold.ConfigError):
+                self.start()
+            self.assertEqual(self.server.read_text(), data)
+        self.spawn.assert_not_called()
+
+    def test_saved_key_is_scoped_to_live_daemon_port(self):
+        info = {"port": 8081, "pid": os.getpid()}
+        key = scaffold._ensure_api_token()
+        self.assertEqual(scaffold._recorded_key(info, 8081), key)
+        self.assertFalse(scaffold._recorded_key(info, 8080))
+        with patch.object(scaffold, "_is_pid_alive", return_value=False):
+            self.assertFalse(scaffold._recorded_key(info, 8081))
+
+    def test_daemon_port_bounds_and_exhaustion(self):
+        for port in (-1, 0, 65536):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                self.run_main("--port", str(port))
+        self.probe.assert_not_called()
+        self.probe.return_value = ("other", {})
+        with self.assertRaisesRegex(SystemExit, "No free"):
+            self.start(port=65534)
+        self.assertEqual([c.args[1] for c in self.probe.call_args_list], [65534, 65535])
+        self.spawn.assert_not_called()
+
+    def test_clients_use_the_bound_address(self):
+        for host, addr in (("127.0.0.2", "127.0.0.2"), ("::", "[::1]"), ("::1", "[::1]"),
+                           ("0.0.0.0", "127.0.0.1")):
+            self.server.write_text(json.dumps({"port": 18222, "host": host}))
+            health = dict(self.health, host=host)
+            self.probe.return_value = ("qwen4_fast", health)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), patch.object(scaffold, "scaffold_project_files", return_value=[]) as files:
+                scaffold.launch_harness_session("api", self.root, 18222, health, False, "")
+                scaffold.cmd_connect(self.root, ["codex", "--dir", str(self.root)])
+            self.assertEqual(files.call_args.args[2], f"http://{addr}:18222/v1")
+            self.assertIn(f"Endpoint : http://{addr}:18222/v1", output.getvalue())
+            self.assertEqual(self.probe.call_args.args, (host, 18222))
 
     def test_warm_limits_warn_without_restart(self):
         self.probe.return_value = ("qwen4_fast", self.health)
@@ -212,7 +278,7 @@ class LauncherTests(unittest.TestCase):
         server.touch(mode=0o700)
         self.probe.side_effect = [("free", {}), ("qwen4_fast", {**self.health, "server": "rust"})]
         with patch.object(scaffold, "_rust_server", return_value=server), \
-             patch.object(scaffold, "install_qwen4_cli_shim"), patch.object(scaffold, "launch_harness_session"):
+             patch.object(scaffold, "install_cli_shims"), patch.object(scaffold, "launch_harness_session"):
             self.run_main("api", "--rust", "--host", "localhost", "--models-dir", str(self.models), "--track", "nvfp4")
         self.assertEqual(self.spawn.call_args.args[0], [str(server), "--engine-dir", str(root),
                          "--models-dir", str(self.models), "--track", "nvfp4", "--host", "127.0.0.1",
@@ -226,7 +292,7 @@ class LauncherTests(unittest.TestCase):
         server = self.root / "tarnik-server"
         with patch.object(scaffold, "_sm86_default", return_value=True), \
              patch.object(scaffold, "_rust_server", return_value=server), \
-             patch.object(scaffold, "install_qwen4_cli_shim"), patch.object(scaffold, "launch_harness_session"):
+             patch.object(scaffold, "install_cli_shims"), patch.object(scaffold, "launch_harness_session"):
             self.run_main("api", "--models-dir", str(self.models), "--track", "iq3_xxs")
         cmd = self.spawn.call_args.args[0]
         self.assertEqual(cmd[:3], [str(server), "--engine-dir", str(server.parent)])
@@ -277,6 +343,7 @@ class LauncherTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name != "nt", "Unix process group")
     def test_timeout_cleans_owned_process_and_keeps_previous_record(self):
+        self.mock(patch.object(scaffold, "_is_pid_alive", return_value=False))
         self.server.write_text('{"pid":999}')
         self.probe.return_value = ("free", {})
         self.proc.wait.side_effect = [subprocess.TimeoutExpired("serve", 10), 0]
@@ -288,6 +355,7 @@ class LauncherTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name != "nt", "Unix process group")
     def test_cleanup_failure_records_owned_pid_without_overwriting_previous(self):
+        self.mock(patch.object(scaffold, "_is_pid_alive", return_value=False))
         self.server.write_text('{"pid":999}')
         self.probe.return_value = ("free", {})
         with patch.object(scaffold.time, "monotonic", side_effect=[0, 241]), \
@@ -316,7 +384,7 @@ class LauncherTests(unittest.TestCase):
     def test_failed_acceptance_does_not_persist_choices_or_install_shim(self):
         self.state.write_text('{"track":"iq3_xxs","custom":true}')
         self.probe.return_value = ("qwen4_fast", self.health)
-        with patch.object(scaffold, "install_qwen4_cli_shim") as shim, \
+        with patch.object(scaffold, "install_cli_shims") as shim, \
              self.assertRaisesRegex(SystemExit, "track"):
             self.run_main("--models-dir", str(self.models), "--track", "iq3_xxs", "--phone")
         self.assertEqual(self.state.read_text(), '{"track":"iq3_xxs","custom":true}')
@@ -326,7 +394,7 @@ class LauncherTests(unittest.TestCase):
     def test_main_persists_accepted_active_port_and_track(self):
         self.state.write_text('{"custom":true}')
         with patch.object(scaffold, "start_or_reuse_daemon", return_value=(8081, self.health, True)), \
-             patch.object(scaffold, "install_qwen4_cli_shim"), patch.object(scaffold, "launch_harness_session") as launch:
+             patch.object(scaffold, "install_cli_shims"), patch.object(scaffold, "launch_harness_session") as launch:
             self.run_main("--models-dir", str(self.models), "--max-seq", "8192", "--kv", "fp8")
         state = json.loads(self.state.read_text())
         self.assertEqual((state["max_seq"], state["kv"]), (8192, "fp8"))
@@ -338,7 +406,7 @@ class LauncherTests(unittest.TestCase):
     def test_dry_run_scaffolds_project_without_global_writes(self):
         originals = {"state.json": b'{"keep":true}', ".claude.json": b'{}',
                      ".codex/config.toml": b'# original', ".pi/agent/models.json": b'{}',
-                     ".hermes/config.yaml": b'model: old\n', ".local/bin/qwen4": b'custom'}
+                     ".hermes/config.yaml": b'model: old\n', ".local/bin/qwen4": b'old', ".local/bin/tarnik": b'custom'}
         for name, content in originals.items():
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -374,24 +442,51 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(config.read_text(), "# original")
         self.assertFalse(list(config.parent.glob("*.bak*")))
 
+    def test_windows_launchers_quote_paths_and_forward_options(self):
+        python = r"C:\Program Files\Python\python.exe"
+        project = self.root / "Tarnik source"
+        with patch.object(scaffold, "os", wraps=os) as system:
+            system.name = "nt"
+            scaffold.install_cli_shims(project, python)
+        for name in ("tarnik.cmd", "qwen4.cmd"):
+            data = (self.root / "bin" / name).read_bytes()
+            self.assertIn(f'"{python}" "{project / "tools/scaffold.py"}" %*\r\n'.encode(), data)
+
+    def test_compatibility_alias_uses_the_same_launcher(self):
+        primary = scaffold.install_cli_shims(self.root, sys.executable)
+        legacy = scaffold._shim_path("qwen4")
+        self.assertEqual(primary.stem, "tarnik")
+        self.assertEqual(primary.read_bytes(), legacy.read_bytes())
+        self.assertTrue(os.access(primary, os.X_OK) and os.access(legacy, os.X_OK))
+
+    @unittest.skipIf(os.name == "nt", "Unix symbolic links")
+    def test_symlink_in_either_launcher_blocks_both_writes(self):
+        primary, legacy = scaffold._shim_path(), scaffold._shim_path("qwen4")
+        primary.parent.mkdir(parents=True)
+        legacy.symlink_to(self.root / "unrelated")
+        with self.assertRaisesRegex(scaffold.ConfigError, "symbolic link"):
+            scaffold.install_cli_shims(self.root, sys.executable)
+        self.assertFalse(primary.exists())
+        self.assertTrue(legacy.is_symlink())
+
     def test_existing_shim_is_backed_up_before_replacement(self):
-        shim = self.root / ("bin/qwen4.cmd" if os.name == "nt" else ".local/bin/qwen4")
+        shim = self.root / ("bin/tarnik.cmd" if os.name == "nt" else ".local/bin/tarnik")
         shim.parent.mkdir(parents=True)
         shim.write_bytes(b"custom launcher")
         old_backup = shim.with_name(shim.name + ".bak")
         old_backup.write_bytes(b"previous backup")
-        self.assertEqual(scaffold.install_qwen4_cli_shim(self.root, sys.executable), shim)
+        self.assertEqual(scaffold.install_cli_shims(self.root, sys.executable), shim)
         self.assertEqual(old_backup.read_bytes(), b"previous backup")
         self.assertEqual(shim.with_name(shim.name + ".bak.1").read_bytes(), b"custom launcher")
         self.assertIn(b"scaffold.py", shim.read_bytes())
-        scaffold.install_qwen4_cli_shim(self.root, sys.executable)
+        scaffold.install_cli_shims(self.root, sys.executable)
         self.assertEqual(len(list(shim.parent.glob(shim.name + ".bak*"))), 2)
 
     def test_shim_backup_failure_keeps_existing_file(self):
-        shim = self.root / ("bin/qwen4.cmd" if os.name == "nt" else ".local/bin/qwen4")
+        shim = self.root / ("bin/tarnik.cmd" if os.name == "nt" else ".local/bin/tarnik")
         shim.parent.mkdir(parents=True)
         shim.write_bytes(b"custom launcher")
         with patch.object(scaffold.os, "link", side_effect=PermissionError("mock")), \
              self.assertRaisesRegex(scaffold.ConfigError, "Cannot install CLI shim"):
-            scaffold.install_qwen4_cli_shim(self.root, sys.executable)
+            scaffold.install_cli_shims(self.root, sys.executable)
         self.assertEqual(shim.read_bytes(), b"custom launcher")

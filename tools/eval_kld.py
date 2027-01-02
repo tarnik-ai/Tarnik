@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modification: disable model repository code execution by default.
 """
 Teacher-forced full-vocabulary KL divergence, perplexity and Top-1/Top-5 agreement.
 Modified by Tarnik Community for validated mixed FP16/FP32 Q4LG comparisons.
@@ -119,7 +120,7 @@ CORPUS_SEQS = [
 def cmd_build_corpus(args):
     from transformers import AutoTokenizer
 
-    tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=False)
     im_start_id = tok.convert_tokens_to_ids("<|im_start|>")
     im_end_id = tok.convert_tokens_to_ids("<|im_end|>")
     asst_ids = tok.encode("assistant", add_special_tokens=False)
@@ -206,7 +207,7 @@ def cmd_dump_bf16_ref(args):
         args.model,
         dtype=torch.bfloat16,
         device_map="auto",
-        trust_remote_code=True,
+        trust_remote_code=False,
         use_kernels=False,
     )
     if hasattr(model, "set_experts_implementation"):

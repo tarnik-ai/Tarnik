@@ -212,11 +212,16 @@ impl Launch {
     pub fn preflight(&self) -> Result<(), String> {
         tarnik_hostio::preflight(&self.argv)
             .map_err(|e| format!("model validation failed: {e}"))?;
-        if !self.tokenizer.join("tokenizer.json").is_file() {
-            return Err(format!(
-                "missing tokenizer.json in {} (use --tokenizer)",
-                self.tokenizer.display()
-            ));
+        if self.track != "mistral-nano" {
+            for name in ["tokenizer.json", "chat_template.jinja"] {
+                let path = self.tokenizer.join(name);
+                if !path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    return Err(format!(
+                        "missing or empty {} (use --tokenizer)",
+                        path.display()
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -359,6 +364,28 @@ fn worker_limits(argv: &[String], custom: bool) -> Result<(usize, usize), &'stat
     Ok((seq, slots))
 }
 
+fn paired_sm86(bin: &Path) -> io::Result<bool> {
+    use sha2::{Digest, Sha256};
+    let stamp = match std::fs::read_to_string(bin.join(".tarnik-sm86")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        other => other?,
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    if stamp.lines().next() != Some(version) {
+        return Ok(false);
+    }
+    let mut expected = format!("{version}\n");
+    for name in ["tarnik", "tarnik-server", "qwen4_fast_iq"] {
+        let mut digest = Sha256::new();
+        io::copy(&mut std::fs::File::open(bin.join(name))?, &mut digest)?;
+        expected.push_str(&format!("{:x}  {name}\n", digest.finalize()));
+    }
+    if stamp != expected {
+        return Err(io::Error::other("mismatched SM86 executables"));
+    }
+    Ok(true)
+}
+
 impl Args {
     pub fn parse_with_config() -> Self {
         Self::try_parse_with_config_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
@@ -389,14 +416,28 @@ impl Args {
                 args = Self::from_arg_matches(&matches)?;
             }
         }
+        if matches.value_source("port") == Some(clap::parser::ValueSource::DefaultValue)
+            && let Ok(port) = std::env::var("_TARNIK_DEFAULT_PORT")
+        {
+            args.port = port.parse().map_err(|_| {
+                clap::Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    "invalid QWEN4_PORT",
+                )
+            })?;
+        }
         if cfg!(target_os = "linux")
             && matches.value_source("engine_dir") != Some(clap::parser::ValueSource::CommandLine)
             && args.engine_cmd.is_none()
             && matches!(args.track.as_str(), "auto" | "iq3_xxs" | "ud_iq4_xs")
             && let Ok(server) = std::env::current_exe()
             && let Some(bin) = server.parent()
-            && std::fs::read_to_string(bin.join(".tarnik-sm86"))
-                .is_ok_and(|s| s.trim() == env!("CARGO_PKG_VERSION"))
+            && paired_sm86(bin).map_err(|e| {
+                clap::Error::raw(
+                    clap::error::ErrorKind::ValueValidation,
+                    format!("{e}. Rebuild with bash tools/tarnik-linux-sm86.sh build"),
+                )
+            })?
         {
             args.engine_dir = bin.to_owned();
         }
@@ -479,6 +520,11 @@ impl Args {
                 _ => return Err(format!("unsupported --model format for {track}: {ext}")),
             };
         }
+        let has_tokenizer = |dir: &Path| {
+            self.tokenizer.is_some()
+                || (dir.join("tokenizer-compat/tokenizer.json").is_file()
+                    && dir.join("tokenizer-compat/chat_template.jinja").is_file())
+        };
         let prefer_nvfp4 = gpu.compute == (12, 0) && gpu.mib >= 28000;
         let models = self.models_dir.clone().unwrap_or_else(|| {
             // Prefer companions from the selected model's own standard layout.
@@ -487,7 +533,7 @@ impl Args {
                     Some("iq3_xxs" | "ud_iq4_xs" | "nvfp4") => parent.parent().unwrap_or(parent),
                     _ => parent,
                 };
-                if adjacent.join("tokenizer-compat/tokenizer.json").is_file() {
+                if has_tokenizer(adjacent) {
                     return adjacent.to_owned();
                 }
             }
@@ -507,9 +553,10 @@ impl Args {
                 other => &[other],
             };
             for t in priority {
-                if let Some(dir) = candidates.iter().find(|d| {
-                    d.join(t).exists() && d.join("tokenizer-compat/tokenizer.json").is_file()
-                }) {
+                if let Some(dir) = candidates
+                    .iter()
+                    .find(|d| d.join(t).exists() && has_tokenizer(d))
+                {
                     return dir.clone();
                 }
             }

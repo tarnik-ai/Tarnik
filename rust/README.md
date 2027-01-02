@@ -16,8 +16,25 @@ worker, tokenizer and model switch.
 The CLI and server share the `tarnik-launch` resolver and TOML profiles.
 [Tarnik Studio](https://github.com/tarnik-ai/tarnik-studio) is a separate desktop
 application. This workspace contains no desktop GUI or Slint dependency.
-Build only `tarnik-server` for a headless installation, or add `-p tarnik-cli`
-for `tarnik serve` and `tarnik preview`. Neither requires a desktop runtime.
+The source launcher installs `tarnik` and the `qwen4` compatibility alias. Run
+`python3 tools/scaffold.py --install-shim` with your installation's interpreter.
+Add `~/.local/bin` to PATH on Linux and macOS, or `%USERPROFILE%\.qwen4_fast\bin`
+on Windows. To add `preview`, `profiles`, `import` and `hardware`, build in the
+standard release directory. On Linux SM86 use the [paired build](../tools/tarnik-linux-sm86.sh)
+instead of replacing individual executables.
+
+```sh
+cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-cli -p tarnik-server
+tarnik profiles
+tarnik hardware
+```
+
+The native `rust/target/release/tarnik` runs its adjacent Rust server by default.
+It finds `tools/scaffold.py` relative to the installation for management commands
+and `serve --python`. Set `QWEN4_PYTHON` to specify the interpreter. The installed
+launcher supports Python-only systems and selects Rust automatically for paired
+Linux IQ builds. Rust foreground launches and previews use the same TOML settings.
+Pass `--no-config` to skip the user configuration.
 
 ## Build and preview
 
@@ -63,21 +80,24 @@ server should own the worker and its GPU memory at a time.
 ```
 
 On Linux SM86, run `bash tools/tarnik-linux-sm86.sh build` from the source root.
-The helper checks the binaries before recording the source version in
-`rust/target/release/.tarnik-sm86`. Linux IQ launches through `qwen4 serve`,
-`qwen4 api`, `qwen4 chat`, `qwen4 opencode` and the shell examples then use the
+The helper stages builds in `rust/target/sm86` and checks the CLI, server and IQ
+worker before publishing their version and SHA-256 digests in
+`rust/target/release/.tarnik-sm86`. Rebuild the pair after replacing any of the
+three files or upgrading from a version-only marker. Linux IQ launches through `tarnik serve`,
+`tarnik api`, `tarnik chat`, `tarnik opencode` and the shell examples then use the
 Rust pair. The standalone server uses its adjacent IQ worker by default.
 Explicit `--engine-dir` and TOML settings take precedence. The launcher keeps
 existing Python installations unchanged until this build succeeds.
+For `bash tools/tarnik-linux-sm86.sh preview` and `serve`, CLI flags override TOML. The helper uses `QWEN4_PORT` or 18080 only when neither specifies a port. The default host is `127.0.0.1`.
 
-For a server-only build, place `--rust` first after `qwen4 serve`. A script-only
+For a server-only build, place `--rust` first after `tarnik serve`. A script-only
 installation needs a separately built `rust/target/release/tarnik-server`
 (`.exe` on Windows) under that root. The launcher reports the expected path
 if the executable is missing. This is a foreground command, outside daemon
-management. Use `qwen4 serve --python` for the original Python command.
+management. Use `tarnik serve --python` for the original Python command.
 
 ```sh
-qwen4 serve --rust --models-dir ./models --track iq3_xxs --dry-run --json
+tarnik serve --rust --models-dir ./models --track iq3_xxs --dry-run --json
 ```
 
 Use Ctrl+C to stop. To roll back, start the same native engine through
@@ -90,13 +110,15 @@ To run the Rust server in the background, build the matching executable above
 and use the existing launcher. The API command also sets up the specified project.
 
 ```sh
-qwen4 api --rust --models-dir ./models --track iq3_xxs --port 18080 --project ./my-project
-qwen4 status
-qwen4 stop --port 18080
+tarnik api --rust --models-dir ./models --track iq3_xxs --port 18080 --project ./my-project
+tarnik status
+tarnik stop --port 18080
 ```
 
-`qwen4 chat --rust` and `qwen4 opencode --rust` use the same daemon. The
-launcher writes `~/.qwen4_fast/server.log` and handles opening the browser for
+A user can run one managed daemon at a time. Stop it before switching ports.
+Use ports 1–65535 for background commands. Foreground servers still accept
+port 0 for an OS-assigned port. `tarnik chat --rust` and `tarnik opencode --rust`
+use the same daemon. The launcher writes `~/.qwen4_fast/server.log` and opens the browser for
 `chat`. For a foreground Qwen session, pass `--open` to launch the desktop
 browser after the worker is ready. It uses the bound port, including any
 fallback selected by `--auto-port`. On Linux this requires a graphical

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Tarnik modification: disable model repository code execution by default.
 """
 End-to-end exactness & speed verification harness for qwen4_fast (zero-Python C++/CUDA).
 Checks nospec against dflash2 and, with --all, hybrid on every selected prompt.
@@ -93,7 +94,7 @@ def verify_engine_output(stdout, mode, count):
 def load_tokenizer(path="/root/models/qwen4_nvfp4"):
     try:
         from transformers import AutoTokenizer
-        return AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+        return AutoTokenizer.from_pretrained(path, trust_remote_code=False)
     except Exception:
         from tokenizers import Tokenizer
         t = Tokenizer.from_file(f"{path}/tokenizer.json")

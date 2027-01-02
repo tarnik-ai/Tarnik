@@ -79,6 +79,43 @@ class AuditTests(unittest.TestCase):
             self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=1-")
             self.assertEqual(dest.read_bytes(), b"new")
 
+    def test_chunk_state_survives_worker_changes_and_network_errors(self):
+        data = b"abcdefghijklmn"
+        digest = hashlib.sha256(data).hexdigest()
+        dest = self.root / "weight"
+        part = self.root / f"weight.{digest}.part"
+        saved = part.with_suffix(".part.json")
+        for workers in (1, 3):
+            part.write_bytes(b"abcd" + bytes(4) + b"ijklmn")
+            saved.write_text(json.dumps({"size": 14, "chunk_sz": 4, "done": [0, 2, 3]}))
+            args = ("user/repo", "a" * 40, digest, "weight", 14, dest, Mock(), workers)
+            with patch.object(weights, "_download_range_chunk", side_effect=OSError("offline")):
+                with self.assertRaisesRegex(OSError, "offline"):
+                    weights.download_file_resumable(*args)
+            self.assertTrue(saved.exists() and part.exists())
+            response = io.BytesIO(data[4:8])
+            response.status = 206
+            response.headers = {"Content-Range": "bytes 4-7/14"}
+            with patch.object(weights, "_urlopen", return_value=response) as fetch:
+                weights.download_file_resumable(*args)
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.args[0].get_header("Range"), "bytes=4-7")
+            self.assertEqual(dest.read_bytes(), data)
+            self.assertFalse(saved.exists() or part.exists())
+
+    def test_missing_chat_template_never_marks_a_track_complete(self):
+        sizes = {}
+        for name in weights._track_core_markers("iq3_xxs"):
+            if name.endswith(".jinja"):
+                continue
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(bytes(2048))
+            sizes[name] = 2048
+        (self.root / "iq3_xxs/.complete.json").write_text(json.dumps({"files": sizes}))
+        self.assertEqual(weights.verify_manifest(self.root, "iq3_xxs"), (False, 0))
+        self.assertFalse(weights._has_existing_track_files(self.root, "iq3_xxs"))
+
     def test_offline_digest_failure_cannot_fall_back_to_local_files(self):
         files = weights._track_core_markers("iq3_xxs")
         for name in files:
@@ -124,13 +161,31 @@ class AuditTests(unittest.TestCase):
             self.assertFalse(weights.verify_manifest(self.root, "nvfp4")[0])
             manifest.unlink()
             ple.write_bytes(b"present")
-            weights.main()  # legacy cache, no manifest
-            sizes["nvfp4/ple_fp8/custom.safetensors"] = ple.stat().st_size
-            manifest.write_text(json.dumps({"files": sizes}))
-            weights.main()  # legacy manifest with all listed files
-            sizes["nvfp4/ple_fp8/second.safetensors"] = 7
-            manifest.write_text(json.dumps({"files": sizes}))
-            self.assertFalse(weights._has_existing_track_files(self.root, "nvfp4"))
+            with self.assertRaisesRegex(SystemExit, "offline"):
+                weights.main()
+
+            def write_ple(path, ids):
+                header = {f"model.ngram_embedding.shard_{n}.weight": {
+                    "dtype": "F8_E4M3", "shape": [2, 3], "data_offsets": [6*i, 6*i + 6]
+                } for i, n in enumerate(ids)}
+                raw = json.dumps(header).encode()
+                path.write_bytes(len(raw).to_bytes(8, "little") + raw + bytes(6 * len(ids)))
+                sizes[path.relative_to(self.root).as_posix()] = path.stat().st_size
+
+            with patch.object(weights, "_PLE_SHAPE", [2, 3]):
+                write_ple(ple, range(64))
+                second = ple.with_name("second.safetensors")
+                for bad in (range(64, 127), range(63, 128), range(64, 129)):
+                    write_ple(second, bad)
+                    self.assertFalse(weights._has_existing_track_files(self.root, "nvfp4"))
+                write_ple(second, range(64, 128))
+                weights.main()  # legacy cache, no manifest
+                manifest.write_text(json.dumps({"files": sizes}))
+                weights.main()  # two physical files, 128 logical shards
+                second.write_bytes(second.read_bytes().replace(b"F8_E4M3", b"F8_E5M2"))
+                self.assertFalse(weights.verify_manifest(self.root, "nvfp4")[0])
+                second.unlink()
+                self.assertFalse(weights._has_existing_track_files(self.root, "nvfp4"))
 
     def test_nvfp4_remote_manifest_checks_the_native_ple_directory(self):
         siblings = [{"rfilename": name, "size": 4, "blobId": "a" * 40}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Tarnik modifications: verified Community updates, portable CLI, Rust server selection and Windows process checks.
 """
-Interactive CLI harness launcher, Day-2 daemon manager (`qwen4`), phone QR helper,
+Interactive CLI harness launcher, Day-2 daemon manager (`tarnik`), phone QR helper,
 and project scaffolder for qwen4_fast.
 
 Supports:
@@ -24,6 +24,7 @@ Also supports:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -305,7 +306,10 @@ def resolve_project_dir(raw_name: str, repo_root: Path) -> Path:
 try:
     import tomllib
 except ModuleNotFoundError:  # Python < 3.11
-    tomllib = None
+    try:
+        import tomli as tomllib
+    except ModuleNotFoundError:
+        tomllib = None
 
 
 class ConfigError(ValueError):
@@ -437,6 +441,15 @@ def _merge_hermes_model(path: Path, raw: str, base_url: str) -> str:
     return newline.join(lines) + newline
 
 
+def _parse_toml(text: str) -> Dict[str, Any]:
+    if tomllib is None:
+        raise ConfigError("Safe Codex configuration requires Python 3.11+ or tomli.")
+    try:
+        return tomllib.loads(text)
+    except ValueError as exc:
+        raise ConfigError(f"Cannot safely merge Codex TOML: {exc}") from exc
+
+
 def _upsert_toml_section(text: str, section_hdr: str, body_lines: List[str]) -> str:
     """Replace an existing [section] block or append cleanly without touching other TOML sections."""
     pattern = re.compile(
@@ -455,17 +468,16 @@ def _upsert_toml_section(text: str, section_hdr: str, body_lines: List[str]) -> 
     else:
         sep = "\n\n" if text.strip() else ""
         result = text.rstrip() + sep + "# Managed by qwen4_fast\n" + new_block
-    # Refuse to write a merge that yields invalid TOML (e.g. the section already
-    # exists as an inline table, so appending a [section] header duplicates a
-    # key). The caller aborts before touching the user's file.
-    if tomllib is not None:
-        try:
-            tomllib.loads(result)
-        except Exception as exc:
-            raise ConfigError(
-                f"Cannot safely merge {section_hdr} into the existing TOML "
-                f"(it may already be defined as an inline table): {exc}"
-            ) from exc
+    # Also catch section-like text inside multiline strings.
+    expected = _parse_toml(text)
+    section = expected
+    for key in section_hdr[1:-1].split("."):
+        section = section.setdefault(key, {})
+        if not isinstance(section, dict):
+            raise ConfigError(f"Expected a table for {section_hdr}")
+    section.update(_parse_toml("\n".join(body_lines)))
+    if _parse_toml(result) != expected:
+        raise ConfigError(f"Cannot safely merge {section_hdr} without changing unrelated settings")
     return result
 
 
@@ -573,13 +585,12 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
     elif harness == "codex":
         # Non-clobbering: add [model_providers.qwen4_fast] + [profiles.qwen4_fast] in ~/.codex/config.toml
         # WITHOUT hijacking global root model_provider, and set project-local .codex/config.toml!
-        codex_dir = (project_dir if project_only else Path.home()) / ".codex"
-        codex_dir.mkdir(parents=True, exist_ok=True)
-        cfg_path = codex_dir / "config.toml"
+        proj_cfg = project_dir / ".codex/config.toml"
+        cfg_path = proj_cfg if project_only else Path.home() / ".codex/config.toml"
         txt = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
         txt = _upsert_toml_section(txt, "[model_providers.qwen4_fast]", [
             'name = "qwen4_fast (Local Qwen4-35B-A3B)"',
-            f'base_url = "{base_url}"',
+            f'base_url = {json.dumps(base_url)}',
             'wire_api = "responses"',
             'stream_idle_timeout_ms = 1200000',
         ])
@@ -587,19 +598,16 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
             f'model = "{MODEL_ID}"',
             'model_provider = "qwen4_fast"',
         ])
-        if project_only and not re.search(r'(?m)^[ \t]*profile\s*=', txt):
-            txt = 'profile = "qwen4_fast"\n' + txt
-        _write_config(cfg_path, txt)
-        created.append(str(cfg_path))
-
-        if not project_only:
-            proj_codex = project_dir / ".codex"
-            proj_codex.mkdir(parents=True, exist_ok=True)
-            proj_cfg = proj_codex / "config.toml"
-            proj_txt = proj_cfg.read_text(encoding="utf-8") if proj_cfg.exists() else ""
-            if not re.search(r'(?m)^[ \t]*profile\s*=', proj_txt):
-                _write_config(proj_cfg, 'profile = "qwen4_fast"\n' + proj_txt)
-                created.append(str(proj_cfg))
+        pending = {cfg_path: txt}
+        if proj_cfg.resolve() != cfg_path.resolve() or project_only:
+            project = txt if project_only else (proj_cfg.read_text(encoding="utf-8") if proj_cfg.exists() else "")
+            if "profile" not in _parse_toml(project):
+                pending[proj_cfg] = 'profile = "qwen4_fast"\n' + project
+        for candidate in pending.values():
+            _parse_toml(candidate)
+        for path, candidate in pending.items():
+            _write_config(path, candidate)
+            created.append(str(path))
 
     elif harness == "hermes" and not project_only:
         hermes_dir = Path.home() / ".hermes"
@@ -762,14 +770,28 @@ def ensure_harness_installed(harness: str, auto_install: Optional[bool] = None) 
 # ============================================================================
 # Warm Detached Server Daemon Management (Ctrl+C safe!)
 # ============================================================================
+def _client_host(host: str) -> str:
+    return {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+
+
+def _server_url(host: str, port: int) -> str:
+    host = _client_host(host)
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
+
+
+def _daemon_port(value: str) -> int:
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("daemon port must be between 1 and 65535")
+    return port
+
+
 def probe_qwen4_health(host: str, port: int, timeout: float = 1.5, *, api_key: str = "") -> Tuple[str, Dict[str, Any]]:
     """
     Probe http://<host>:<port>/health.
     Returns ('qwen4_fast', data), ('other', {}), or ('free', {}).
     """
-    check_host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
-    url_host = f"[{check_host}]" if ":" in check_host else check_host
-    url = f"http://{url_host}:{port}/health"
+    url = _server_url(host, port) + "/health"
     try:
         req = urllib.request.Request(url)
         if api_key:
@@ -793,18 +815,18 @@ def probe_qwen4_health(host: str, port: int, timeout: float = 1.5, *, api_key: s
     except Exception:
         # Also verify TCP connect in case another non-HTTP service owns the port
         try:
-            with socket.create_connection((check_host, port), timeout=0.4):
+            with socket.create_connection((_client_host(host), port), timeout=0.4):
                 return "other", {}
         except OSError:
             return "free", {}
 
 
 def find_free_port(host: str, start_port: int) -> int:
-    for p in range(start_port, start_port + 20):
+    for p in range(max(1, start_port), min(65536, start_port + 20)):
         st, _ = probe_qwen4_health(host, p, timeout=0.6)
         if st == "free":
             return p
-    return start_port
+    sys.exit("ERROR: No free daemon port in the search range (maximum 65535).")
 
 
 def _is_pid_alive(pid: int) -> Optional[bool]:
@@ -827,8 +849,10 @@ def _is_pid_alive(pid: int) -> Optional[bool]:
     try:
         os.kill(pid, 0)
         return True
-    except OSError:
+    except ProcessLookupError:
         return False
+    except (OSError, OverflowError):
+        return None
 
 
 def _stop_manual_server(pid: int, port: int, *, rust: bool) -> bool:
@@ -978,9 +1002,7 @@ def _fmt_uptime(sec: float) -> str:
 
 def probe_qwen4_telemetry(host: str, port: int, timeout: float = 1.5, *, api_key: str = "") -> Dict[str, Any]:
     """Fetch live telemetry JSON from http://<host>:<port>/v1/telemetry, or {} if unavailable."""
-    check_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    url_host = f"[{check_host}]" if ":" in check_host else check_host
-    url = f"http://{url_host}:{port}/v1/telemetry"
+    url = _server_url(host, port) + "/v1/telemetry"
     try:
         req = urllib.request.Request(url)
         if api_key:
@@ -1018,10 +1040,10 @@ def show_daemon_status(port_override: Optional[int] = None) -> None:
     info = _load_json(SERVER_FILE)
     port = int(port_override or info.get("port") or 8080)
     host = info.get("host") or "127.0.0.1"
-    key = str(_load_json(STATE_FILE).get("phone_api_key") or "")
+    key = _recorded_key(info, port)
     st, data = probe_qwen4_health(host, port, api_key=key)
     if st != "qwen4_fast":
-        print(f"qwen4_fast server daemon is NOT running (checked {host}:{port}). Start anytime with: {_qwen4_hint()}")
+        print(f"qwen4_fast server daemon is NOT running (checked {host}:{port}). Start anytime with: {_cli_hint()}")
         return
 
     telem = probe_qwen4_telemetry(host, port, api_key=key)
@@ -1041,7 +1063,7 @@ def show_daemon_status(port_override: Optional[int] = None) -> None:
 
     lines = [
         "✓ qwen4_fast daemon is RUNNING",
-        f"  URL      : http://127.0.0.1:{port} (API: /v1, /v1/messages, /v1/responses, /v1/telemetry)",
+        f"  URL      : {_server_url(host, port)} (API: /v1, /v1/messages, /v1/responses, /v1/telemetry)",
         f"  Backend  : {backend}",
     ]
     if data.get("server") == "rust":
@@ -1134,6 +1156,23 @@ def _cleanup_failed_launch(proc: subprocess.Popen, record: Dict[str, Any]) -> No
             print(f"  WARNING: Launched PID {proc.pid} may still be running. Could not record it: {save_error}.", file=sys.stderr)
 
 
+@contextlib.contextmanager
+def _daemon_start_lock():
+    SERVER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with SERVER_FILE.with_suffix(".lock").open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            sys.exit(f"Cannot acquire daemon startup lock: {exc}")
+        yield
+
+
+@_daemon_start_lock()
 def start_or_reuse_daemon(
     serve_script: Path,
     models_dir: str,
@@ -1153,16 +1192,30 @@ def start_or_reuse_daemon(
     and stream live loading progress until /health returns 200.
     Returns (active_port, health_data, started_new).
     """
+    if not 1 <= port <= 65535:
+        sys.exit("ERROR: daemon port must be between 1 and 65535")
+    if host.lower() == "localhost":
+        host = "127.0.0.1"
     models_dir = str(Path(models_dir).expanduser().resolve())
     server = "rust" if rust_server else "python"
+    record = _load_config(SERVER_FILE)
+    pid = record.get("pid")
+    if record and (type(pid) is not int or pid <= 0):
+        raise ConfigError(f"Invalid daemon PID in {SERVER_FILE}. Refusing to overwrite it.")
+    live = pid and _is_pid_alive(pid) is not False
+    if live and record.get("port") != port:
+        sys.exit(f"A managed daemon is already recorded on port {record.get('port')} "
+                 f"(PID {pid}). Check tarnik status and stop it before starting another.")
     st, data = probe_qwen4_health(host, port, api_key=api_key)
+    if live and (st != "qwen4_fast" or data.get("pid") != pid):
+        sys.exit(f"Cannot verify the managed daemon on port {port} (PID {pid}). Keeping its record.")
     if st == "qwen4_fast":
         _check_daemon_identity(data, track, prec_flag, models_dir, host, port, api_key, server=server)
         for name, value in (("max_seq", max_seq), ("kv", kv)):
             if value is not None and value != data.get(name):
                 print(f"Warning: warm server {name}={data.get(name, 'unknown')}, requested {value}. "
                       "Keeping the running server. Stop it explicitly to change settings.", file=sys.stderr)
-        print(f"  ✓ Reusing warm qwen4_fast server on http://127.0.0.1:{port} ({data.get('backend', 'ready')})", flush=True)
+        print(f"  ✓ Reusing warm qwen4_fast server on {_server_url(host, port)} ({data.get('backend', 'ready')})", flush=True)
         return port, data, False
 
     if st == "other":
@@ -1170,9 +1223,6 @@ def start_or_reuse_daemon(
         print(f"  Port {port} is busy (another process) — switching cleanly to port {new_port}.", flush=True)
         port = new_port
 
-    # Rust can resolve localhost to ::1 first. All harness URLs use IPv4 loopback.
-    if rust_server and host.lower() == "localhost":
-        host = "127.0.0.1"
     repo_root = serve_script.parent.parent
     engine_dir = rust_server.parent if rust_server and _sm86_default(repo_root, track) else repo_root
     serve_cmd = ([str(rust_server), "--engine-dir", str(engine_dir)]
@@ -1203,7 +1253,7 @@ def start_or_reuse_daemon(
     else:
         popen_kw["start_new_session"] = True
 
-    print(f"  Starting local Qwen4-35B-A3B engine on http://127.0.0.1:{port} (streaming boot log)...", flush=True)
+    print(f"  Starting local Qwen4-35B-A3B engine on {_server_url(host, port)} (streaming boot log)...", flush=True)
     with open(SERVER_LOG, "w", encoding="utf-8") as log_f:
         try:
             proc = subprocess.Popen(serve_cmd, stdout=log_f, **popen_kw)
@@ -1270,7 +1320,7 @@ def collect_choices_interactive(
     harness = default_harness
     project_raw = default_project
     phone = default_phone
-    install_cli = True
+    install_cli = False
 
     if harness == "auto":
         if not _can_prompt():
@@ -1323,17 +1373,17 @@ def launch_harness_session(
     phone: bool,
     api_key: str,
 ) -> None:
-    base_url = f"http://127.0.0.1:{port}/v1"
-    root_url = f"http://127.0.0.1:{port}"
+    root_url = _server_url(health_data.get("host") or "127.0.0.1", port)
+    base_url = root_url + "/v1"
     ctx_window = int(health_data.get("max_seq") or 65536)
-    cli = _qwen4_hint()
+    cli = _cli_hint()
 
     if harness == "browser":
         print(f"\n=== Tarnik Browser Chat ready at {root_url} ===", flush=True)
         if phone and api_key:
             print_phone_access_info(port, api_key)
         elif os.environ.get("SSH_CONNECTION"):
-            print(f"  SSH tunnel from your laptop: ssh -NL {port}:127.0.0.1:{port} <user>@<host>", flush=True)
+            print(f"  SSH tunnel from your laptop: ssh -NL {port}:{root_url.removeprefix('http://')} <user>@<host>", flush=True)
         can_open = (sys.platform in ("darwin", "win32")) or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
         if can_open:
             import webbrowser
@@ -1399,7 +1449,7 @@ def launch_harness_session(
     except KeyboardInterrupt:
         pass
     print(
-        f"\n  Exited {harness}. Local Qwen4 server is still warm on http://127.0.0.1:{port}!\n"
+        f"\n  Exited {harness}. Local Qwen4 server is still warm on {root_url}!\n"
         f"  Re-enter instantly: `{cli}` (or `cd {project_dir} && {Path(bin_path).name}`)\n"
         f"  Free GPU memory   : `{cli} stop`",
         flush=True,
@@ -1407,7 +1457,7 @@ def launch_harness_session(
 
 
 # ============================================================================
-# Day-2 CLI Commands: `qwen4 connect`, `qwen4 doctor`, `qwen4 update`
+# Day-2 CLI Commands: `tarnik connect`, `tarnik doctor`, `tarnik update`
 # ============================================================================
 def _connect_preview_spec(
     tool: str,
@@ -1415,7 +1465,7 @@ def _connect_preview_spec(
     base_url: str,
     ctx_window: int,
 ) -> Tuple[List[str], str, str, str]:
-    """Return (target_paths, config_preview, launch_cmd, protocol_desc) for `qwen4 connect <tool>`."""
+    """Return (target_paths, config_preview, launch_cmd, protocol_desc) for `tarnik connect <tool>`."""
     root_url = base_url[:-3] if base_url.endswith("/v1") else base_url
     max_out = min(32768, max(4096, ctx_window // 2))
 
@@ -1568,12 +1618,22 @@ def _connect_preview_spec(
     )
 
 
+def _recorded_key(info: Dict[str, Any], port: int) -> str:
+    # Never send the saved key to an override port or a stale listener.
+    pid = info.get("pid")
+    if info.get("port") == port and type(pid) is int and _is_pid_alive(pid):
+        return str(_load_json(STATE_FILE).get("phone_api_key") or "")
+    return ""
+
+
 def _post_json(url: str, payload: Dict[str, Any], headers: Optional[Dict[str, str]] = None, timeout: float = 90.0) -> Tuple[int, Dict[str, Any], float]:
     hdrs = {"Content-Type": "application/json", "Authorization": "Bearer local"}
     if headers:
         hdrs.update(headers)
     raw = json.dumps(payload).encode("utf-8")
+    auth = hdrs.pop("Authorization")
     req = urllib.request.Request(url, data=raw, headers=hdrs, method="POST")
+    req.add_unredirected_header("Authorization", auth)
     t0 = time.perf_counter()
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -1589,15 +1649,15 @@ def _post_json(url: str, payload: Dict[str, Any], headers: Optional[Dict[str, st
         return e.code, (body if isinstance(body, dict) else {"error": str(body)}), dt
 
 
-def _run_connect_check(tool: str, port: int) -> bool:
+def _run_connect_check(tool: str, port: int, host: str, api_key: str = "") -> bool:
     """Verify /health and run 1-prompt + 1-tool-call live smoke checks against the tool's native endpoint."""
-    root_url = f"http://127.0.0.1:{port}"
-    print(f"\n=== qwen4 connect {tool} --check ({root_url}) ===", flush=True)
+    root_url = _server_url(host, port)
+    print(f"\n=== tarnik connect {tool} --check ({root_url}) ===", flush=True)
 
-    st, health = probe_qwen4_health("127.0.0.1", port, timeout=2.0)
+    st, health = probe_qwen4_health(host, port, timeout=2.0, api_key=api_key)
     if st != "qwen4_fast":
         print(f"  [FAIL] /health unreachable at {root_url}/health (status={st})", flush=True)
-        print("         Start the local server first with: qwen4", flush=True)
+        print("         Start the local server first with: tarnik", flush=True)
         return False
     print(
         f"  [PASS] /health          : ok ({health.get('backend', 'ready')}, max_seq={health.get('max_seq', '?')})",
@@ -1688,11 +1748,14 @@ def _run_connect_check(tool: str, port: int) -> bool:
             "messages": [{"role": "user", "content": "Call get_weather for Tokyo."}],
         }
 
+    if api_key and health.get("api_key_valid"):
+        extra_hdrs["Authorization"] = f"Bearer {api_key}"
+
     def _extract_tps(resp_obj: Dict[str, Any], out_toks: int, dt_sec: float) -> float:
         timings = resp_obj.get("timings")
         if isinstance(timings, dict) and timings.get("decode_tokens_per_second"):
             return float(timings["decode_tokens_per_second"])
-        telem = probe_qwen4_telemetry("127.0.0.1", port, timeout=1.0)
+        telem = probe_qwen4_telemetry(host, port, timeout=1.0, api_key=api_key)
         if telem.get("last_decode_tps"):
             return float(telem["last_decode_tps"])
         return (out_toks / max(1e-6, dt_sec)) if out_toks > 0 else 0.0
@@ -1780,23 +1843,23 @@ def _run_connect_check(tool: str, port: int) -> bool:
 
 
 def cmd_connect(repo_root: Path, argv: List[str]) -> None:
-    """Handle `qwen4 connect <tool> [--write] [--check] [--dir <path>] [--port <port>]`."""
+    """Handle `tarnik connect <tool> [--write] [--check] [--dir <path>] [--port <port>]`."""
     ap = argparse.ArgumentParser(
-        prog="qwen4 connect",
-        description="Preview, write, or smoke-check harness configs for local qwen4_fast.",
+        prog="tarnik connect",
+        description="Preview, write, or test client configurations for the local Tarnik server.",
     )
     ap.add_argument("tool", nargs="?", default="", help=f"Target client ({', '.join(CONNECT_TOOLS)})")
     ap.add_argument("--write", action="store_true", help="Safely write/merge config files (non-clobbering, with .bak backup)")
     ap.add_argument("--check", action="store_true", help="Verify /health and run live 1-prompt + 1-tool-call smoke tests")
     ap.add_argument("--dir", dest="target_dir", default=".", help="Project directory for project-local configs (default: .)")
-    ap.add_argument("--port", type=int, default=0, help="Override local server port (default: auto from daemon or 8080)")
+    ap.add_argument("--port", type=_daemon_port, default=0, help="Override local server port (default: auto from daemon or 8080)")
     args = ap.parse_args(argv)
 
     tool = args.tool.strip().lower()
     if not tool or tool not in CONNECT_TOOLS:
         if tool:
             print(f"ERROR: Unsupported client '{tool}'.", file=sys.stderr)
-        print("Usage: qwen4 connect <tool> [--write] [--check] [--dir <path>]\n")
+        print("Usage: tarnik connect <tool> [--write] [--check] [--dir <path>]\n")
         print("Supported clients:")
         proto_map = {
             "opencode": "/v1/chat/completions",
@@ -1813,18 +1876,20 @@ def cmd_connect(repo_root: Path, argv: List[str]) -> None:
             inst = "installed ✓" if (bname and _find_bin(bname)) else ("VS Code ext" if t == "cline" else "not installed")
             print(f"  {t:<12s}  {proto_map[t]:<36s}  [{inst}]")
         print("\nExamples:")
-        print("  qwen4 connect claude                  # Preview .claude/settings.local.json")
-        print("  qwen4 connect opencode --write        # Merge opencode.json in current directory")
-        print("  qwen4 connect codex --write --check   # Configure Codex profile + run live check")
+        print("  tarnik connect claude                  # Preview .claude/settings.local.json")
+        print("  tarnik connect opencode --write        # Merge opencode.json in current directory")
+        print("  tarnik connect codex --write --check   # Configure Codex profile + run live check")
         if tool:
             sys.exit(2)
         return
 
     info = _load_json(SERVER_FILE)
     port = int(args.port or info.get("port") or 8080)
-    st, health = probe_qwen4_health("127.0.0.1", port, timeout=1.0)
+    host = info.get("host") or "127.0.0.1"
+    api_key = _recorded_key(info, port)
+    st, health = probe_qwen4_health(host, port, timeout=1.0, api_key=api_key)
     ctx_window = int((health.get("max_seq") if st == "qwen4_fast" else info.get("max_seq")) or 65536)
-    base_url = f"http://127.0.0.1:{port}/v1"
+    base_url = _server_url(host, port) + "/v1"
     target_dir = Path(os.path.expanduser(args.target_dir)).resolve()
 
     paths, preview, launch_cmd, proto = _connect_preview_spec(tool, target_dir, base_url, ctx_window)
@@ -1840,7 +1905,7 @@ def cmd_connect(repo_root: Path, argv: List[str]) -> None:
         if spec and not _find_bin(spec[0]):
             print(f"  Install  : {spec[2]}", flush=True)
     elif not args.check:
-        print(f"=== qwen4 connect {tool} (preview — no files modified) ===", flush=True)
+        print(f"=== tarnik connect {tool} (preview — no files modified) ===", flush=True)
         print(f"  Endpoint : {base_url} ({proto})", flush=True)
         print(f"  Context  : {ctx_window:,} tokens", flush=True)
         print(f"  Files    : {', '.join(paths)}", flush=True)
@@ -1854,11 +1919,11 @@ def cmd_connect(repo_root: Path, argv: List[str]) -> None:
                 print(f"  Binary   : {found} ✓", flush=True)
             else:
                 print(f"  Install  : {spec[2]}", flush=True)
-        print(f"\n  Apply with : qwen4 connect {tool} --write --dir \"{target_dir}\"", flush=True)
-        print(f"  Verify live: qwen4 connect {tool} --check", flush=True)
+        print(f"\n  Apply with : tarnik connect {tool} --write --dir \"{target_dir}\"", flush=True)
+        print(f"  Verify live: tarnik connect {tool} --check", flush=True)
 
     if args.check:
-        ok = _run_connect_check(tool, port)
+        ok = _run_connect_check(tool, port, host, api_key)
         if not ok:
             sys.exit(1)
 
@@ -1968,9 +2033,9 @@ def _disk_free_gib(path: Path) -> Optional[float]:
 
 
 def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
-    """Handle `qwen4 doctor` — crisp diagnostic table of hardware, binary, weights, harnesses & live server."""
-    ap = argparse.ArgumentParser(prog="qwen4 doctor", description="Run qwen4_fast environment & server diagnostics.")
-    ap.add_argument("--port", type=int, default=0, help="Override local server port to inspect")
+    """Handle `tarnik doctor` — crisp diagnostic table of hardware, binary, weights, harnesses & live server."""
+    ap = argparse.ArgumentParser(prog="tarnik doctor", description="Run Tarnik environment and server diagnostics.")
+    ap.add_argument("--port", type=_daemon_port, default=0, help="Override local server port to inspect")
     ap.add_argument("--models-dir", default=None, help="Override models directory to check")
     args = ap.parse_args(argv)
 
@@ -2053,7 +2118,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     elif resolve_info.get("cached"):
         rows.append(("Weights Cache", f"✓ {w_track} core files present (manifest unverified)"))
     else:
-        rows.append(("Weights Cache", f"! {w_track} not downloaded yet (run `bash deploy.sh` or `qwen4`)"))
+        rows.append(("Weights Cache", f"! {w_track} not downloaded yet (run `bash deploy.sh` or `tarnik`)"))
 
     # 6. Engine Binary + GEN_S + release tag
     if _sm86_default(repo_root, w_track):
@@ -2065,7 +2130,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
                    _installed_tag(repo_root, st_data.get("binary_release_repo", ""), primary_bin.name) or "untracked")
         sz_mb = primary_bin.stat().st_size / (1024 * 1024)
         gen_s = _binary_supports_sampling(primary_bin)
-        samp_lbl = "GEN_S sampling ✓" if gen_s else "legacy greedy only (run `qwen4 update`)"
+        samp_lbl = "GEN_S sampling ✓" if gen_s else "legacy greedy only (run `tarnik update`)"
         rows.append(("Engine Binary", f"{primary_bin} ({sz_mb:.1f} MiB)"))
         rows.append(("Binary Caps", f"{samp_lbl} · release={rel_tag}"))
     else:
@@ -2074,7 +2139,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     # 7. CLI Shim
     shim_p = _shim_path()
     if shim_p.exists():
-        in_path = _qwen4_hint() == "qwen4"
+        in_path = _cli_hint() == "tarnik"
         rows.append(("CLI Shim", f"✓ {shim_p}" + ("" if in_path else " (add parent dir to PATH)")))
     else:
         rows.append(("CLI Shim", f"! not installed (run: python3 tools/scaffold.py --install-shim)"))
@@ -2091,18 +2156,20 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
         f"✓ {', '.join(installed_h)}" if installed_h else "none installed"
     )
     if missing_h:
-        h_str += f"  (available via `qwen4 connect`: {', '.join(missing_h)})"
+        h_str += f"  (available via `tarnik connect`: {', '.join(missing_h)})"
     rows.append(("Harnesses", h_str))
 
     # 9. Live Server /health + /v1/telemetry
-    hst, hdata = probe_qwen4_health("127.0.0.1", port, timeout=1.5)
+    host = srv_info.get("host") or "127.0.0.1"
+    api_key = _recorded_key(srv_info, port)
+    hst, hdata = probe_qwen4_health(host, port, timeout=1.5, api_key=api_key)
     if hst == "qwen4_fast":
-        telem = probe_qwen4_telemetry("127.0.0.1", port, timeout=1.5)
+        telem = probe_qwen4_telemetry(host, port, timeout=1.5, api_key=api_key)
         samp_on = telem.get("sampling_enabled", hdata.get("sampling_enabled"))
         samp_tag = "GEN_S" if samp_on else "greedy"
         rows.append((
             "Server Health",
-            f"✓ RUNNING on http://127.0.0.1:{port} (PID {hdata.get('pid', '?')} · {hdata.get('backend', '?')})",
+            f"✓ RUNNING on {_server_url(host, port)} (PID {hdata.get('pid', '?')} · {hdata.get('backend', '?')})",
         ))
         if telem:
             v_str = _format_vram_line(telem)
@@ -2121,7 +2188,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
                 t_parts.append(v_str)
             rows.append(("Telemetry", " · ".join(t_parts)))
     else:
-        rows.append(("Server Health", f"· not running on port {port} (start anytime with: {_qwen4_hint()})"))
+        rows.append(("Server Health", f"· not running on port {port} (start anytime with: {_cli_hint()})"))
 
     print("=== Tarnik Doctor ===", flush=True)
     for k, v in rows:
@@ -2228,17 +2295,17 @@ def _safe_extract_archive(archive_path: Path, dest_dir: Path) -> List[Path]:
 
 
 def cmd_update(repo_root: Path, argv: List[str]) -> None:
-    """Handle `qwen4 update [--check] [--force]` — check/download/verify/atomically swap release binaries."""
-    ap = argparse.ArgumentParser(prog="qwen4 update", description="Install the latest stable Tarnik binaries or an exact QWEN4_RELEASE_TAG.")
+    """Handle `tarnik update [--check] [--force]` — check/download/verify/atomically swap release binaries."""
+    ap = argparse.ArgumentParser(prog="tarnik update", description="Install the latest stable Tarnik binaries or an exact QWEN4_RELEASE_TAG.")
     ap.add_argument("--check", action="store_true", help="Only check current vs latest GitHub Release version and exit")
     ap.add_argument("--force", action="store_true", help="Re-download and install even if recorded release tag matches")
     args = ap.parse_args(argv)
 
-    # The per-user shim is bound to one checkout, even after changing directory.
+    # The installed command remains bound to one source directory.
     install_dir = os.environ.get("QWEN4_DIR")
     if install_dir and Path(os.path.expanduser(install_dir)).resolve() != repo_root.resolve():
         print(f"ERROR: This launcher updates {repo_root}, but QWEN4_DIR selects {install_dir}. "
-              "Run tools/scaffold.py update in the intended checkout with its Python interpreter.", file=sys.stderr)
+              "Run tools/scaffold.py update in the intended source directory with its Python interpreter.", file=sys.stderr)
         sys.exit(1)
 
     asset_name = _platform_release_asset_name()
@@ -2406,8 +2473,11 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
             shutil.copy2(dest, tmp_dir / prev.name)
 
         if stop_server:
-            srv_port = int(_load_json(SERVER_FILE).get("port") or 8080)
-            was_running = probe_qwen4_health("127.0.0.1", srv_port, timeout=1.0)[0] == "qwen4_fast"
+            srv_info = _load_json(SERVER_FILE)
+            srv_port = int(srv_info.get("port") or 8080)
+            was_running = probe_qwen4_health(
+                srv_info.get("host") or "127.0.0.1", srv_port, timeout=1.0,
+                api_key=_recorded_key(srv_info, srv_port))[0] == "qwen4_fast"
         if was_running:
             print("  Active qwen4_fast daemon detected — stopping cleanly before binary swap...", flush=True)
             if not stop_daemon():
@@ -2429,7 +2499,7 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
         if failures:
             print(f"ERROR: Rollback incomplete. Recovery files in {recovery}: {failures}", file=sys.stderr)
         elif was_running:
-            print(f"  Daemon was stopped. Restart with: {_qwen4_hint()}", file=sys.stderr)
+            print(f"  Daemon was stopped. Restart with: {_cli_hint()}", file=sys.stderr)
         raise ConfigError(f"Update failed: {exc}") from exc
     finally:
         if not failures:
@@ -2442,7 +2512,7 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
             cap = " (GEN_S sampling ✓)" if _binary_supports_sampling(p) else " (greedy)"
         print(f"    - {p}{cap}", flush=True)
     if backed_up:
-        cli = _qwen4_hint()
+        cli = _cli_hint()
         print("  For a tracked rollback, select the previous checkout and QWEN4_RELEASE_TAG, "
               "then run tools/scaffold.py update --force with its Python interpreter.", flush=True)
         print(f"  Emergency offline restore after {cli} stop (use --force on the next update):", flush=True)
@@ -2452,45 +2522,43 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
             else:
                 print(f'    mv -f "{prev_bak}" "{dest}"', flush=True)
     if was_running:
-        print(f"  Daemon was stopped for the update. Restart anytime with: {_qwen4_hint()}", flush=True)
+        print(f"  Daemon was stopped for the update. Restart anytime with: {_cli_hint()}", flush=True)
 
 
-def _shim_path() -> Path:
-    return STATE_DIR / "bin" / "qwen4.cmd" if os.name == "nt" else Path.home() / ".local" / "bin" / "qwen4"
+def _shim_path(name: str = "tarnik") -> Path:
+    if os.name == "nt":
+        return STATE_DIR / "bin" / f"{name}.cmd"
+    return Path.home() / ".local/bin" / name
 
 
-def _qwen4_hint() -> str:
+def _cli_hint() -> str:
     shim = _shim_path()
-    found = shutil.which("qwen4", path=USER_PATH)
+    found = shutil.which("tarnik", path=USER_PATH)
     if found and Path(found) == shim:
-        return "qwen4"
+        return "tarnik"
     cmd = [str(shim)] if shim.is_file() else [sys.executable, str(Path(__file__).resolve())]
     return subprocess.list2cmdline(["cmd", "/c", *cmd]) if os.name == "nt" else shlex.join(cmd)
 
 
-def install_qwen4_cli_shim(repo_root: Path, py_bin: str) -> Path:
-    """Install a lightweight Day-2 `qwen4` command, backing up changed launchers."""
-    shim = _shim_path()
+def install_cli_shims(repo_root: Path, py_bin: str) -> Path:
+    """Install tarnik and the legacy qwen4 entry point with identical arguments."""
+    script = repo_root / "tools/scaffold.py"
     if os.name == "nt":
-        text = (
-            "@echo off\r\n"
-            f'"{py_bin}" "{repo_root / "tools" / "scaffold.py"}" %*\r\n'
-        )
+        text = f'@echo off\r\n"{py_bin}" "{script}" %*\r\n'
     else:
-        text = (
-            "#!/usr/bin/env bash\n"
-            "# qwen4 Day-2 CLI: connect | doctor | update | status | stop | opencode | chat | --phone\n"
-            f'exec "{py_bin}" "{repo_root / "tools" / "scaffold.py"}" "$@"\n'
-        )
-    if shim.is_symlink():
-        raise ConfigError(f"Refusing to replace symbolic link {shim}.")
+        text = f'#!/usr/bin/env bash\nexec {shlex.join([py_bin, str(script)])} "$@"\n'
+    paths = (_shim_path(), _shim_path("qwen4"))
+    for shim in paths:
+        if shim.is_symlink():
+            raise ConfigError(f"Refusing to replace symbolic link {shim}.")
     try:
-        _write_config(shim, text)
-        if os.name != "nt":
-            shim.chmod(0o755)
+        for shim in paths:
+            _write_config(shim, text)
+            if os.name != "nt":
+                shim.chmod(0o755)
     except OSError as exc:
         raise ConfigError(f"Cannot install CLI shim {shim}: {exc}") from exc
-    return shim
+    return paths[0]
 
 
 def _rust_server(repo_root: Path) -> Path:
@@ -2505,11 +2573,17 @@ def _sm86_default(repo_root: Path, track: str) -> bool:
     stamp = server.with_name(".tarnik-sm86")
     if not stamp.is_file() or not (repo_root / "VERSION").is_file():
         return False
-    if not stamp.stat().st_size or stamp.read_bytes() != (repo_root / "VERSION").read_bytes():
+    version = (repo_root / "VERSION").read_text().strip()
+    actual = stamp.read_text()
+    if not version or actual.partition("\n")[0] != version:
         return False
-    for program in (server, server.with_name("qwen4_fast_iq")):
+    expected = version + "\n"
+    for program in (server.with_name("tarnik"), server, server.with_name("qwen4_fast_iq")):
         if not program.is_file() or not os.access(program, os.X_OK):
             raise ConfigError(f"Missing {program}. Rebuild with bash tools/tarnik-linux-sm86.sh build or use --python.")
+        expected += f"{_sha256_file(program)}  {program.name}\n"
+    if actual != expected:
+        raise ConfigError("Mismatched SM86 build. Rebuild with bash tools/tarnik-linux-sm86.sh build or use --python.")
     return True
 
 
@@ -2532,22 +2606,27 @@ def _serve_track(argv: List[str]) -> str:
 
 
 def _serve_rust(repo_root: Path, argv: List[str]) -> None:
-    server = _rust_server(repo_root)
-    # A CLI default would override engine_dir in TOML. Keep the launcher's
-    # project root as the fallback even when invoked from another directory.
-    options = {arg.partition("=")[0] for arg in argv}
-    if "--engine-dir" not in options:
-        if options.intersection(("--config", "--profile", "--user-config")):
-            os.environ["_TARNIK_LAUNCHER_ROOT"] = str(repo_root)
-        elif not _sm86_default(repo_root, _serve_track(argv)):
-            argv = ["--engine-dir", str(repo_root), *argv]
-    cmd = [str(server), *argv]
+    # Use the same TOML defaults as native tarnik. A CLI --engine-dir would
+    # override the user's profile, so pass the installation only as a fallback.
+    os.environ["_TARNIK_LAUNCHER_ROOT"] = str(repo_root)
+    if "--user-config" not in argv:
+        argv = ["--user-config", *argv]
+    _exec_rust(_rust_server(repo_root), argv)
+
+
+def _exec_rust(program: Path, argv: List[str]) -> None:
+    cmd = [str(program), *argv]
     try:
         if os.name == "posix":
             return os.execv(cmd[0], cmd)
         child = subprocess.Popen(cmd)
     except OSError as exc:
-        raise _rust_start_error(server, exc.strerror or str(exc)) from exc
+        if program.stem == "tarnik":
+            raise ConfigError(
+                f"Cannot start {program} ({exc.strerror or exc}). Build the Rust CLI with:\n"
+                "  cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-cli -p tarnik-server"
+            ) from exc
+        raise _rust_start_error(program, exc.strerror or str(exc)) from exc
     # Windows delivers Ctrl+C to both processes sharing the console. Let Rust drain the worker.
     try:
         sys.exit(child.wait())
@@ -2561,13 +2640,17 @@ def main() -> None:
             stream.reconfigure(errors="backslashreplace")
     repo_root = Path(__file__).resolve().parent.parent
 
-    # Support friendly Day-2 subcommands:
-    # `qwen4 connect ...`, `qwen4 doctor`, `qwen4 update`, `qwen4 status`,
-    # `qwen4 stop`, `qwen4 opencode`, `qwen4 chat`, `qwen4 --phone`, etc.
     argv = list(sys.argv[1:])
+    if argv in (["--version"], ["-V"]):
+        version = repo_root / "VERSION"
+        print("tarnik " + (version.read_text().strip() if version.is_file() else "unversioned"))
+        return
     if argv and not argv[0].startswith("-"):
         sub = argv[0].lower()
         rest = argv[1:]
+        if sub in ("preview", "profiles", "import", "hardware"):
+            cli = _rust_server(repo_root).with_name("tarnik.exe" if os.name == "nt" else "tarnik")
+            return _exec_rust(cli, [sub, *rest])
         if sub == "serve":
             if rest[:1] == ["--rust"]:
                 return _serve_rust(repo_root, rest[1:])
@@ -2578,7 +2661,7 @@ def main() -> None:
                 return _serve_rust(repo_root, rest)
             script = str(repo_root / "tools" / "serve.py")
             if os.name == "posix":
-                # Keep the PID and the exact script identity checked by "qwen4 stop".
+                # Keep the PID and the exact script identity checked by "tarnik stop".
                 os.execv(sys.executable, [sys.executable, script, *rest])
             import runpy
             previous = sys.argv
@@ -2591,8 +2674,8 @@ def main() -> None:
         if sub == "stop":
             argv = ["--stop", *rest]
         if sub == "status":
-            sp = argparse.ArgumentParser(prog="qwen4 status", description="Show warm server daemon status & live telemetry.")
-            sp.add_argument("--port", type=int, default=0, help="Override local server port")
+            sp = argparse.ArgumentParser(prog="tarnik status", description="Show warm server daemon status & live telemetry.")
+            sp.add_argument("--port", type=_daemon_port, default=0, help="Override local server port")
             sargs = sp.parse_args(rest)
             show_daemon_status(port_override=sargs.port or None)
             return
@@ -2613,25 +2696,30 @@ def main() -> None:
             argv = ["--harness", sub] + rest
 
     ap = argparse.ArgumentParser(
-        prog="qwen4",
-        description="qwen4_fast Day-2 CLI, interactive harness launcher & project scaffolder",
+        prog="tarnik",
+        description="Tarnik Community launcher and server manager",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
-            "Day-2 subcommands:\n"
-            "  qwen4                         Launch interactive picker (OpenCode / Browser Chat / API)\n"
-            "  qwen4 opencode                Start/reuse daemon and launch OpenCode\n"
-            "  qwen4 chat                    Start/reuse daemon and open Browser Chat UI\n"
-            "  qwen4 api [--rust|--python]   Start/reuse a daemon in the background\n"
-            "  qwen4 serve [options]         Run in the foreground (qwen4 serve --help)\n"
-            "  qwen4 serve --rust [options]  Require the local Rust server\n"
-            "  qwen4 serve --python [opts]   Use the Python reference and original engine\n"
-            "  qwen4 --phone                 Expose over Tailscale/LAN with Bearer token + QR code\n"
-            "  qwen4 connect <tool> [opts]   Preview/write/smoke-check client configs\n"
-            "                                (opencode, claude, codex, pi, hermes, openclaude, cline)\n"
-            "  qwen4 doctor                  Inspect hardware, binary GEN_S caps, weights & server\n"
-            "  qwen4 update [--check]        Check for or install latest prebuilt release binary\n"
-            "  qwen4 status                  Show live server status, VRAM & decode tok/s telemetry\n"
-            "  qwen4 stop [--port PORT]      Stop the daemon or a verified manual Linux server\n"
+            "Commands:\n"
+            "  tarnik                          Pick a client or start the API server\n"
+            "  tarnik opencode                 Start/reuse a daemon and launch OpenCode\n"
+            "  tarnik chat                     Start/reuse a daemon and open Browser Chat\n"
+            "  tarnik api [--rust|--python]    Start/reuse a background server\n"
+            "  tarnik serve [options]          Run in the foreground (tarnik serve --help)\n"
+            "  tarnik serve --rust [options]   Require the local Rust server\n"
+            "  tarnik serve --python [opts]    Use Python and the original engine\n"
+            "  tarnik --phone                  Enable LAN access with a Bearer token and QR code\n"
+            "  tarnik connect <tool> [opts]    Preview, write or check client configs\n"
+            "                                  (opencode, claude, codex, pi, hermes, openclaude, cline)\n"
+            "  tarnik doctor                   Inspect hardware, weights and server health\n"
+            "  tarnik update [--check]         Check for or install a prebuilt engine\n"
+            "  tarnik status                   Show live server status and telemetry\n"
+            "  tarnik stop [--port PORT]       Stop the daemon or a verified manual Linux server\n"
+            "With the Rust CLI installed:\n"
+            "  tarnik preview [options]        Resolve a launch without starting a worker\n"
+            "  tarnik profiles                 List profiles\n"
+            "  tarnik import SCRIPT            Convert a legacy launch command to TOML\n"
+            "  tarnik hardware                 Probe the selected device\n"
         ),
     )
     ap.add_argument("--models-dir", default=None, help="Path to models directory (auto-detects ~/.qwen4_fast/models or ./models)")
@@ -2639,7 +2727,7 @@ def main() -> None:
     ap.add_argument("--fp6", action="store_true")
     ap.add_argument("--fp4", action="store_true")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int)
+    ap.add_argument("--port", type=_daemon_port)
     ap.add_argument("--harness", choices=sorted(ALL_HARNESSES), default="auto")
     kv_modes = ("bf16", "fp8", "int8", "int4", "k8v4")
     ap.add_argument("--max-seq", type=int)
@@ -2651,7 +2739,7 @@ def main() -> None:
     ap.add_argument("--phone", "--lan", dest="phone", action="store_true", help="Expose on Tailscale/LAN with Bearer token + QR code")
     ap.add_argument("--collect-choices", default="", help="Collect interactive choices up front and write JSON to this path")
     ap.add_argument("--apply-choices", default="", help="Load choices from JSON written by --collect-choices")
-    ap.add_argument("--install-shim", action="store_true", help="Install Day-2 `qwen4` CLI shim and exit")
+    ap.add_argument("--install-shim", action="store_true", help="Install tarnik and its qwen4 compatibility alias")
     ap.add_argument("--status", action="store_true", help="Show warm server daemon status")
     ap.add_argument("--stop", action="store_true", help="Stop the daemon or a verified manual Linux server")
     ap.add_argument("--dry-run", action="store_true", help="Scaffold files without booting the GPU server")
@@ -2675,9 +2763,10 @@ def main() -> None:
         show_daemon_status(port_override=args.port)
         return
     if args.install_shim:
-        p = install_qwen4_cli_shim(repo_root, sys.executable)
-        if p:
-            print(f"  ✓ Installed Day-2 command: {p}", flush=True)
+        shim = install_cli_shims(repo_root, sys.executable)
+        print(f"  ✓ Installed {shim} (compatibility alias: qwen4)", flush=True)
+        if _cli_hint() != "tarnik":
+            print(f"  Put {shim.parent} first on PATH to use this installation.", flush=True)
         return
 
     if args.collect_choices:
@@ -2692,7 +2781,10 @@ def main() -> None:
 
     prev = _load_json(STATE_FILE)
     if args.port is None:
-        args.port = int(prev.get("port") or 8080)
+        try:
+            args.port = _daemon_port(str(prev.get("port", 8080)))
+        except (ValueError, argparse.ArgumentTypeError):
+            ap.error("Invalid saved port. Specify --port between 1 and 65535.")
     if args.apply_choices and Path(args.apply_choices).exists():
         choices = _load_json(Path(args.apply_choices))
         harness = choices.get("harness", args.harness)
@@ -2720,7 +2812,7 @@ def main() -> None:
     project_dir = resolve_project_dir(project_raw, repo_root)
     if args.dry_run:
         ctx_win = max_seq or (262144 if track == "nvfp4" else (16384 if track == "metal" else 65536))
-        base_url = f"http://127.0.0.1:{args.port}/v1"
+        base_url = _server_url("0.0.0.0" if phone else args.host, args.port) + "/v1"
         created = scaffold_project_files(project_dir, harness, base_url, ctx_win, project_only=True)
         print(f"[dry-run] harness={harness} project={project_dir} ctx={ctx_win} created={created}")
         return
@@ -2770,7 +2862,9 @@ def main() -> None:
     if api_key:
         st["phone_api_key"] = api_key
     _save_json(STATE_FILE, st)
-    install_qwen4_cli_shim(repo_root, sys.executable)
+    # A normal launch must not replace a different installation on PATH.
+    if not any(os.path.lexists(_shim_path(name)) for name in ("tarnik", "qwen4")):
+        install_cli_shims(repo_root, sys.executable)
     launch_harness_session(
         harness=harness,
         project_dir=project_dir,
