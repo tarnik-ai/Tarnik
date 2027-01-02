@@ -22,7 +22,7 @@ pub fn context_size(value: &str) -> Result<u32, String> {
         .ok_or_else(|| "expected 17..2147483647 tokens, optionally with a k suffix".into())
 }
 
-#[derive(Parser)]
+#[derive(Parser, serde::Serialize)]
 #[command(
     name = "tarnik-server",
     version,
@@ -50,6 +50,7 @@ pub struct Args {
         hide_env_values = true,
         default_value = ""
     )]
+    #[serde(skip)]
     pub api_key: String,
     /// Cross-origin API access requires a key. Use '*' (default on 0.0.0.0), 'none' or comma-separated HTTP(S) origins.
     #[arg(long, env = "QWEN4_CORS_ORIGINS", hide_env_values = true)]
@@ -204,7 +205,7 @@ pub struct Launch {
 /// Existing installations stay in place until Studio migrates their data.
 pub fn data_dir(home: &Path) -> PathBuf {
     let legacy = home.join(".qwen4_fast");
-    if legacy.exists() || legacy.is_symlink() {
+    if (legacy.exists() || legacy.is_symlink()) && !home.join(".tarnik/migrated-v1").is_file() {
         legacy
     } else {
         home.join(".tarnik")
@@ -417,6 +418,10 @@ fn paired_sm86(bin: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
+fn setting(name: &str) -> Result<String, std::env::VarError> {
+    std::env::var(format!("TARNIK_{name}")).or_else(|_| std::env::var(format!("QWEN4_{name}")))
+}
+
 impl Args {
     pub fn parse_with_config() -> Self {
         Self::try_parse_with_config_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
@@ -447,8 +452,26 @@ impl Args {
                 args = Self::from_arg_matches(&matches)?;
             }
         }
-        if matches.value_source("port") == Some(clap::parser::ValueSource::DefaultValue)
-            && let Ok(port) = std::env::var("_TARNIK_DEFAULT_PORT")
+        // Tarnik: resolve public aliases only after the profile and explicit flags.
+        let fallback =
+            |name: &str| matches.value_source(name) != Some(clap::parser::ValueSource::CommandLine);
+        if fallback("host")
+            && let Ok(host) = setting("HOST")
+        {
+            args.host = host;
+        }
+        if fallback("api_key")
+            && let Ok(key) = setting("API_KEY")
+        {
+            args.api_key = key;
+        }
+        if fallback("cors")
+            && let Ok(cors) = setting("CORS_ORIGINS")
+        {
+            args.cors = Some(cors);
+        }
+        if fallback("port")
+            && let Ok(port) = setting("PORT").or_else(|_| std::env::var("_TARNIK_DEFAULT_PORT"))
         {
             args.port = port.parse().map_err(|_| {
                 clap::Error::raw(
@@ -458,7 +481,8 @@ impl Args {
             })?;
         }
         if args.models_dir.is_none() {
-            args.models_dir = std::env::var_os("QWEN4_MODELS_DIR")
+            args.models_dir = std::env::var_os("TARNIK_MODELS_DIR")
+                .or_else(|| std::env::var_os("QWEN4_MODELS_DIR"))
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from);
         }
@@ -615,7 +639,7 @@ impl Args {
                 tokenizer.display()
             ));
         }
-        let reserve = match (self.vram_reserve_mb, std::env::var("QWEN4_VRAM_RESERVE_MB")) {
+        let reserve = match (self.vram_reserve_mb, setting("VRAM_RESERVE_MB")) {
             (None, Ok(s)) if !self.mistral_nano && !s.trim().is_empty() => Some(
                 s.trim()
                     .parse::<u32>()

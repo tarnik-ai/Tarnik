@@ -543,6 +543,7 @@ fn open_chat(mut address: SocketAddr) {
             return;
         };
         if std::process::Command::new(opener)
+            .env_remove("TARNIK_API_KEY")
             .env_remove("QWEN4_API_KEY")
             .arg(&url)
             .stdin(Stdio::null())
@@ -649,6 +650,11 @@ async fn serve(args: Args) -> Result<(), String> {
         Text::Qwen(Box::new((tokenizer, tokens)))
     };
     let cmd = std::mem::take(&mut launch.argv);
+    // Capture the resolved settings before `args`/`launch` move into `Server`.
+    let mut config = serde_json::to_value(&args).unwrap_or_else(|_| json!({}));
+    config["api_key_set"] = json!(!args.api_key.trim().is_empty());
+    config["cors"] = json!(args.cors);
+    config["launch_argv"] = json!(cmd);
     let mut stop = Box::pin(shutdown(args.shutdown_on_stdin_close));
     let worker =
         match Worker::spawn_until(cmd, launch.device.clone(), args.mistral_nano, &mut stop).await {
@@ -686,6 +692,19 @@ async fn serve(args: Args) -> Result<(), String> {
         "[serve] Tarnik AI Inference Engine listening on http://{address} ({})",
         app.version()
     ));
+    // One resolved setting per line, ending in a trailing backslash, so the
+    // block diffs and pastes cleanly. Secrets stay out via serde(skip).
+    match serde_json::to_string_pretty(&config) {
+        Ok(pretty) => {
+            let lines: Vec<_> = pretty.lines().collect();
+            let last = lines.len().saturating_sub(1);
+            for (i, setting) in lines.iter().enumerate() {
+                let tail = if i == last { "" } else { " \\" };
+                diagnostics::line(format_args!("[config] {setting}{tail}"));
+            }
+        }
+        Err(_) => diagnostics::line(format_args!("[config] {{}}")),
+    }
     let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
