@@ -186,7 +186,7 @@ async fn dispatch(app: Arc<Server>, peer: SocketAddr, req: Request, origin: &Ori
             "/favicon.ico" => return StatusCode::NO_CONTENT.into_response(),
             "/manifest.webmanifest" => {
                 return Json(
-                    json!({"name":"Tarnik Local Chat","short_name":"Tarnik","start_url":"/",
+                    json!({"name":"Tarnik AI Inference Engine Local Chat","short_name":"Tarnik","start_url":"/",
                 "display":"standalone","background_color":"#0a0a0b","theme_color":"#0a0a0b"}),
                 )
                 .into_response();
@@ -683,7 +683,7 @@ async fn serve(args: Args) -> Result<(), String> {
         std::thread::spawn(move || open_chat(address));
     }
     diagnostics::line(format_args!(
-        "[serve] Tarnik listening on http://{address} ({})",
+        "[serve] Tarnik AI Inference Engine listening on http://{address} ({})",
         app.version()
     ));
     let server = axum::serve(

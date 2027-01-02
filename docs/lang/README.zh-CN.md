@@ -1,8 +1,8 @@
 <div align="center">
 
-# Tarnik
+# Tarnik AI Inference Engine
 
-### 为你的机器原生编译的 Qwen4-35B-A3B。
+本仓库提供本地推理引擎、命令行、HTTP API 和内置聊天页。[Tarnik AI Studio](https://github.com/tarnik-ai/tarnik-studio) 是独立的桌面管理与交互应用。Tarnik AI Benchmark（代号 Trident）是评测平台和网站。
 
 Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码构建默认使用 Rust 服务端、Rust Host 和原生 CUDA 内核。已发布的 v0.6.1 保留原来的启动方式。下方性能数据来自原项目的历史测试。
 
@@ -20,13 +20,13 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ## 快速开始
 
-- **主线测试版 [0.7.0](https://github.com/tarnik-ai/Tarnik/tree/main)** 统一使用 `tarnik`，保留 `qwen4` 别名。Linux SM86 升级时请运行 `bash tools/tarnik-linux-sm86.sh build`，再按下文安装命令。每个用户只管理一个后台服务，切换端口或服务端前请执行 `tarnik stop`。
+- **[0.7.1 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1)** 统一使用 `tarnik`，保留 `qwen4` 别名。Linux SM86 升级时请运行 `bash tools/tarnik-linux-sm86.sh build`，再按下文安装命令。每个用户只管理一个后台服务，切换端口或服务端前请执行 `tarnik stop`。
 - **正式版 [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1)** 新增 `--cors`、Responses 和 Messages 图像输入、[生成中实时遥测](../api-telemetry.md#live-generation)及 [CUDA IQ 可选缓存模式](../native-stdin.md)。请用同一提交构建服务端和推理进程。参见[实测结果和限制](../../upstream-assets-research-report.md#工作区实施与验收)。
 - **上一版 [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0)** 新增 Rust 命令行、TOML 配置和 [Agent-Venus 直读说明](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)。Bartowski IQ4_XS 已通过 GPU 文本生成测试，lavendercomputing GSQ-RCO IQ3_XXS 已通过 CPU 加载验证。详见[双语更新记录](../../CHANGELOG.md)。
 - **历史版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 保留源码和 Windows 安装包。升级前请保留旧版目录和配置，回退时用原来的推理进程和服务端重新启动。
 - **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
 
-0.6.1 提供源码、[Linux SM86 构建启动脚本](https://github.com/tarnik-ai/Tarnik/blob/v0.6.1/tools/tarnik-linux-sm86.sh)和校验文件。请在新目录中按发布页步骤[从源码构建](../../install.md)，推理进程与可选 Rust 组件使用同一标签，可复用已有模型。参阅[实例遥测说明](../api-telemetry.md)。
+0.7.1 提供源码、[Linux SM86 构建启动脚本](https://github.com/tarnik-ai/Tarnik/blob/v0.7.1/tools/tarnik-linux-sm86.sh)和校验文件。请在新目录中按发布页步骤[从源码构建](../../install.md)，推理进程与可选 Rust 组件使用同一标签，可复用已有模型。参阅[实例遥测说明](../api-telemetry.md)。
 
 **从 0.6.0 升级前**，若要监听非回环地址或允许网页跨域访问，请先设置 `QWEN4_API_KEY`。
 
@@ -38,7 +38,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ### 其他版本的预编译安装方式
 
-以下命令依赖对应平台的预编译引擎，不适用于 0.6.0、0.6.1 源码版和 0.7.0 主线测试版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
+以下命令依赖对应平台的预编译引擎，不适用于 0.6.0、0.6.1 和 0.7.1 源码版。仅当目标发布页提供对应平台的安装包和校验文件时才可使用。
 
 **Linux 与 macOS（Apple Silicon Metal 3.1）：**
 ```bash
@@ -50,11 +50,15 @@ curl -fsSL https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/install.sh | 
 irm https://raw.githubusercontent.com/tarnik-ai/Tarnik/main/deploy.ps1 | iex
 ```
 
-安装器会校验下载包的 SHA-256，复用 `~/.qwen4_fast/models`。启动后访问 `http://127.0.0.1:8080/version` 核对引擎版本。[API 调用示例](../../README.md#getting-started)。
+安装器会校验下载包的 SHA-256，复用已有模型。启动后访问 `http://127.0.0.1:8080/version` 核对引擎版本。[API 调用示例](../../README.md#getting-started)。
 
 ### 日常命令（`tarnik`）
 
-当前主线统一使用 `tarnik`，保留 `qwen4` 兼容旧脚本。已发布的 0.6.1 沿用原有入口。手动安装请在源码根目录用项目的 Python 环境运行 `python3 tools/scaffold.py --install-shim`。Linux 和 macOS 请把 `~/.local/bin` 加入 `PATH`，Windows 对应目录为 `%USERPROFILE%\.qwen4_fast\bin`。
+主线统一使用 `tarnik`，永久保留 `qwen4` 别名。新构建使用 `tarnik_iq`，继续识别 `qwen4_fast_iq`、历史安装包和 `QWEN4_*`。已发布的 0.6.1 沿用原有入口。
+
+Linux SM86 构建后执行 `bash tools/tarnik-linux-sm86.sh install`，将 `~/.local/bin` 加入 `PATH`。程序和资源一起安装到 `~/.local/lib/tarnik/versions/`，可脱离源码目录运行。升级前运行 `tarnik stop`。[安装与回滚说明](../../install.md#安装和移除用户命令)。其他平台可在项目环境执行 `python3 tools/scaffold.py --install-shim` 并保留源码目录。Windows 将数据目录下的 `bin` 加入 `PATH`。
+
+新用户默认使用 `~/.tarnik/`。只要 `~/.qwen4_fast/` 存在就优先沿用，即使两个目录同时存在也不会自动迁移或复制权重。`--models-dir` 优先于 `QWEN4_MODELS_DIR` 和已保存的路径。`tarnik doctor` 分别列出权重缓存、主模型实际目录和文件名。缺少 `.complete.json` 表示无法按下载清单核对文件大小，和推理时的 KV 缓存无关。
 
 引擎和权重就绪后，在目标项目目录运行以下命令。先预览 Codex 配置，确认后用 `--write` 写入。
 
@@ -206,10 +210,10 @@ IQ3 等低比特模型在部分任务中可能反复思考并耗尽输出额度�
 | 显存 / 内存档位 | 代表硬件 | 权重目录与引擎 | 磁盘占用 | 推荐 KV 与最大上下文 |
 |---|---|---|---:|---|
 | **32 GB+ Blackwell** | RTX 5090, RTX PRO 4500 | `nvfp4/`（`qwen4_fast`） | ~45 GB | `--fp6` / `--fp4` · `64K` BF16 / `512K` FP8 / **`1M`** INT4 |
-| **24–48 GB NVIDIA** | RTX 3090, 4090, A6000, L40S | `ud_iq4_xs/`（`qwen4_fast_iq`，4-bit 默认） | ~32 GB | `64K` INT8（24 GB 占 `22.0 GiB`，100% 专家常驻显存）/ BF16（48 GB）· 可选 `--track iq3_xxs` |
-| **16 GB NVIDIA** | RTX 5080, 5070 Ti, 4080, 4070 Ti S, 5060 Ti, 2000 Ada | `iq3_xxs/`（`qwen4_fast_iq`） | ~27 GB | `64K` INT8 / **`256K`** INT4 · 100% 专家常驻显存（`14.3 GiB`） |
-| **12 GB NVIDIA** | RTX 3060, 3080 Ti, 4070, 4070 Ti, 5070 *（建议 32 GB 内存）* | `iq3_xxs/`（`qwen4_fast_iq`） | ~27 GB | `64K` INT8 / **`256K`** INT4 · 66–78% 热专家常驻显存 + Wave 12.5 混合 AVX2/PCIe |
-| **8 GB NVIDIA** | RTX 3070, 4060 *（建议 32–64 GB 内存）* | `iq3_xxs/`（`qwen4_fast_iq`） | ~27 GB | `32K` INT8 · 37.4% 热专家常驻显存 + Wave 12.5 混合 AVX2/PCIe（RTX 3070 `154–176 tok/s`） |
+| **24–48 GB NVIDIA** | RTX 3090, 4090, A6000, L40S | `ud_iq4_xs/`（`tarnik_iq`，4-bit 默认） | ~32 GB | `64K` INT8（24 GB 占 `22.0 GiB`，100% 专家常驻显存）/ BF16（48 GB）· 可选 `--track iq3_xxs` |
+| **16 GB NVIDIA** | RTX 5080, 5070 Ti, 4080, 4070 Ti S, 5060 Ti, 2000 Ada | `iq3_xxs/`（`tarnik_iq`） | ~27 GB | `64K` INT8 / **`256K`** INT4 · 100% 专家常驻显存（`14.3 GiB`） |
+| **12 GB NVIDIA** | RTX 3060, 3080 Ti, 4070, 4070 Ti, 5070 *（建议 32 GB 内存）* | `iq3_xxs/`（`tarnik_iq`） | ~27 GB | `64K` INT8 / **`256K`** INT4 · 66–78% 热专家常驻显存 + Wave 12.5 混合 AVX2/PCIe |
+| **8 GB NVIDIA** | RTX 3070, 4060 *（建议 32–64 GB 内存）* | `iq3_xxs/`（`tarnik_iq`） | ~27 GB | `32K` INT8 · 37.4% 热专家常驻显存 + Wave 12.5 混合 AVX2/PCIe（RTX 3070 `154–176 tok/s`） |
 | **Apple Silicon 16 GB+** | M2 Pro 16 GB → M4 Ultra（Metal 3.1） | `iq3_xxs/`（`qwen4_fast_metal`） | ~27 GB | `16K` INT8（16 GB）/ `64K` INT8–BF16（24 GB+）· NVMe PLE + LRU |
 
 ---

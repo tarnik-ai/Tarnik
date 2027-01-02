@@ -137,7 +137,7 @@ impl Server {
         } else if self.args.mistral_nano {
             "mistral-nano (unversioned)".into()
         } else {
-            "qwen4_fast (unversioned)".into()
+            "Tarnik AI Inference Engine (unversioned)".into()
         }
     }
 

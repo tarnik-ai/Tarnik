@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Zero-double-download weight manager & aggregate-ETA downloader for qwen4_fast.
+Zero-double-download weight manager & aggregate-ETA downloader for Tarnik AI Inference Engine.
 Tarnik modification: check the NVFP4 engine's separate FP8 PLE files during discovery and installation.
 
 Features:
-  - Machine-wide shared cache (~/.qwen4_fast/models) that ALSO auto-detects and reuses
+  - Per-user shared cache (~/.tarnik/models or existing ~/.qwen4_fast/models) that ALSO auto-detects and reuses
     existing legacy downloads (./models, ~/qwen4_fast/models) so re-running or re-cloning
     NEVER downloads the 27-45 GB weights twice.
   - Offline size probe for --resolve-only and content digest checks during installation.
@@ -62,7 +62,8 @@ def _fmt_eta(sec: float) -> str:
 
 
 def _default_shared_models_dir() -> Path:
-    return Path.home() / ".qwen4_fast" / "models"
+    home = Path.home()
+    return (home / (".qwen4_fast" if os.path.lexists(home / ".qwen4_fast") else ".tarnik")) / "models"
 
 
 def _track_core_markers(track: str) -> List[str]:
@@ -172,9 +173,9 @@ def resolve_models_dir(explicit: Optional[str], track: str, repo_root: Path) -> 
     """
     Pick the canonical models directory without ever causing a duplicate download:
       1. Explicit --models-dir / $QWEN4_MODELS_DIR if provided.
-      2. Reuse any already-downloaded track across [repo_root/models, ~/.qwen4_fast/models, ~/qwen4_fast/models].
+      2. Reuse any already-downloaded track across the shared cache and existing local model directories.
       3. Check for partial (.part) downloads in those candidates so Ctrl+C resume works across runs.
-      4. Default to ~/.qwen4_fast/models for brand-new installs.
+      4. Default to ~/.tarnik/models for brand-new installs.
     Returns (models_dir, already_has_track_files).
     """
     env_dir = os.environ.get("QWEN4_MODELS_DIR", "").strip()
@@ -187,7 +188,7 @@ def resolve_models_dir(explicit: Optional[str], track: str, repo_root: Path) -> 
 
     candidates: List[Path] = []
     # Check saved state.json models_dir first if present
-    st_file = Path.home() / ".qwen4_fast" / "state.json"
+    st_file = _default_shared_models_dir().parent / "state.json"
     if st_file.exists():
         try:
             saved_md = json.loads(st_file.read_text(encoding="utf-8")).get("models_dir")
@@ -779,10 +780,10 @@ def check_preflight(models_dir: Path, track: str, remaining_bytes: int, is_apple
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    ap = argparse.ArgumentParser(description="Shared-cache aggregate-ETA weight downloader for qwen4_fast")
+    ap = argparse.ArgumentParser(description="Tarnik AI Inference Engine weight downloader")
     ap.add_argument("--repo", default=os.environ.get("QWEN4_HF_REPO", DEFAULT_REPO))
     ap.add_argument("--track", choices=["nvfp4", "ud_iq4_xs", "iq3_xxs"], required=True)
-    ap.add_argument("--models-dir", default=None, help="Override models directory (default: auto-reuse or ~/.qwen4_fast/models)")
+    ap.add_argument("--models-dir", default=None, help="Override models directory (default: reuse or ~/.tarnik/models)")
     ap.add_argument("--workers", type=int, default=8, help="Parallel byte-range streams for fallback HTTP downloads (default: 8)")
     ap.add_argument("--resolve-only", action="store_true", help="Print resolved models_dir and cache status JSON, then exit")
     ap.add_argument("--apple-silicon", action="store_true", help="Running on Apple Silicon unified memory")
@@ -801,6 +802,7 @@ def main() -> None:
             "models_dir": str(models_dir),
             "cached": bool(manifest_ok or has_files),
             "manifest_verified": bool(manifest_ok),
+            "main_model": str(models_dir / _track_core_markers(args.track)[0]),
             "cached_bytes": manifest_bytes,
         }))
         return

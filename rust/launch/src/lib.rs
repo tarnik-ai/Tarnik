@@ -26,7 +26,7 @@ pub fn context_size(value: &str) -> Result<u32, String> {
 #[command(
     name = "tarnik-server",
     version,
-    about = "Tarnik HTTP server for a persistent native worker"
+    about = "Tarnik AI Inference Engine HTTP server for a persistent native worker"
 )]
 pub struct Args {
     #[arg(long, default_value = "127.0.0.1")]
@@ -198,6 +198,16 @@ pub struct Launch {
     pub models: PathBuf,
 }
 
+/// Existing installations stay in place until Studio migrates their data.
+pub fn data_dir(home: &Path) -> PathBuf {
+    let legacy = home.join(".qwen4_fast");
+    if legacy.exists() || legacy.is_symlink() {
+        legacy
+    } else {
+        home.join(".tarnik")
+    }
+}
+
 pub fn server_path() -> Result<PathBuf, String> {
     let server = std::env::current_exe()
         .map_err(|e| e.to_string())?
@@ -330,7 +340,7 @@ fn worker_limits(argv: &[String], custom: bool) -> Result<(usize, usize), &'stat
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let (mut seq, max_slots) = match (custom, name) {
         (true, "qwen4_fast") => (262144, i32::MAX as usize),
-        (true, "qwen4_fast_iq") => (65536, 32),
+        (true, "tarnik_iq" | "qwen4_fast_iq") => (65536, 32),
         (true, "qwen4_fast_metal") => (16384, 0),
         _ => {
             let seq = context(param(argv, "--max-seq").unwrap_or("65536"))?;
@@ -350,7 +360,9 @@ fn worker_limits(argv: &[String], custom: bool) -> Result<(usize, usize), &'stat
             "--prefix-cache-slots" => {
                 slots = args
                     .next()
-                    .filter(|v| name != "qwen4_fast_iq" || !v.starts_with('+'))
+                    .filter(|v| {
+                        !matches!(name, "tarnik_iq" | "qwen4_fast_iq") || !v.starts_with('+')
+                    })
                     .and_then(|v| v.parse().ok())
                     .filter(|n| *n <= max_slots)
                     .ok_or("invalid native --prefix-cache-slots")?;
@@ -364,6 +376,14 @@ fn worker_limits(argv: &[String], custom: bool) -> Result<(usize, usize), &'stat
     Ok((seq, slots))
 }
 
+fn iq_name(bin: &Path) -> &'static str {
+    if !exe(bin, "tarnik_iq").exists() && exe(bin, "qwen4_fast_iq").is_file() {
+        "qwen4_fast_iq"
+    } else {
+        "tarnik_iq"
+    }
+}
+
 fn paired_sm86(bin: &Path) -> io::Result<bool> {
     use sha2::{Digest, Sha256};
     let stamp = match std::fs::read_to_string(bin.join(".tarnik-sm86")) {
@@ -375,7 +395,7 @@ fn paired_sm86(bin: &Path) -> io::Result<bool> {
         return Ok(false);
     }
     let mut expected = format!("{version}\n");
-    for name in ["tarnik", "tarnik-server", "qwen4_fast_iq"] {
+    for name in ["tarnik", "tarnik-server", iq_name(bin)] {
         let mut digest = Sha256::new();
         io::copy(&mut std::fs::File::open(bin.join(name))?, &mut digest)?;
         expected.push_str(&format!("{:x}  {name}\n", digest.finalize()));
@@ -425,6 +445,11 @@ impl Args {
                     "invalid QWEN4_PORT",
                 )
             })?;
+        }
+        if args.models_dir.is_none() {
+            args.models_dir = std::env::var_os("QWEN4_MODELS_DIR")
+                .filter(|dir| !dir.is_empty())
+                .map(PathBuf::from);
         }
         if cfg!(target_os = "linux")
             && matches.value_source("engine_dir") != Some(clap::parser::ValueSource::CommandLine)
@@ -497,7 +522,7 @@ impl Args {
             })
             .unwrap_or(&root);
         let nv = exe(&root, "qwen4_fast");
-        let iq = exe(&root, "qwen4_fast_iq");
+        let iq = exe(&root, iq_name(&root));
         let custom = self.engine_cmd.is_some();
         let metal = self.track == "metal" || cfg!(target_os = "macos") && !custom;
         if metal && !custom && !matches!(self.track.as_str(), "auto" | "metal") {
@@ -541,11 +566,13 @@ impl Args {
             let Some(home) = std::env::home_dir() else {
                 return local;
             };
-            let candidates = [
-                home.join(".qwen4_fast/models"),
-                local.clone(),
-                home.join("qwen4_fast/models"),
-            ];
+            let data = data_dir(&home);
+            let saved = std::fs::read(data.join("state.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v["models_dir"].as_str().map(PathBuf::from))
+                .filter(|dir| dir.is_absolute());
+            let candidates = [data.join("models"), local, home.join("qwen4_fast/models")];
             let priority: &[&str] = match track {
                 "auto" if prefer_nvfp4 => &["nvfp4", "ud_iq4_xs", "iq3_xxs"],
                 "auto" if gpu.mib >= 22000 => &["ud_iq4_xs", "iq3_xxs"],
@@ -553,14 +580,15 @@ impl Args {
                 other => &[other],
             };
             for t in priority {
-                if let Some(dir) = candidates
+                if let Some(dir) = saved
                     .iter()
+                    .chain(&candidates)
                     .find(|d| d.join(t).exists() && has_tokenizer(d))
                 {
                     return dir.clone();
                 }
             }
-            local
+            data.join("models")
         });
         let models = std::path::absolute(models).map_err(|e| e.to_string())?;
         let tokenizer = self
@@ -963,7 +991,7 @@ mod tests {
             path,
         ])
         .unwrap();
-        for name in ["qwen4_fast", "qwen4_fast_iq"] {
+        for name in ["qwen4_fast", "tarnik_iq"] {
             std::fs::write(exe(root, name), b"").unwrap();
         }
         let iq = root.join("ud_iq4_xs/qwen4_ud_iq4xs.q4iq");

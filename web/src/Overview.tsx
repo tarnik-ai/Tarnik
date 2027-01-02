@@ -367,7 +367,7 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
       <div className="hero-inner">
         <a className="eyebrow mono" href={RELEASES_URL} target="_blank" rel="noreferrer">
           <span className="eyebrow-dot" aria-hidden="true" />
-          Community <span className="eyebrow-sep">·</span> Apache-2.0 <span className="eyebrow-sep">·</span> CUDA &amp;
+          Tarnik AI Inference Engine <span className="eyebrow-sep">·</span> Apache-2.0 <span className="eyebrow-sep">·</span> CUDA &amp;
           Apple Silicon
           <span className="eyebrow-arrow" aria-hidden="true">
             →
@@ -378,7 +378,7 @@ function Hero({ installTrigger = 0 }: { installTrigger?: number }) {
           <span className="nowrap">Qwen4-35B-A3B,</span> compiled for your machine.
         </h1>
         <p className="hero-lead">
-          Try the unified <span className="mono">tarnik</span> CLI in Community 0.7.0 on {SOURCE_REF}.
+          Try the unified <span className="mono">tarnik</span> CLI in the 0.7.1 release on {SOURCE_REF}.
           Follow the <ExtLink href={`${source}/install.md`}>Linux CUDA guide</ExtLink> to build from source on SM86
           and use your own model files. For stable versions, see <ExtLink href={RELEASES_URL}>Releases</ExtLink>.
         </p>

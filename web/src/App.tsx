@@ -116,7 +116,7 @@ export default function App() {
             <span className="brand-mark mono" aria-hidden="true">
               T
             </span>
-            <span className="brand-name mono">Tarnik</span>
+            <span className="brand-name mono">Tarnik AI Inference Engine</span>
           </a>
 
           <nav className="topnav" aria-label="Primary">
@@ -150,7 +150,7 @@ export default function App() {
               href={data.repoUrl}
               target="_blank"
               rel="noreferrer"
-              aria-label="Tarnik on GitHub"
+              aria-label="Tarnik AI Inference Engine on GitHub"
             >
               <GitHubMark />
             </a>
@@ -275,7 +275,7 @@ export default function App() {
               <span className="brand-mark mono" aria-hidden="true">
                 T
               </span>
-              <span className="brand-name mono">Tarnik</span>
+              <span className="brand-name mono">Tarnik AI Inference Engine</span>
             </span>
             <nav className="footer-links" aria-label="Footer">
               <a href={data.repoUrl} target="_blank" rel="noreferrer">

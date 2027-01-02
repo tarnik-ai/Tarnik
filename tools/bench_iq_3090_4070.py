@@ -100,7 +100,8 @@ def build_prompt_ids(tok, user_text: str, enable_thinking: bool = False):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", default="/root/qwen4_engine/qwen4_fast_iq")
+    iq = Path("/root/qwen4_engine/tarnik_iq")
+    ap.add_argument("--bin", default=str(iq if iq.exists() else iq.with_name("qwen4_fast_iq")))
     ap.add_argument("--model", default="/root/models/qwen4_iq.q4iq")
     ap.add_argument("--ple-gguf", default="/root/models/ngram/Qwen4-35B-A3B-ngram-IQ4_NL.gguf")
     ap.add_argument("--dflash", default="/root/models/dflash2_q4.q4iq")

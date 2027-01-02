@@ -19,10 +19,10 @@ RC = "v0.5.0-rc.1"
 PINNED = f"https://api.github.com/repos/tarnik-ai/Tarnik/releases/tags/{RC}"
 
 
-def make_tarball(*extra) -> bytes:
+def make_tarball(*extra, iq="qwen4_fast_iq") -> bytes:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-        for name, payload in (("qwen4_fast", b"new-binary\n"), ("qwen4_fast_iq", b"new-iq"), *extra):
+        for name, payload in (("qwen4_fast", b"new-binary\n"), (iq, b"new-iq"), *extra):
             info = tarfile.TarInfo(name)
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
@@ -98,6 +98,17 @@ class UpdateTests(unittest.TestCase):
 
     def api_bytes(self, rel):
         return json.dumps(rel).encode()
+
+    def test_new_worker_then_pin_legacy_package(self):
+        current = self.repo / "tarnik_iq"
+        for name in ("tarnik_iq", "qwen4_fast_iq"):
+            self.archive = make_tarball(iq=name)
+            routes = self.good_routes(LATEST, hashlib.sha256(self.archive).hexdigest())
+            code, output = self.run_update(routes, argv=["--force"])
+            self.assertIsNone(code, output)
+            self.assertEqual(current.read_bytes(), b"new-iq")
+            current.write_bytes(b"previous")
+        self.assertEqual((self.repo / "tarnik_iq.prev").read_bytes(), b"previous")
 
     def test_invalid_update_state_is_not_replaced(self):
         self.state_file.write_text('{broken', encoding='utf-8')

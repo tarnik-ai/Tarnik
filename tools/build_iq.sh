@@ -4,15 +4,14 @@
 # e.g. tarnik-0.5.0-rc.1-754cbb6
 # VERSION is the single version source (repo-root VERSION file).
 #
-#   tools/build_iq.sh                  # IQ engine   -> ./qwen4_fast_iq  (sm_86)
+#   tools/build_iq.sh                  # IQ engine   -> ./tarnik_iq  (sm_86)
 #   tools/build_iq.sh --blackwell      # Blackwell   -> ./qwen4_fast     (sm_120a)
 #   tools/build_iq.sh --rust-host      # opt-in Host -> rust/target/release/
 #   tools/build_iq.sh /tmp/engine      # custom output path
 # Tarnik modification: optional Linux Rust Host and explicit Blackwell targets.
 # CUDA 13.5 with --blackwell: set NVCC=nvcc and ARCH=sm_120f or ARCH=sm_121a.
 # Overrides: QWEN4_FORK_OWNER (legacy stamp prefix), NVCC, CCBIN, ARCH.
-# Binary names qwen4_fast_iq / qwen4_fast are kept as legacy compatibility
-# entries; the product brand is Tarnik (see VERSION / README).
+# Tarnik AI Inference Engine launchers also accept the legacy qwen4_fast_iq name.
 # A plain nvcc build without -DQWEN4_BUILD_VERSION reports "unknown", never a
 # stale version, so the stamp cannot lie about what a binary was built from.
 set -euo pipefail
@@ -49,7 +48,7 @@ else
         [[ $TARNIK_IQ_FUSIONS =~ ^([0-9]|1[0-5])$ ]] || { echo "Expected fusion mask 0..15" >&2; exit 2; }
         extra+=("-DTARNIK_IQ_FUSIONS=$TARNIK_IQ_FUSIONS")
     fi
-    name=qwen4_fast_iq
+    name=tarnik_iq
 fi
 
 # CUDA 13 adds generic PTX for -arch, which cannot encode block-scaled MMA.

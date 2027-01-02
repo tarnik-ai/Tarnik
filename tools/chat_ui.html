@@ -10,7 +10,7 @@
   <meta name="color-scheme" content="dark light" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2310b981'/%3E%3Ctext x='16' y='21' font-family='monospace' font-size='13' font-weight='700' text-anchor='middle' fill='%2303140d'%3Eq4%3C/text%3E%3C/svg%3E" />
-  <title>qwen4_fast — Local Chat</title>
+  <title>Tarnik AI Inference Engine — Local Chat</title>
   <script>
     /* Apply persisted theme before first paint (no flash). */
     try {
@@ -154,9 +154,8 @@
       display: flex;
       align-items: center;
       gap: 9px;
-      font: 600 0.92rem/1 var(--mono);
+      font: 600 0.86rem/1.2 var(--sans);
       letter-spacing: -0.02em;
-      white-space: nowrap;
     }
     .brand-mark {
       width: 18px; height: 18px;
@@ -1392,7 +1391,7 @@
 <body>
   <aside class="sidebar" id="sidebar" aria-label="Conversations">
     <div class="sb-top">
-      <div class="brand"><span class="brand-mark" aria-hidden="true">q4</span>qwen4_fast</div>
+      <div class="brand"><span class="brand-mark" aria-hidden="true">T</span>Tarnik AI Inference Engine</div>
       <button type="button" class="icon-btn" id="sbCloseBtn" aria-label="Collapse sidebar" data-tip="sidebar"><i data-icon="sidebar"></i></button>
     </div>
     <div class="sb-actions">
@@ -2854,7 +2853,7 @@
       hp.hidden = !p;
       if (p) hp.textContent = p.name + ' /';
       $('#hdrTtl').textContent = c ? c.title : 'New chat';
-      document.title = (c && WS.convs[c.id] ? c.title + ' · ' : '') + 'qwen4_fast';
+      document.title = (c && WS.convs[c.id] ? c.title + ' · ' : '') + 'Tarnik AI Inference Engine';
     }
     $('#newChatBtn').addEventListener('click', () => newChat());
     $('#newChatHdr').addEventListener('click', () => newChat());
@@ -3443,7 +3442,7 @@
       const query = (u.content || '').replace(/\s+/g, ' ').trim().slice(0, 300);
       try {
         const r = await fetch('/v1/search', { method: 'POST', headers: authHeaders(true), signal: ctrl.signal, body: JSON.stringify({ query, max_results: 5 }) });
-        if (r.status === 404) u.search = { query, results: [], error: 'server has no /v1/search (update qwen4_fast)' };
+        if (r.status === 404) u.search = { query, results: [], error: 'server has no /v1/search (update Tarnik AI Inference Engine)' };
         else if (!r.ok) u.search = { query, results: [], error: `HTTP ${r.status}` };
         else {
           const d = await r.json();
@@ -4378,8 +4377,8 @@
         { id: 'opencode', name: 'OpenCode', file: 'opencode.json', tool: 'opencode', lang: 'json', code: JSON.stringify({
           $schema: 'https://opencode.ai/config.json',
           model: `qwen4_fast/${model}`,
-          provider: { qwen4_fast: { npm: '@ai-sdk/openai-compatible', name: 'qwen4_fast (Local Qwen4-35B-A3B)', options: { baseURL: base, apiKey: key },
-            models: { [model]: { name: 'Qwen4-35B-A3B (qwen4_fast)', reasoning: true, tool_call: true, limit: { context: ctx, output: out } } } } },
+          provider: { qwen4_fast: { npm: '@ai-sdk/openai-compatible', name: 'Tarnik AI Inference Engine (Local Qwen4-35B-A3B)', options: { baseURL: base, apiKey: key },
+            models: { [model]: { name: 'Qwen4-35B-A3B (Tarnik)', reasoning: true, tool_call: true, limit: { context: ctx, output: out } } } } },
         }, null, 2) },
         { id: 'claude', name: 'Claude Code', file: '.claude/settings.local.json', tool: 'claude', lang: 'json', code: JSON.stringify({
           env: {
@@ -4388,7 +4387,7 @@
           },
         }, null, 2) },
         { id: 'codex', name: 'Codex CLI', file: '~/.codex/config.toml', tool: 'codex', lang: 'toml', code:
-          `[model_providers.qwen4_fast]\nname = "qwen4_fast (Local Qwen4-35B-A3B)"\nbase_url = "${base}"\nwire_api = "responses"\nstream_idle_timeout_ms = 1200000\n\n[profiles.qwen4_fast]\nmodel = "${model}"\nmodel_provider = "qwen4_fast"\n\n# then: codex --profile qwen4_fast` },
+          `[model_providers.qwen4_fast]\nname = "Tarnik AI Inference Engine (Local Qwen4-35B-A3B)"\nbase_url = "${base}"\nwire_api = "responses"\nstream_idle_timeout_ms = 1200000\n\n[profiles.qwen4_fast]\nmodel = "${model}"\nmodel_provider = "qwen4_fast"\n\n# then: codex --profile qwen4_fast` },
         { id: 'curl', name: 'curl', file: 'terminal', lang: 'bash', code:
           `curl ${base}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${key}" \\\n  -d '{\n    "model": "${model}",\n    "messages": [{"role": "user", "content": "Hello!"}],\n    "reasoning_effort": "low",\n    "stream": true\n  }'` },
         { id: 'python', name: 'Python (OpenAI SDK)', file: 'client.py', lang: 'python', code:

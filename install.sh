@@ -9,11 +9,16 @@ main() {
   set -euo pipefail
 
   local repo_url="${QWEN4_REPO_URL:-https://github.com/${QWEN4_REPO_OWNER:-tarnik-ai}/${QWEN4_REPO_NAME:-Tarnik}.git}"
-  local install_dir="${QWEN4_DIR:-${HOME}/qwen4_fast}"
+  local install_dir="${QWEN4_DIR:-}"
+  if [[ -z $install_dir ]]; then
+    install_dir="$HOME/.tarnik/source"
+    if [[ -e $HOME/.qwen4_fast || -L $HOME/.qwen4_fast ]]; then install_dir="$HOME/.qwen4_fast/source"; fi
+    if [[ -e $HOME/qwen4_fast/.git ]]; then install_dir="$HOME/qwen4_fast"; fi
+  fi
   local tag="${QWEN4_RELEASE_TAG:-}"
 
   echo ""
-  echo "=== Tarnik 1-Line Installer ==="
+  echo "=== Tarnik AI Inference Engine Installer ==="
 
   if ! command -v git >/dev/null 2>&1; then
     echo "ERROR: git is required. Install git and re-run." >&2

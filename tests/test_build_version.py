@@ -39,7 +39,7 @@ class BuildVersionTest(unittest.TestCase):
             cargo.write_text('#!/bin/sh\necho "cargo $*"\n')
             cargo.chmod(0o700)
             env.update(PATH=str(tree) + os.pathsep + env["PATH"], CARGO_TARGET_DIR="custom target")
-            for args, name in [([], "qwen4_fast_iq"), (["--blackwell"], "qwen4_fast")]:
+            for args, name in [([], "tarnik_iq"), (["--blackwell"], "qwen4_fast")]:
                 out = subprocess.check_output(["bash", "tools/build_iq.sh", "--rust-host", *args],
                                               cwd=tree, env=env, text=True)
                 self.assertIn("cargo build --release --locked", out)

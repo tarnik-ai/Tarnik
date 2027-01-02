@@ -15,6 +15,7 @@ if ! debug=$("$PY" -c 'print(int(__debug__))') || [[ $debug != 1 ]]; then
   echo 'RESULT: FAIL'
   exit 1
 fi
+if [[ -z ${BIN:-} && -x ./tarnik_iq ]]; then BIN=./tarnik_iq; fi
 BIN="${BIN:-./qwen4_fast_iq}"
 M="${M:-./models/iq3_xxs}"
 TOK="${TOK:-./models/tokenizer-compat}"

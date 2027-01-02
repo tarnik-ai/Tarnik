@@ -1,4 +1,4 @@
-# Tarnik troubleshooting
+# Tarnik AI Inference Engine troubleshooting
 
 Check the [native engine and model compatibility table](native-compatibility.md)
 before choosing a binary, quantization or PLE format.
@@ -8,26 +8,32 @@ Start every diagnosis with the built-in health check and daemon log:
 ```bash
 tarnik doctor                 # checks GPU/Metal, binary, shared cache, port, and live /health
 tarnik status                 # shows warm daemon PID, port, backend, and context window
-tail -n 80 ~/.qwen4_fast/server.log
+data="$HOME/.tarnik"
+if [[ -e $HOME/.qwen4_fast || -L $HOME/.qwen4_fast ]]; then data="$HOME/.qwen4_fast"; fi
+tail -n 80 "$data/server.log"
 ```
 
 ---
 
 ## 1. Installation & Weight Downloads
 
+### Weight cache diagnostics
+
+`tarnik doctor` reports the cache separately from the resolved model directory and filename. A broken link needs its target restored. A missing `.complete.json` means the download sizes are unknown. A mismatch means the manifest is invalid or file sizes differ. A successful size check does not verify the contents. The inference KV cache is independent of these checks.
+
 ### Slow weight downloads or `hf_xet` fallback
 `tools/download_weights.py` tries `hf_xet` for fresh large downloads when available. The HTTP fallback uses up to eight concurrent byte ranges by default for files of at least 64 MiB. Set `--workers 1` on the downloader to limit HTTP transfers to one at a time.
 - **Speed up rate-limited downloads:** export a free Hugging Face read token (`export HF_TOKEN=hf_...` on Linux/macOS, `$env:HF_TOKEN="hf_..."` in PowerShell) before running `install.sh` / `deploy.ps1`.
 - **Ensure `hf_xet` is installed in the isolated venv:**
   ```bash
-  ~/.qwen4_fast/venv/bin/python -m pip install -U huggingface_hub hf-xet
+  "$data/venv/bin/python" -m pip install -U huggingface_hub hf-xet
   ```
 
 ### Interrupted download (`Ctrl+C` or network drop)
 Re-run the installer with the same model directory. The HTTP downloader resumes a sequential `.part` from its current length. For preallocated files it uses `.part.json` to fetch missing ranges, even after a change to `--workers`. An interrupted range may be fetched again. If the server ignores range requests, the file restarts from the beginning. The downloader checks the digest before replacing the destination and records completed installs in `<track>/.complete.json`.
 
 ### Avoiding duplicate 27–45 GB downloads across clones
-`qwen4_fast` stores weights in a **machine-wide shared cache** (`~/.qwen4_fast/models`) and automatically detects legacy `./models` or `~/qwen4_fast/models` folders. To move the cache to a secondary SSD:
+Tarnik keeps weights in a per-user cache (`~/.tarnik/models` or the existing `~/.qwen4_fast/models`) and automatically detects legacy `./models` or `~/qwen4_fast/models` folders. To move the cache to a secondary SSD:
 ```bash
 export QWEN4_MODELS_DIR="/mnt/nvme/qwen4_models"
 bash deploy.sh --serve --models-dir "$QWEN4_MODELS_DIR"
@@ -38,7 +44,7 @@ bash deploy.sh --serve --models-dir "$QWEN4_MODELS_DIR"
   ```powershell
   powershell -ExecutionPolicy Bypass -File .\deploy.ps1
   ```
-- On main, `deploy.ps1` installs `tarnik.cmd` and its compatibility alias `qwen4.cmd` into `%USERPROFILE%\.qwen4_fast\bin` and creates `Start Tarnik.cmd` on the Desktop. Put the bin directory first on your user `PATH` and reopen PowerShell. Check `Get-Command tarnik` if another installation takes precedence.
+- On main, `deploy.ps1` installs `tarnik.cmd` and its compatibility alias `qwen4.cmd` into `%USERPROFILE%\.tarnik\bin` (or the existing `%USERPROFILE%\.qwen4_fast\bin`) and creates `Start Tarnik.cmd` on the Desktop. Put the bin directory first on your user `PATH` and reopen PowerShell. Check `Get-Command tarnik` if another installation takes precedence.
 - To repair the launchers from a source installation, run `python tools\scaffold.py --install-shim` using its interpreter. Older pinned tags retain their own commands. To uninstall the launchers, stop your daemon, verify their paths and remove the two scripts and the desktop shortcut. Restore any previous commands from their backups. Keep the model cache.
 
 ---
@@ -48,7 +54,7 @@ bash deploy.sh --serve --models-dir "$QWEN4_MODELS_DIR"
 ### `libcublas.so.12: cannot open shared object file` (Linux without CUDA Toolkit)
 `deploy.sh` checks `ldd` on prebuilt binaries and automatically installs lightweight `nvidia-cublas-cu12` / `nvidia-cuda-runtime-cu12` wheels into `~/.qwen4_fast/venv` (zero full CUDA Toolkit required). If you run `./qwen4_fast_iq` manually outside `tools/serve.py`, add the wheel library path:
 ```bash
-export LD_LIBRARY_PATH="$(~/.qwen4_fast/venv/bin/python -c 'import glob,os,site; print(":".join(glob.glob(os.path.join(site.getsitepackages()[0],"nvidia","*","lib"))))'):${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$("$data/venv/bin/python" -c 'import glob,os,site; print(":".join(glob.glob(os.path.join(site.getsitepackages()[0],"nvidia","*","lib"))))'):${LD_LIBRARY_PATH:-}"
 ```
 
 ### Blackwell (`RTX 50xx` / `RTX PRO 4500`) driver or `--build-from-source` errors
@@ -97,7 +103,7 @@ make -f Makefile.metal
 ## 4. Local Server, Context Limits & Coding Tools
 
 ### `Port 8080 is already in use`
-- Check if `qwen4_fast` itself is already running (`tarnik status` / `tarnik stop`).
+- Check if Tarnik AI Inference Engine is already running (`tarnik status` / `tarnik stop`).
 - Or pass `--port 8081` (or let `tools/serve.py --auto-port` pick the next open port automatically).
 
 ### `context_length_exceeded` in OpenCode / Claude Code / Codex

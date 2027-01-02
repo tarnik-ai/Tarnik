@@ -11,6 +11,7 @@ there without weights -- it must never print the df-vocab ERROR.
 Usage:
   python tests/test_df_vocab_validation.py [path/to/qwen4_fast_iq] ...
 """
+import os
 import subprocess
 import sys
 
@@ -55,6 +56,6 @@ def check(binary):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("FAIL: acceptance checks require assertions. Disable -O/-OO and PYTHONOPTIMIZE.")
-    binaries = sys.argv[1:] or ["./qwen4_fast_iq"]
+    binaries = sys.argv[1:] or ["./tarnik_iq" if os.path.isfile("./tarnik_iq") else "./qwen4_fast_iq"]
     for b in binaries:
         check(b)

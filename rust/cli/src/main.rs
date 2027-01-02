@@ -1,7 +1,7 @@
 use std::{env, path::Path, process::Command};
 use tarnik_launch::{Config, device, import, server_path};
 
-const HELP: &str = "Tarnik launcher
+const HELP: &str = "Tarnik AI Inference Engine launcher
   tarnik serve [--rust|--python] [OPTIONS]   Run in the foreground
   tarnik preview [OPTIONS]   Resolve the same launch without starting a worker
   tarnik profiles            List user profiles
@@ -62,7 +62,7 @@ fn manage() -> Result<(), String> {
         .or_else(|| {
             [
                 Some(root.join(".venv")),
-                env::home_dir().map(|p| p.join(".qwen4_fast/venv")),
+                env::home_dir().map(|p| tarnik_launch::data_dir(&p).join("venv")),
             ]
             .into_iter()
             .flatten()
@@ -124,7 +124,13 @@ fn run() -> Result<(), String> {
         }
         Some("--version" | "-V") => println!("tarnik {}", env!("CARGO_PKG_VERSION")),
         Some("help" | "--help" | "-h") => println!("{HELP}"),
-        None if sub.is_none() => println!("{HELP}"),
+        None if sub.is_none() => {
+            // Keep the interactive startup of the installed Python entry points.
+            if env::current_exe().is_ok_and(|p| p.with_file_name(".tarnik-sm86").is_file()) {
+                return manage();
+            }
+            println!("{HELP}");
+        }
         Some("profiles" | "import" | "hardware") => return Err(HELP.into()),
         _ => return manage(),
     }

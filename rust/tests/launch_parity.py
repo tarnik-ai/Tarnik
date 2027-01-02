@@ -188,6 +188,7 @@ esac
                 ("qwen4_fast", "", 262144, 0),
                 ("qwen4_fast_metal.exe", "", 16384, 0),
                 ("qwen4_fast_iq", "--max-seq 512 --max-seq 256 --prefix-cache-slots 3 --no-prefix-cache", 256, 0),
+                ("tarnik_iq", "--max-seq 512 --max-seq 256 --prefix-cache-slots 3", 256, 3),
                 ("qwen4_fast.exe", "--prefix-cache-slots 3 --prefix-cache-slots 33", 262144, 33),
                 ("other", "--max-seq 512 --max-seq 256", 512, 0),
             ):

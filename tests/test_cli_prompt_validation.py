@@ -53,7 +53,7 @@ def check_iq_budget(binary):
 
 
 def check(binary):
-    if "qwen4_fast_iq" in os.path.basename(binary):
+    if any(name in os.path.basename(binary) for name in ("tarnik_iq", "qwen4_fast_iq")):
         check_iq_budget(binary)
     if "metal" in os.path.basename(binary):
         # The invalid size keeps these probes pre-init even on a binary ignoring sampling.
@@ -210,7 +210,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("FAIL: acceptance checks require assertions. Disable -O/-OO and PYTHONOPTIMIZE.")
     check_harness()
-    binaries = sys.argv[1:] or ["./qwen4_fast_iq"]
+    binaries = sys.argv[1:] or ["./tarnik_iq" if os.path.isfile("./tarnik_iq") else "./qwen4_fast_iq"]
     for b in binaries:
         if os.path.exists(b):
             check(b)

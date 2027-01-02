@@ -49,7 +49,7 @@ class ForegroundTests(unittest.TestCase):
             stamp.write_text("0.9.0")
             self.assertFalse(scaffold._sm86_default(root, "auto"))
             stamp.write_text("1.0.0")
-            with self.assertRaisesRegex(scaffold.ConfigError, "qwen4_fast_iq"):
+            with self.assertRaisesRegex(scaffold.ConfigError, "tarnik_iq"):
                 scaffold._sm86_default(root, "auto")
             server.with_name("qwen4_fast_iq").touch(mode=0o700)
             with self.assertRaisesRegex(scaffold.ConfigError, "Mismatched"):
@@ -162,7 +162,7 @@ class LauncherTests(unittest.TestCase):
              contextlib.redirect_stdout(console), patch.object(scaffold, "probe_qwen4_telemetry", return_value={}):
             self.run_main("--status")
             console.flush()
-            self.assertIn(b"daemon is RUNNING", console.buffer.getvalue())
+            self.assertIn(b"Tarnik AI Inference Engine daemon is RUNNING", console.buffer.getvalue())
 
     def test_stop_hint_points_to_installed_shim_even_when_another_command_shadows_it(self):
         home = self.root / "home with spaces"

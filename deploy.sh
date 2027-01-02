@@ -8,7 +8,7 @@
 #   3. Isolated lightweight venv (tokenizers + jinja2 only; zero PyTorch / global pip pollution)
 #      + fast SHA-256-verified prebuilt release binary with automatic tag-tracked upgrades
 #      & .prev atomic swap (1-2s; --build-from-source available).
-#   4. Aggregate GB / MB/s / ETA resumable weight download (~/.qwen4_fast/models shared cache).
+#   4. Aggregate GB / MB/s / ETA resumable weight download (shared user cache).
 #   5. Install tarnik, then launch the server and selected coding client.
 # Legacy compatibility: QWEN4_* env vars, ~/.qwen4_fast cache/state paths, qwen4_fast_*
 # binary/asset names and the `qwen4` alias are retained.
@@ -61,7 +61,7 @@ Usage: bash deploy.sh [options]
   --harness <name>        opencode (recommended) | browser | api
   --project <name>        Create/open project folder (sibling ../<name> or absolute path)
   --phone / --lan         Enable Tailscale/LAN phone access with Bearer token + terminal QR code
-  --models-dir <dir>      Override shared weight cache (default: auto-reuse or ~/.qwen4_fast/models)
+  --models-dir <dir>      Override shared weight cache (default: reuse or ~/.tarnik/models)
   --track <t>             auto|nvfp4|ud_iq4_xs|iq3_xxs
   --fp6 | --fp4           Blackwell precision preset (default: --fp6)
   --bench                 Run full 0-diff parity + step profile benchmark
@@ -78,7 +78,7 @@ done
 if (( SKIP_RUN )); then SERVE=0; fi
 
 echo ""
-echo "=== Tarnik Setup ==="
+echo "=== Tarnik AI Inference Engine Setup ==="
 
 if [[ -e .git && "${BUILD_FROM_SOURCE}" == 0 ]]; then
   EXPECTED_ORIGIN="${QWEN4_REPO_URL:-https://github.com/${RELEASE_REPO}.git}"
@@ -98,6 +98,9 @@ fi
 # ----------------------------------------------------------------------------
 # Helper: Isolated lightweight Python venv (tokenizers + jinja2 ONLY; no transformers/PyTorch!)
 # ----------------------------------------------------------------------------
+STATE_DIR="$HOME/.tarnik"
+if [[ -e $HOME/.qwen4_fast || -L $HOME/.qwen4_fast ]]; then STATE_DIR="$HOME/.qwen4_fast"; fi
+
 setup_python_env() {
   local sys_py="python3"
   local check="import tokenizers, jinja2, huggingface_hub, hf_xet; t=tokenizers.Tokenizer(tokenizers.models.BPE({'x':0}, [])); t=t.compile() if hasattr(t,'compile') else t; import sys; sys.exit(0 if t.token_to_id('x') == 0 and list(t.encode('x').ids) == [0] and t.decode([0]) == 'x' else 1)"
@@ -105,8 +108,7 @@ setup_python_env() {
     echo "ERROR: python3 is required. Please install Python 3.9+ first." >&2
     exit 1
   fi
-  # Reuse repo .venv if already populated, else create ~/.qwen4_fast/venv
-  local venv_dir="${HOME}/.qwen4_fast/venv"
+  local venv_dir="$STATE_DIR/venv"
   if [[ -x "./.venv/bin/python" ]] && "./.venv/bin/python" -c "$check" 2>/dev/null; then
     PY_BIN="./.venv/bin/python"
     return 0
@@ -120,7 +122,7 @@ setup_python_env() {
     PY_BIN="${sys_py}"
     return 0
   fi
-  mkdir -p "${HOME}/.qwen4_fast"
+  mkdir -p "$STATE_DIR"
   if "${sys_py}" -m venv "${venv_dir}" 2>/dev/null && [[ -x "${venv_dir}/bin/python" ]]; then
     PY_BIN="${venv_dir}/bin/python"
     echo "  Installing lightweight tokenizer + fast Xet download deps into ${venv_dir} (no PyTorch)..."
@@ -287,8 +289,8 @@ fi
 # ----------------------------------------------------------------------------
 CHOICES_FILE=""
 if (( SERVE == 1 )); then
-  mkdir -p "${HOME}/.qwen4_fast"
-  CHOICES_FILE="${HOME}/.qwen4_fast/pending_choices.json"
+  mkdir -p "$STATE_DIR"
+  CHOICES_FILE="$STATE_DIR/pending_choices.json"
   COLLECT_ARGS=(--collect-choices "${CHOICES_FILE}" --harness "${HARNESS}")
   [[ -n "${PROJECT_NAME}" ]] && COLLECT_ARGS+=(--project "${PROJECT_NAME}")
   (( PHONE == 1 )) && COLLECT_ARGS+=(--phone)
@@ -307,7 +309,8 @@ if (( IS_MAC_ARM == 1 )); then
   TARGET_BIN="qwen4_fast_metal"
   ASSET_NAME="qwen4_fast-macos-arm64.tar.gz"
 else
-  TARGET_BIN="qwen4_fast_iq"
+  TARGET_BIN="tarnik_iq"
+  if [[ ! -e ./tarnik_iq && -x ./qwen4_fast_iq ]]; then TARGET_BIN=qwen4_fast_iq; fi
   [[ "${TRACK}" == "nvfp4" ]] && TARGET_BIN="qwen4_fast"
   [[ "$(uname -m)" == "x86_64" ]] && ASSET_NAME="qwen4_fast-linux-x86_64.tar.gz"
 fi
@@ -328,6 +331,10 @@ if (( BUILD_FROM_SOURCE == 0 )); then
   elif [[ -n "${LATEST_TAG}" ]]; then
     echo "  Fetching ${ASSET_NAME} from ${RELEASE_REPO} (${LATEST_TAG})..."
     if install_prebuilt_archive "${LATEST_TAG}" "${ASSET_NAME}"; then
+      if [[ $TARGET_BIN == *_iq ]]; then
+        TARGET_BIN=tarnik_iq
+        if [[ ! -x ./tarnik_iq ]]; then TARGET_BIN=qwen4_fast_iq; fi
+      fi
       echo "  Ready: ./${TARGET_BIN} (${LATEST_TAG})"
     elif [[ $? != 2 || -n "${QWEN4_RELEASE_TAG:-}" || "${FORCE_UPGRADE}" == 1 ]]; then
       exit 1
@@ -345,10 +352,11 @@ if (( BUILD_FROM_SOURCE == 0 )); then
   fi
 fi
 
-if [[ $BUILD_FROM_SOURCE == 1 && $OSTYPE == linux* && ${SM_NUM:-} == 86 && $TARGET_BIN == qwen4_fast_iq ]] && command -v cargo >/dev/null; then
+if [[ $BUILD_FROM_SOURCE == 1 && $TARGET_BIN == qwen4_fast_iq ]]; then TARGET_BIN=tarnik_iq; fi
+if [[ $BUILD_FROM_SOURCE == 1 && $OSTYPE == linux* && ${SM_NUM:-} == 86 && $TARGET_BIN == tarnik_iq ]] && command -v cargo >/dev/null; then
   echo "  Building the Rust server and SM86 IQ worker..."
   NVCC="${NVCC:-nvcc}" CCBIN="${CCBIN:-g++}" bash tools/tarnik-linux-sm86.sh build
-  TARGET_BIN=rust/target/release/qwen4_fast_iq
+  TARGET_BIN=rust/target/release/tarnik_iq
 elif (( BUILD_FROM_SOURCE == 1 )); then
   echo "  Compiling Tarnik ${TARGET_BIN} locally..."
   if (( IS_MAC_ARM == 1 )); then
@@ -365,7 +373,7 @@ elif (( BUILD_FROM_SOURCE == 1 )); then
         -DQWEN4_BUILD_VERSION="\"${STAMP}\"" -Xcompiler -fopenmp -lineinfo csrc/engine.cu -o qwen4_fast.new -lcudart -lcublasLt
     else
       nvcc -O3 -std=c++17 -Icsrc --use_fast_math -DQWEN4_BUILD_VERSION="\"${STAMP}\"" \
-        -gencode "arch=compute_${SM_NUM},code=sm_${SM_NUM}" csrc/engine_iq.cu -lcublas -o qwen4_fast_iq.new
+        -gencode "arch=compute_${SM_NUM},code=sm_${SM_NUM}" csrc/engine_iq.cu -lcublas -o tarnik_iq.new
     fi
   fi
   if [[ -e "./${TARGET_BIN}" ]]; then
@@ -397,7 +405,13 @@ if (( IS_MAC_ARM == 1 )) && command -v tmutil >/dev/null 2>&1; then
 fi
 
 # Install both entry points even with --skip-run. Report installation failures.
-"${PY_BIN}" tools/scaffold.py --install-shim
+launcher=("${PY_BIN}" tools/scaffold.py)
+if [[ $TARGET_BIN == rust/target/release/tarnik_iq ]]; then
+  bash tools/tarnik-linux-sm86.sh install
+  launcher=("$HOME/.local/bin/tarnik")
+else
+  "${launcher[@]}" --install-shim
+fi
 
 # ----------------------------------------------------------------------------
 # Step 4: Launch chosen harness (when --serve) OR run live-streaming parity bench!
@@ -413,7 +427,7 @@ if (( SERVE == 1 )); then
     --port "${SERVE_PORT}"
   )
   [[ -n "${CHOICES_FILE}" && -f "${CHOICES_FILE}" ]] && APPLY_ARGS+=(--apply-choices "${CHOICES_FILE}")
-  exec "${PY_BIN}" tools/scaffold.py "${APPLY_ARGS[@]}"
+  exec "${launcher[@]}" "${APPLY_ARGS[@]}"
 fi
 
 if (( SKIP_RUN == 0 )); then

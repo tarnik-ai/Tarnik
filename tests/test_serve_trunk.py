@@ -135,7 +135,7 @@ class BuildCmdIqModelTests(unittest.TestCase):
         self.iq_bin.unlink()
         with self.assertRaises(FileNotFoundError) as cm:
             self.build(iq_model=self.trunk)
-        self.assertIn("qwen4_fast_iq", str(cm.exception))
+        self.assertIn("tarnik_iq", str(cm.exception))
 
     def test_no_override_picks_nvfp4_on_blackwell(self):
         # Guard: without --iq-model, existing auto behaviour is untouched.

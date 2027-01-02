@@ -5,7 +5,7 @@ Tarnik modifications: service identity, tokenizers 1.x, launch preview, IQ setti
 worker capacity checks, native command defaults, runtime telemetry, cross-origin API key checks
 and background Windows processes. Respect device masks and actual bound ports.
 
-Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./qwen4_fast_iq`)
+Wraps the persistent `--serve-stdin` native C++/CUDA engine (`./qwen4_fast` or `./tarnik_iq`)
 using Python's stdlib ThreadingHTTPServer + Qwen4's exact Hugging Face tokenizer & Jinja chat template.
 Zero extra dependencies beyond `transformers` / `tokenizers` / `jinja2` already installed by deploy.sh.
 
@@ -612,6 +612,7 @@ def _exe(path: Path) -> Path:
     return path
 
 
+IQ_BINARIES = ("tarnik_iq", "qwen4_fast_iq")
 IQ_MODEL_SUFFIXES = (".gguf", ".q4iq")
 IQ_MODEL_TRACKS = ("auto", "ud_iq4_xs", "iq3_xxs")
 
@@ -701,7 +702,9 @@ def build_default_engine_cmd(
 
     gpu_name, vram_mb, cc = detect_nvidia_gpu()
     nvfp4_bin = _exe(repo_root / "qwen4_fast")
-    iq_bin = _exe(repo_root / "qwen4_fast_iq")
+    iq_bin = _exe(repo_root / "tarnik_iq")
+    if not iq_bin.exists() and _exe(repo_root / "qwen4_fast_iq").is_file():
+        iq_bin = _exe(repo_root / "qwen4_fast_iq")
 
     if iq_model_path is not None:
         # Explicit trunk override: always the CUDA IQ binary, whatever
@@ -2413,7 +2416,7 @@ class ServerContext:
         return info
 
     def engine_version_str(self) -> str:
-        return getattr(self.worker, "engine_version", "") or "qwen4_fast (unversioned)"
+        return getattr(self.worker, "engine_version", "") or "Tarnik AI Inference Engine (unversioned)"
 
     def extract_mode(self, body: Dict[str, Any]) -> Optional[str]:
         raw = body.get("qwen4_mode") if body.get("qwen4_mode") is not None else body.get("mode")
@@ -3592,8 +3595,8 @@ def make_handler(ctx: ServerContext):
                     return
             if path == "/manifest.webmanifest":
                 self._send_json(200, {
-                    "name": "qwen4_fast Local Chat",
-                    "short_name": "qwen4_fast",
+                    "name": "Tarnik AI Inference Engine Local Chat",
+                    "short_name": "Tarnik",
                     "start_url": "/",
                     "display": "standalone",
                     "background_color": "#0a0a0b",
@@ -5072,7 +5075,7 @@ def make_handler(ctx: ServerContext):
 def _worker_limits(cmd: List[str], custom: bool) -> Tuple[int, int]:
     """Native commands use separate arguments and keep the last setting."""
     name = Path(cmd[0]).name.removesuffix(".exe")
-    limits = {"qwen4_fast": (262144, 2**31 - 1), "qwen4_fast_iq": (65536, 32),
+    limits = {"qwen4_fast": (262144, 2**31 - 1), **dict.fromkeys(IQ_BINARIES, (65536, 32)),
               "qwen4_fast_metal": (16384, 0)}
     if not custom or name not in limits:
         def first(key, default):
@@ -5089,7 +5092,7 @@ def _worker_limits(cmd: List[str], custom: bool) -> Tuple[int, int]:
             slots = 0
         elif flag in ("--max-seq", "--prefix-cache-slots"):
             value = next(args, "")
-            if flag == "--max-seq" or name != "qwen4_fast_iq":
+            if flag == "--max-seq" or name not in IQ_BINARIES:
                 value = value.removeprefix("+")
             low, high = (17, 2**31 - 1) if flag == "--max-seq" else (0, max_slots)
             if not value.isascii() or not value.isdecimal() or not low <= int(value) <= high:
@@ -5122,10 +5125,10 @@ class _LaunchParser(argparse.ArgumentParser):
 
 def _main(cleanup: ExitStack) -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    ap = _LaunchParser(description="Tarnik OpenAI-compatible HTTP/SSE server (OpenCode ready)")
+    ap = _LaunchParser(description="Tarnik AI Inference Engine OpenAI-compatible HTTP/SSE server (OpenCode ready)")
     ap.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     ap.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
-    ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects ~/.qwen4_fast/models or ./models)")
+    ap.add_argument("--models-dir", default=None, help="Directory containing downloaded weights & tokenizer-compat (auto-detects the shared cache or ./models)")
     ap.add_argument("--tokenizer", default=None, help="Override tokenizer path (default: <models-dir>/tokenizer-compat)")
     ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto", help="Weight track")
     ap.add_argument("--iq-model", default=None, help="Explicit CUDA IQ trunk model path (.gguf or .q4iq); selects the CUDA IQ backend (requires --track auto/ud_iq4_xs/iq3_xxs)")
@@ -5247,9 +5250,10 @@ def _main(cleanup: ExitStack) -> None:
             ap.error(f"Binding to {args.host!r} requires an API key. Set --api-key or QWEN4_API_KEY.")
         bind_host = str(address)
 
-    # Resolve shared models_dir seamlessly (never misses ~/.qwen4_fast/models or ./models)
-    if args.models_dir:
-        models_dir = Path(os.path.expanduser(args.models_dir)).resolve()
+    # Prefer the existing per-user cache before local models.
+    explicit_models = args.models_dir or os.environ.get("QWEN4_MODELS_DIR")
+    if explicit_models:
+        models_dir = Path(os.path.expanduser(explicit_models)).resolve()
     else:
         if args.track in ("nvfp4", "ud_iq4_xs", "iq3_xxs"):
             cand_tracks = [args.track]
@@ -5263,10 +5267,19 @@ def _main(cleanup: ExitStack) -> None:
                     cand_tracks = ["nvfp4", "ud_iq4_xs", "iq3_xxs"]
                 elif vm >= 22000:
                     cand_tracks = ["ud_iq4_xs", "iq3_xxs"]
-        models_dir = (repo_root / "models").resolve()
         found = False
+        home = Path.home()
+        shared = home / (".qwen4_fast" if os.path.lexists(home / ".qwen4_fast") else ".tarnik")
+        models_dir = shared / "models"
+        candidates = [models_dir, repo_root / "models", home / "qwen4_fast" / "models"]
+        try:
+            saved = json.loads((shared / "state.json").read_text(encoding="utf-8")).get("models_dir")
+            if isinstance(saved, str) and Path(saved).is_absolute():
+                candidates.insert(0, Path(saved))
+        except (OSError, ValueError, AttributeError):
+            pass
         for ct in cand_tracks:
-            for c in (Path.home() / ".qwen4_fast" / "models", repo_root / "models", Path.home() / "qwen4_fast" / "models"):
+            for c in candidates:
                 compat = c / "tokenizer-compat"
                 if (c / ct).exists() and (args.tokenizer or (
                         (compat / "tokenizer.json").is_file() and (compat / "chat_template.jinja").is_file())):
@@ -5294,7 +5307,7 @@ def _main(cleanup: ExitStack) -> None:
             ap.error("--engine-cmd must name an executable")
         # Known IQ binaries have no --kv-stream (native rejects it too); other
         # custom commands are passed verbatim and may legitimately support it.
-        if cmd and Path(cmd[0]).name in ("qwen4_fast_iq", "qwen4_fast_iq.exe") and any(
+        if cmd and Path(cmd[0]).name.removesuffix(".exe") in IQ_BINARIES and any(
                 t.partition("=")[0] in ("--kv-stream", "--kv-stream-slots") for t in cmd[1:]):
             ap.error("stale --kv-stream/--kv-stream-slots in --engine-cmd; use '--kv int8 --kv-resident N' inside --engine-cmd instead")
         backend_desc = f"custom ({cmd[0]})"
@@ -5316,7 +5329,7 @@ def _main(cleanup: ExitStack) -> None:
             )
         except (ValueError, FileNotFoundError) as e:
             ap.error(str(e))
-        if Path(cmd[0]).name in ("qwen4_fast_iq", "qwen4_fast_iq.exe") and args.prefix_cache_slots > 32:
+        if Path(cmd[0]).name.removesuffix(".exe") in IQ_BINARIES and args.prefix_cache_slots > 32:
             ap.error("--prefix-cache-slots accepts at most 32 on CUDA IQ")
 
     eff_track = args.track
@@ -5488,7 +5501,7 @@ def _main(cleanup: ExitStack) -> None:
     else:
         samp_desc = "greedy (legacy/Metal)"
     print(
-        f"\n=== Tarnik fastcache ready ===\n"
+        f"\n=== Tarnik AI Inference Engine ready ===\n"
         f"  Chat UI  : {ui_url}\n"
         f"  API / v1 : {base_url}\n"
         f"  Telemetry: {ui_url}/v1/telemetry\n"

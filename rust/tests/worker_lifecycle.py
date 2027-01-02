@@ -170,7 +170,7 @@ class Lifecycle(unittest.TestCase):
             content = logfile.read_bytes()
             self.assertTrue(content.startswith(b"prior\n"))
             self.assertEqual(content.count(b"\xff"), 131072)
-            self.assertIn(b"[serve] Tarnik listening", content)
+            self.assertIn(b"[serve] Tarnik AI Inference Engine listening", content)
             self.assertIn(b"engine ready", content)
             self.assertTrue(content.endswith(b"engine stopped"))
             self.assertNotIn(b"offline-fixture", content)

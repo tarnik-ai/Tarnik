@@ -66,6 +66,7 @@ class InstallerTests(unittest.TestCase):
                 else:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertIn(f"launched {tag} --skip-run", result.stdout)
+                    self.assertTrue((Path(tmp) / ".tarnik/source/deploy.sh").is_file())
 
     @unittest.skipUnless(os.name != "nt" and shutil.which("bash"), "Bash required")
     def test_installer_never_pulls_existing_fork(self):
@@ -181,11 +182,12 @@ cp "$HOME/${url##*/}" "$out" && printf 200
             if sys.platform.startswith("linux"):
                 (root / "cargo").write_text("#!/bin/sh\nexit 1\n")
                 (root / "cargo").chmod(0o755)
-                (root / "tools/tarnik-linux-sm86.sh").write_text('test "$1" = build && echo BUILT_RUST_PAIR\n')
+                (root / "tools/tarnik-linux-sm86.sh").write_text('echo "SM86 $1"\n')
                 result = subprocess.run(["bash", "deploy.sh", "--skip-run", "--bench", "--harness", "opencode", "--build-from-source"],
                                         cwd=root, env=env, text=True, capture_output=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn("BUILT_RUST_PAIR", result.stdout)
+                self.assertIn("SM86 build", result.stdout)
+                self.assertIn("SM86 install", result.stdout)
                 self.assertEqual(target.read_bytes(), b"new")
 
     @unittest.skipUnless(shutil.which("pwsh") or shutil.which("powershell"), "PowerShell required")
@@ -263,7 +265,10 @@ foreach ($name in @('qwen4_fast_iq.exe','qwen4_fast.exe','cudart64_12.dll','cubl
     [IO.File]::WriteAllText((Join-Path $stage $name), 'release')
 }
 [IO.File]::WriteAllText((Join-Path $stage 'VERSION'), '0.5.0-rc.1')
+$current = Join-Path $InstallDir 'tarnik_iq.exe'
+[IO.File]::WriteAllText($current, 'newer')
 Install-ReleaseFiles $stage $tag
+if ([IO.File]::ReadAllText($current) -ne 'release' -or [IO.File]::ReadAllText($bin) -ne 'release') { throw 'Pinned launchers disagree' }
 if ((Read-StateBinaryTag $StateFile) -ne $tag -or [IO.File]::ReadAllText("$bin.prev") -ne 'new') { throw 'Wrong release state' }
 $stage = Join-Path $InstallDir 'failed-upgrade'
 New-Item -ItemType Directory -Path $stage | Out-Null
@@ -275,6 +280,7 @@ try { Install-ReleaseFiles $stage 'v2'; throw 'Expected swap failure' }
 catch { if ($_.Exception.Message -ne 'simulated state failure') { throw } }
 if ((Read-StateBinaryTag $StateFile) -ne $tag -or [IO.File]::ReadAllText($bin) -ne 'release') { throw 'Upgrade did not roll back' }
 if ([IO.File]::ReadAllText("$bin.prev") -ne 'new') { throw 'Rollback lost previous backup' }
+if ([IO.File]::ReadAllText($current) -ne 'release' -or [IO.File]::ReadAllText("$current.prev") -ne 'newer') { throw 'IQ rollback failed' }
 New-Item -ItemType Directory -Path (Join-Path $InstallDir 'tools') | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $InstallDir 'profiles') | Out-Null
 $dest = Join-Path $InstallDir 'tools/scaffold.py'

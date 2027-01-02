@@ -2,7 +2,7 @@
 # Tarnik modifications: verified Community updates, portable CLI, Rust server selection and Windows process checks.
 """
 Interactive CLI harness launcher, Day-2 daemon manager (`tarnik`), phone QR helper,
-and project scaffolder for qwen4_fast.
+and project scaffolder for Tarnik AI Inference Engine.
 
 Supports:
   [1] Browser Chat UI   (built-in dark web + mobile PWA at http://127.0.0.1:8080)
@@ -19,7 +19,7 @@ Also supports:
                              BEFORE downloading 25-42 GiB weights.
   --apply-choices <file>   : Boot/reuse warm server daemon, scaffold project, and launch harness.
   --phone / --lan          : Bind LAN/Tailscale with persistent Bearer token + terminal QR code.
-  --status / --stop        : Check or stop the warm background qwen4_fast daemon.
+  --status / --stop        : Check or stop the warm background Tarnik AI Inference Engine daemon.
 """
 from __future__ import annotations
 
@@ -59,7 +59,7 @@ RELEASE_FILES = {
         "qwen4_fast.exe", "qwen4_fast_iq.exe", "cublas64_12.dll", "cublasLt64_12.dll", "cudart64_12.dll",
     },
 }
-STATE_DIR = Path.home() / ".qwen4_fast"
+STATE_DIR = Path.home() / (".qwen4_fast" if os.path.lexists(Path.home() / ".qwen4_fast") else ".tarnik")
 USER_PATH = os.environ.get("PATH", os.defpath)  # Before harness discovery adds directories for this process.
 STATE_FILE = STATE_DIR / "state.json"
 SERVER_FILE = STATE_DIR / "server.json"
@@ -175,7 +175,7 @@ def _refresh_tool_path() -> None:
         Path.home() / ".local" / "bin",
         Path.home() / ".opencode" / "bin",
         Path.home() / ".claude" / "bin",
-        Path.home() / ".qwen4_fast" / "bin",
+        STATE_DIR / "bin",
     ]
     if os.name == "nt":
         appdata = os.environ.get("APPDATA")
@@ -503,14 +503,14 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         oc_cfg["model"] = f"qwen4_fast/{MODEL_ID}"
         provider = {
             "npm": "@ai-sdk/openai-compatible",
-            "name": "qwen4_fast (Local Qwen4-35B-A3B)",
+            "name": "Tarnik AI Inference Engine (Local Qwen4-35B-A3B)",
             "options": {
                 "baseURL": base_url,
                 "apiKey": "local",
             },
             "models": {
                 MODEL_ID: {
-                    "name": "Qwen4-35B-A3B (qwen4_fast)",
+                    "name": "Qwen4-35B-A3B (Tarnik AI Inference Engine)",
                     "reasoning": True,
                     "tool_call": True,
                     "limit": {
@@ -531,14 +531,14 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         existing = _load_config(models_path)
         existing.setdefault("$schema", "https://pi.dev/schemas/models.schema.json")
         provider = {
-            "name": "qwen4_fast (Local Qwen4-35B-A3B)",
+            "name": "Tarnik AI Inference Engine (Local Qwen4-35B-A3B)",
             "api": "openai-completions",
             "baseUrl": base_url,
             "apiKey": "local",
             "models": [
                 {
                     "id": MODEL_ID,
-                    "name": "Qwen4-35B-A3B (qwen4_fast)",
+                    "name": "Qwen4-35B-A3B (Tarnik AI Inference Engine)",
                     "reasoning": True,
                     "input": ["text"],
                     "contextWindow": ctx_window,
@@ -589,7 +589,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
         cfg_path = proj_cfg if project_only else Path.home() / ".codex/config.toml"
         txt = cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else ""
         txt = _upsert_toml_section(txt, "[model_providers.qwen4_fast]", [
-            'name = "qwen4_fast (Local Qwen4-35B-A3B)"',
+            'name = "Tarnik AI Inference Engine (Local Qwen4-35B-A3B)"',
             f'base_url = {json.dumps(base_url)}',
             'wire_api = "responses"',
             'stream_idle_timeout_ms = 1200000',
@@ -631,7 +631,7 @@ def write_harness_config(project_dir: Path, harness: str, base_url: str, ctx_win
     elif harness in ("cline", "api"):
         guide = project_dir / "CLIENT_SETUP.txt"
         _write_config(guide,
-            "=== Tarnik Local Endpoints ===\n"
+            "=== Tarnik AI Inference Engine Local Endpoints ===\n"
             f"OpenAI / Cline / Cursor Base URL : {base_url}\n"
             f"Anthropic (/v1/messages) Base URL: {root_url}\n"
             "API Key                          : local\n"
@@ -884,7 +884,7 @@ def _stop_manual_server(pid: int, port: int, *, rust: bool) -> bool:
             if not any(os.readlink(link) in listeners for link in (proc / "fd").iterdir()):
                 print(f"Refusing to stop PID {pid}: cannot verify listener on port {port}.")
                 return False
-            print(f"Stopping manual qwen4_fast server (PID {pid}, port {port})...")
+            print(f"Stopping manual Tarnik AI Inference Engine (PID {pid}, port {port})...")
             signal.pidfd_send_signal(fd, signal.SIGTERM)
             if not select.select([fd], [], [], 10)[0]:
                 print(f"PID {pid} still running after stop request.")
@@ -894,7 +894,7 @@ def _stop_manual_server(pid: int, port: int, *, rust: bool) -> bool:
     except (OSError, OverflowError) as e:
         print(f"Cannot stop manual server PID {pid}: {type(e).__name__}")
         return False
-    print("✓ Stopped manual qwen4_fast server.")
+    print("✓ Stopped manual Tarnik AI Inference Engine.")
     return True
 
 
@@ -922,7 +922,7 @@ def stop_daemon(*, allow_manual: bool = False, port_override: Optional[int] = No
             return _stop_manual_server(health_pid, port, rust=data.get("server") == "rust")
         # Group signals are reserved for a recorded daemon launched with start_new_session.
         if not pid or health_pid != pid:
-            print(f"Refusing to stop: recorded PID {pid or 'none'} does not match live qwen4_fast PID {health_pid or 'none'} on port {port} (possible PID reuse); state unchanged.")
+            print(f"Refusing to stop: recorded PID {pid or 'none'} does not match live Tarnik AI Inference Engine PID {health_pid or 'none'} on port {port} (possible PID reuse); state unchanged.")
             return False
         if not _is_pid_alive(pid):
             print(f"Refusing to stop: PID {pid} answered /health but is not signalable; state unchanged.")
@@ -937,12 +937,12 @@ def stop_daemon(*, allow_manual: bool = False, port_override: Optional[int] = No
                 return False
     elif not pid or _is_pid_alive(pid) is False:
         SERVER_FILE.unlink(missing_ok=True)
-        print("No running qwen4_fast server daemon found.")
+        print("No running Tarnik AI Inference Engine daemon found.")
         return True
     else:
-        print(f"Refusing to stop unverified PID {pid}: /health on port {port} unavailable or not qwen4_fast; state unchanged.")
+        print(f"Refusing to stop unverified PID {pid}: /health on port {port} unavailable or not Tarnik AI Inference Engine; state unchanged.")
         return False
-    print(f"Stopping qwen4_fast server daemon (PID {pid}, port {port})...")
+    print(f"Stopping Tarnik AI Inference Engine daemon (PID {pid}, port {port})...")
     try:
         if os.name == "nt":
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -1043,7 +1043,7 @@ def show_daemon_status(port_override: Optional[int] = None) -> None:
     key = _recorded_key(info, port)
     st, data = probe_qwen4_health(host, port, api_key=key)
     if st != "qwen4_fast":
-        print(f"qwen4_fast server daemon is NOT running (checked {host}:{port}). Start anytime with: {_cli_hint()}")
+        print(f"Tarnik AI Inference Engine daemon is NOT running (checked {host}:{port}). Start anytime with: {_cli_hint()}")
         return
 
     telem = probe_qwen4_telemetry(host, port, api_key=key)
@@ -1062,12 +1062,18 @@ def show_daemon_status(port_override: Optional[int] = None) -> None:
         samp_str = "unknown"
 
     lines = [
-        "✓ qwen4_fast daemon is RUNNING",
+        "✓ Tarnik AI Inference Engine daemon is RUNNING",
         f"  URL      : {_server_url(host, port)} (API: /v1, /v1/messages, /v1/responses, /v1/telemetry)",
         f"  Backend  : {backend}",
     ]
     if data.get("server") == "rust":
         lines.append("  Server   : Rust")
+    if telem.get("host_runtime") in ("rust", "cpp"):
+        lines.append("  Host     : " + ("Rust" if telem["host_runtime"] == "rust" else "C++"))
+    if info.get("pid") == pid and info.get("engine"):
+        lines.append(f"  Engine   : {info['engine']}")
+    if telem.get("engine_version"):
+        lines.append(f"  Version  : {telem['engine_version']}")
     vram_str = _format_vram_line(telem)
     if vram_str:
         lines.append(f"  Memory   : {vram_str}")
@@ -1120,7 +1126,7 @@ def _check_daemon_identity(data: Dict[str, Any], track: str, prec_flag: str, mod
     if api_key and data.get("api_key_valid") is not True:
         mismatches.append("API key")
     if mismatches:
-        sys.exit(f"ERROR: Cannot establish a matching qwen4_fast daemon on port {port} "
+        sys.exit(f"ERROR: Cannot establish a matching Tarnik AI Inference Engine daemon on port {port} "
                  f"(different or unknown {', '.join(mismatches)}). "
                  "Stop the existing server explicitly or choose another port.")
 
@@ -1215,7 +1221,7 @@ def start_or_reuse_daemon(
             if value is not None and value != data.get(name):
                 print(f"Warning: warm server {name}={data.get(name, 'unknown')}, requested {value}. "
                       "Keeping the running server. Stop it explicitly to change settings.", file=sys.stderr)
-        print(f"  ✓ Reusing warm qwen4_fast server on {_server_url(host, port)} ({data.get('backend', 'ready')})", flush=True)
+        print(f"  ✓ Reusing warm Tarnik AI Inference Engine on {_server_url(host, port)} ({data.get('backend', 'ready')})", flush=True)
         return port, data, False
 
     if st == "other":
@@ -1253,7 +1259,7 @@ def start_or_reuse_daemon(
     else:
         popen_kw["start_new_session"] = True
 
-    print(f"  Starting local Qwen4-35B-A3B engine on {_server_url(host, port)} (streaming boot log)...", flush=True)
+    print(f"  Starting Tarnik AI Inference Engine on {_server_url(host, port)} (streaming boot log)...", flush=True)
     with open(SERVER_LOG, "w", encoding="utf-8") as log_f:
         try:
             proc = subprocess.Popen(serve_cmd, stdout=log_f, **popen_kw)
@@ -1282,7 +1288,7 @@ def start_or_reuse_daemon(
 
             if proc.poll() is not None:
                 tail = "\n".join(SERVER_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
-                sys.exit(f"\nERROR: qwen4_fast server exited during boot (code {proc.returncode}). Log ({SERVER_LOG}):\n{tail}")
+                sys.exit(f"\nERROR: Tarnik AI Inference Engine exited during boot (code {proc.returncode}). Log ({SERVER_LOG}):\n{tail}")
 
             cur_st, cur_data = probe_qwen4_health(host, port, timeout=1.0, api_key=api_key)
             if cur_st == "qwen4_fast":
@@ -1290,6 +1296,8 @@ def start_or_reuse_daemon(
                                        server=server, pid=proc.pid)
                 record.update(track=cur_data["track"], precision=cur_data.get("precision"),
                               max_seq=int(cur_data.get("max_seq") or 65536))
+                if record["track"] in ("iq3_xxs", "ud_iq4_xs") and sys.platform != "darwin":
+                    record["engine"] = _iq_binary(engine_dir).name
                 _save_json(SERVER_FILE, record)
                 accepted = True
                 return port, cur_data, True
@@ -1379,7 +1387,7 @@ def launch_harness_session(
     cli = _cli_hint()
 
     if harness == "browser":
-        print(f"\n=== Tarnik Browser Chat ready at {root_url} ===", flush=True)
+        print(f"\n=== Tarnik AI Inference Engine chat ready at {root_url} ===", flush=True)
         if phone and api_key:
             print_phone_access_info(port, api_key)
         elif os.environ.get("SSH_CONNECTION"):
@@ -1476,11 +1484,11 @@ def _connect_preview_spec(
             "provider": {
                 "qwen4_fast": {
                     "npm": "@ai-sdk/openai-compatible",
-                    "name": "qwen4_fast (Local Qwen4-35B-A3B)",
+                    "name": "Tarnik AI Inference Engine (Local Qwen4-35B-A3B)",
                     "options": {"baseURL": base_url, "apiKey": "local"},
                     "models": {
                         MODEL_ID: {
-                            "name": "Qwen4-35B-A3B (qwen4_fast)",
+                            "name": "Qwen4-35B-A3B (Tarnik AI Inference Engine)",
                             "reasoning": True,
                             "tool_call": True,
                             "limit": {"context": ctx_window, "output": max_out},
@@ -1524,7 +1532,7 @@ def _connect_preview_spec(
         toml_preview = (
             "# ~/.codex/config.toml (non-clobbering upsert)\n"
             "[model_providers.qwen4_fast]\n"
-            'name = "qwen4_fast (Local Qwen4-35B-A3B)"\n'
+            'name = "Tarnik AI Inference Engine (Local Qwen4-35B-A3B)"\n'
             f'base_url = "{base_url}"\n'
             'wire_api = "responses"\n'
             'stream_idle_timeout_ms = 1200000\n\n'
@@ -1546,14 +1554,14 @@ def _connect_preview_spec(
             "$schema": "https://pi.dev/schemas/models.schema.json",
             "providers": {
                 "qwen4_fast": {
-                    "name": "qwen4_fast (Local Qwen4-35B-A3B)",
+                    "name": "Tarnik AI Inference Engine (Local Qwen4-35B-A3B)",
                     "api": "openai-completions",
                     "baseUrl": base_url,
                     "apiKey": "local",
                     "models": [
                         {
                             "id": MODEL_ID,
-                            "name": "Qwen4-35B-A3B (qwen4_fast)",
+                            "name": "Qwen4-35B-A3B (Tarnik AI Inference Engine)",
                             "reasoning": True,
                             "input": ["text"],
                             "contextWindow": ctx_window,
@@ -2034,7 +2042,7 @@ def _disk_free_gib(path: Path) -> Optional[float]:
 
 def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     """Handle `tarnik doctor` — crisp diagnostic table of hardware, binary, weights, harnesses & live server."""
-    ap = argparse.ArgumentParser(prog="tarnik doctor", description="Run Tarnik environment and server diagnostics.")
+    ap = argparse.ArgumentParser(prog="tarnik doctor", description="Run Tarnik AI Inference Engine environment and server diagnostics.")
     ap.add_argument("--port", type=_daemon_port, default=0, help="Override local server port to inspect")
     ap.add_argument("--models-dir", default=None, help="Override models directory to check")
     args = ap.parse_args(argv)
@@ -2050,26 +2058,25 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     saved_track = st_data.get("track", "auto")
     if gpu.get("kind") == "metal":
         w_track = "iq3_xxs"
-        expected_bins = [repo_root / "qwen4_fast_metal"]
     elif saved_track == "nvfp4" or (saved_track == "auto" and gpu.get("kind") == "cuda" and gpu.get("cc_raw") == "12.0" and gpu.get("vram_total_mb", 0) >= 28000):
         w_track = "nvfp4"
-        ext = ".exe" if os.name == "nt" else ""
-        expected_bins = [repo_root / f"qwen4_fast{ext}", repo_root / f"qwen4_fast_iq{ext}"]
     elif saved_track == "ud_iq4_xs" or (saved_track == "auto" and gpu.get("kind") == "cuda" and gpu.get("vram_total_mb", 0) >= 22000):
         w_track = "ud_iq4_xs"
-        ext = ".exe" if os.name == "nt" else ""
-        expected_bins = [repo_root / f"qwen4_fast_iq{ext}", repo_root / f"qwen4_fast{ext}"]
     else:
         w_track = "iq3_xxs"
-        ext = ".exe" if os.name == "nt" else ""
-        expected_bins = [repo_root / f"qwen4_fast_iq{ext}", repo_root / f"qwen4_fast{ext}"]
+    ext = ".exe" if os.name == "nt" else ""
+    expected_bins = [repo_root / f"qwen4_fast{ext}"]
+    if gpu.get("kind") == "metal":
+        expected_bins = [repo_root / "qwen4_fast_metal"]
+    elif w_track != "nvfp4":
+        expected_bins = [_iq_binary(repo_root)]
 
     # Verify cached weights via download_weights.py --resolve-only
     dl_script = repo_root / "tools" / "download_weights.py"
     resolve_info: Dict[str, Any] = {}
+    explicit_md = args.models_dir or os.environ.get("QWEN4_MODELS_DIR") or st_data.get("models_dir")
     if dl_script.exists():
         rcmd = [sys.executable, str(dl_script), "--track", w_track, "--resolve-only"]
-        explicit_md = args.models_dir or st_data.get("models_dir")
         if explicit_md:
             rcmd.extend(["--models-dir", str(explicit_md)])
         try:
@@ -2078,7 +2085,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
         except Exception:
             resolve_info = {}
 
-    models_dir = Path(resolve_info.get("models_dir") or args.models_dir or st_data.get("models_dir") or (STATE_DIR / "models"))
+    models_dir = Path(resolve_info.get("models_dir") or explicit_md or (STATE_DIR / "models")).expanduser().absolute()
     free_gib = _disk_free_gib(models_dir)
 
     rows: List[Tuple[str, str]] = []
@@ -2108,25 +2115,47 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
 
     # 4. Models Dir & Disk Free
     disk_str = f"{free_gib:.1f} GiB free" if free_gib is not None else "disk free unknown"
+    rows.append(("Installation", str(repo_root)))
+    rows.append(("Data Dir", str(STATE_DIR) + (" (legacy)" if STATE_DIR.name == ".qwen4_fast" else "")))
     rows.append(("Models Dir", f"{models_dir} ({disk_str})"))
 
-    # 5. Cached Weights
-    if resolve_info.get("manifest_verified"):
-        c_bytes = int(resolve_info.get("cached_bytes") or 0)
-        sz_str = f"{c_bytes / (1024 ** 3):.2f} GiB" if c_bytes > 0 else "complete"
-        rows.append(("Weights Cache", f"✓ {w_track} sizes match ({sz_str})"))
-    elif resolve_info.get("cached"):
-        rows.append(("Weights Cache", f"✓ {w_track} core files present (manifest unverified)"))
+    # 5. Report the cache layout and the file the link actually addresses.
+    cache = models_dir / w_track
+    rows.append(("Weights Cache", str(cache)))
+    if resolve_info.get("main_model"):
+        model = Path(resolve_info["main_model"])
+        try:
+            target = model.resolve(strict=True)
+        except (OSError, RuntimeError):
+            reason = "Broken link" if model.is_symlink() else "Missing or inaccessible"
+            rows.append(("Main Model", f"! {reason}: {model}"))
+        else:
+            rows.append(("Main Model Dir", str(target.parent)))
+            rows.append(("Main Model File", target.name))
+            if target != model:
+                rows.append(("Model Link", str(model)))
+    if not resolve_info:
+        rows.append(("Weights Status", "! Could not inspect the weights cache"))
     else:
-        rows.append(("Weights Cache", f"! {w_track} not downloaded yet (run `bash deploy.sh` or `tarnik`)"))
+        status = "✓ Core files present" if resolve_info.get("cached") else "! Core files missing or incomplete"
+        rows.append(("Weights Status", status))
+        if resolve_info.get("manifest_verified"):
+            size = int(resolve_info["cached_bytes"]) / (1024 ** 3)
+            manifest = f"✓ File sizes match .complete.json ({size:.2f} GiB)"
+        elif os.path.lexists(cache / ".complete.json"):
+            manifest = "! Invalid .complete.json or file sizes do not match"
+        else:
+            manifest = "No .complete.json · file sizes not verified"
+        rows.append(("Manifest", manifest))
 
     # 6. Engine Binary + GEN_S + release tag
-    if _sm86_default(repo_root, w_track):
-        expected_bins.insert(0, _rust_server(repo_root).with_name("qwen4_fast_iq"))
+    paired = _sm86_default(repo_root, w_track)
+    if paired:
+        expected_bins = [_iq_binary(_rust_server(repo_root).parent)]
     found_bins = [b for b in expected_bins if b.is_file()]
     if found_bins:
         primary_bin = found_bins[0]
-        rel_tag = ("local Rust Host" if primary_bin.parent != repo_root else
+        rel_tag = ("local Rust Host" if paired else
                    _installed_tag(repo_root, st_data.get("binary_release_repo", ""), primary_bin.name) or "untracked")
         sz_mb = primary_bin.stat().st_size / (1024 * 1024)
         gen_s = _binary_supports_sampling(primary_bin)
@@ -2134,7 +2163,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
         rows.append(("Engine Binary", f"{primary_bin} ({sz_mb:.1f} MiB)"))
         rows.append(("Binary Caps", f"{samp_lbl} · release={rel_tag}"))
     else:
-        rows.append(("Engine Binary", f"✗ missing ({expected_bins[0].name})"))
+        rows.append(("Engine Binary", f"✗ missing ({expected_bins[0]})"))
 
     # 7. CLI Shim
     shim_p = _shim_path()
@@ -2157,7 +2186,7 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     )
     if missing_h:
         h_str += f"  (available via `tarnik connect`: {', '.join(missing_h)})"
-    rows.append(("Harnesses", h_str))
+    rows.append(("Harnesses assistant", h_str))
 
     # 9. Live Server /health + /v1/telemetry
     host = srv_info.get("host") or "127.0.0.1"
@@ -2190,9 +2219,9 @@ def cmd_doctor(repo_root: Path, argv: List[str]) -> None:
     else:
         rows.append(("Server Health", f"· not running on port {port} (start anytime with: {_cli_hint()})"))
 
-    print("=== Tarnik Doctor ===", flush=True)
+    print("=== Tarnik AI Inference Engine Doctor ===", flush=True)
     for k, v in rows:
-        print(f"  {k:<15s}: {v}", flush=True)
+        print(f"  {k:<20s}: {v}", flush=True)
 
 
 def _platform_release_asset_name() -> Optional[str]:
@@ -2301,6 +2330,8 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     ap.add_argument("--force", action="store_true", help="Re-download and install even if recorded release tag matches")
     args = ap.parse_args(argv)
 
+    if not args.check and (repo_root / ".tarnik-sm86").is_file():
+        ap.error("Update the complete installation with bash tools/tarnik-linux-sm86.sh install from source.")
     # The installed command remains bound to one source directory.
     install_dir = os.environ.get("QWEN4_DIR")
     if install_dir and Path(os.path.expanduser(install_dir)).resolve() != repo_root.resolve():
@@ -2349,7 +2380,8 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
     assets = rel.get("assets") or []
 
     up_to_date = current_tag == latest_tag and all(
-        (repo_root / name).is_file() for name in RELEASE_FILES.get(asset_name, ())
+        (_iq_binary(repo_root) if name.startswith("qwen4_fast_iq") else repo_root / name).is_file()
+        for name in RELEASE_FILES.get(asset_name, ())
     )
 
     target_asset = next((a for a in assets if isinstance(a, dict) and a.get("name") == asset_name), None)
@@ -2358,7 +2390,7 @@ def cmd_update(repo_root: Path, argv: List[str]) -> None:
         None,
     )
 
-    print("=== Tarnik Update ===", flush=True)
+    print("=== Tarnik AI Inference Engine Update ===", flush=True)
     print(f"  Install path    : {repo_root}", flush=True)
     print(f"  Current version : {current_tag or 'untracked (local build or pre-v0.3.0)'}", flush=True)
     print(f"  Target release  : {latest_tag}" + (f" ({published_at})" if published_at else ""), flush=True)
@@ -2434,6 +2466,10 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
         files = _safe_extract_archive(archive_path, extract_dir)
         runtime = RELEASE_FILES[asset_name]
         names = {p.name for p in files}
+        ext = ".exe" if asset_name.endswith(".zip") else ""
+        old_iq, new_iq = "qwen4_fast_iq" + ext, "tarnik_iq" + ext
+        if old_iq in runtime and new_iq in names:
+            runtime = (runtime - {old_iq}) | {new_iq}
         if (len(names) != len(files) or any(p.parent != extract_dir for p in files) or
                 not runtime <= names or names - runtime - {"VERSION", "LICENSE", "THIRD_PARTY_NOTICES.md"}):
             raise ValueError(f"Unexpected or missing files in {asset_name}.")
@@ -2446,6 +2482,9 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
         raise ConfigError(f"Failed to extract {asset_name}: {e}") from e
 
     installed = [repo_root / src.name for src in extracted_files]
+    # A pinned older release must replace the worker preferred by the launcher.
+    if old_iq in runtime and (repo_root / new_iq).exists():
+        installed[installed.index(repo_root / old_iq)] = repo_root / new_iq
     backed_up = [(dest.with_name(dest.name + ".prev"), dest) for dest in installed if dest.exists()]
     swaps = list(zip(extracted_files, installed))
     swaps.extend((tmp_dir / prev.name, prev) for prev, _ in backed_up)
@@ -2479,7 +2518,7 @@ def _install_release(repo_root: Path, archive_path: Path, sums_txt: str, release
                 srv_info.get("host") or "127.0.0.1", srv_port, timeout=1.0,
                 api_key=_recorded_key(srv_info, srv_port))[0] == "qwen4_fast"
         if was_running:
-            print("  Active qwen4_fast daemon detected — stopping cleanly before binary swap...", flush=True)
+            print("  Active Tarnik AI Inference Engine daemon detected — stopping cleanly before binary swap...", flush=True)
             if not stop_daemon():
                 sys.exit("Update aborted because the server could not be stopped.")
 
@@ -2562,7 +2601,15 @@ def install_cli_shims(repo_root: Path, py_bin: str) -> Path:
 
 
 def _rust_server(repo_root: Path) -> Path:
-    return repo_root / "rust/target/release" / ("tarnik-server.exe" if os.name == "nt" else "tarnik-server")
+    directory = repo_root if (repo_root / ".tarnik-sm86").is_file() else repo_root / "rust/target/release"
+    return directory / ("tarnik-server.exe" if os.name == "nt" else "tarnik-server")
+
+
+def _iq_binary(directory: Path) -> Path:
+    ext = ".exe" if os.name == "nt" else ""
+    current = directory / f"tarnik_iq{ext}"
+    legacy = directory / f"qwen4_fast_iq{ext}"
+    return legacy if not current.exists() and legacy.is_file() else current
 
 
 def _sm86_default(repo_root: Path, track: str) -> bool:
@@ -2578,7 +2625,7 @@ def _sm86_default(repo_root: Path, track: str) -> bool:
     if not version or actual.partition("\n")[0] != version:
         return False
     expected = version + "\n"
-    for program in (server.with_name("tarnik"), server, server.with_name("qwen4_fast_iq")):
+    for program in (server.with_name("tarnik"), server, _iq_binary(server.parent)):
         if not program.is_file() or not os.access(program, os.X_OK):
             raise ConfigError(f"Missing {program}. Rebuild with bash tools/tarnik-linux-sm86.sh build or use --python.")
         expected += f"{_sha256_file(program)}  {program.name}\n"
@@ -2697,7 +2744,7 @@ def main() -> None:
 
     ap = argparse.ArgumentParser(
         prog="tarnik",
-        description="Tarnik Community launcher and server manager",
+        description="Tarnik AI Inference Engine launcher and server manager",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "Commands:\n"
@@ -2722,7 +2769,7 @@ def main() -> None:
             "  tarnik hardware                 Probe the selected device\n"
         ),
     )
-    ap.add_argument("--models-dir", default=None, help="Path to models directory (auto-detects ~/.qwen4_fast/models or ./models)")
+    ap.add_argument("--models-dir", default=None, help="Path to models directory (auto-detects shared or local models)")
     ap.add_argument("--track", choices=["auto", "nvfp4", "ud_iq4_xs", "iq3_xxs", "metal"], default="auto")
     ap.add_argument("--fp6", action="store_true")
     ap.add_argument("--fp4", action="store_true")
@@ -2818,7 +2865,7 @@ def main() -> None:
         return
 
     # Resolve models_dir cleanly without ever duplicating weights
-    models_dir = args.models_dir or prev.get("models_dir")
+    models_dir = args.models_dir or os.environ.get("QWEN4_MODELS_DIR") or prev.get("models_dir")
     if not models_dir:
         try:
             sys.path.insert(0, str(repo_root / "tools"))
@@ -2827,7 +2874,7 @@ def main() -> None:
             p, _ = dw.resolve_models_dir(None, t, repo_root)
             models_dir = str(p)
         except Exception:
-            models_dir = str(repo_root / "models")
+            models_dir = str(STATE_DIR / "models")
 
     models_dir = str(Path(models_dir).expanduser().resolve())
     bind_host = "0.0.0.0" if phone else args.host

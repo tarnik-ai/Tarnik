@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Compile multi-arch Tarnik IQ (qwen4_fast_iq, sm_80 + sm_86 + sm_89 + sm_90 + sm_120) and Blackwell (qwen4_fast, sm_120a)
+      - name: Compile multi-arch Tarnik IQ (tarnik_iq, sm_80 + sm_86 + sm_89 + sm_90 + sm_120) and Blackwell (qwen4_fast, sm_120a)
         shell: bash
         run: |
           export PATH="/usr/local/cuda/bin:${PATH}"
@@ -33,15 +33,15 @@ jobs:
             -gencode arch=compute_89,code=sm_89 \
             -gencode arch=compute_90,code=sm_90 \
             -gencode arch=compute_120,code=sm_120 \
-            csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+            csrc/engine_iq.cu -lcublas -o tarnik_iq
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc \
             -DQWEN4_BUILD_VERSION="\"${STAMP}\"" \
             -gencode=arch=compute_120a,code=sm_120a \
             -Xcompiler -fopenmp \
             csrc/engine.cu -o qwen4_fast -lcudart -lcublasLt
-          ./qwen4_fast_iq --version | grep -Fx "version: $STAMP"
+          ./tarnik_iq --version | grep -Fx "version: $STAMP"
           ./qwen4_fast --version | grep -Fx "version: $STAMP"
-          tar -czf qwen4_fast-linux-x86_64.tar.gz qwen4_fast_iq qwen4_fast VERSION LICENSE THIRD_PARTY_NOTICES.md
+          tar -czf qwen4_fast-linux-x86_64.tar.gz tarnik_iq qwen4_fast VERSION LICENSE THIRD_PARTY_NOTICES.md
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -79,7 +79,7 @@ jobs:
             -gencode arch=compute_89,code=sm_89 ^
             -gencode arch=compute_90,code=sm_90 ^
             -gencode arch=compute_120,code=sm_120 ^
-            csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe
+            csrc\engine_iq.cu -lcublas -o tarnik_iq.exe
           if errorlevel 1 exit /b 1
           nvcc -O3 -std=c++17 --use_fast_math -Icsrc -include build_stamp.h ^
             -gencode=arch=compute_120a,code=sm_120a ^
@@ -89,14 +89,14 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist_win | Out-Null
-          Copy-Item qwen4_fast_iq.exe, qwen4_fast.exe, VERSION, LICENSE, THIRD_PARTY_NOTICES.md dist_win\
+          Copy-Item tarnik_iq.exe, qwen4_fast.exe, VERSION, LICENSE, THIRD_PARTY_NOTICES.md dist_win\
           $cudaBin = Join-Path $env:CUDA_PATH "bin"
           foreach ($dll in @("cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")) {
             $p = Join-Path $cudaBin $dll
             if (-not (Test-Path $p)) { throw "Missing runtime DLL $dll" }
             Copy-Item $p dist_win\
           }
-          foreach ($exe in @("qwen4_fast_iq.exe", "qwen4_fast.exe")) {
+          foreach ($exe in @("tarnik_iq.exe", "qwen4_fast.exe")) {
             $version = & ".\dist_win\$exe" --version
             if ($LASTEXITCODE -ne 0 -or $version -cne "version: $env:STAMP") { throw "Bad build identity for $exe" }
           }

@@ -1,4 +1,4 @@
-# Tarnik Rust server
+# Tarnik AI Inference Engine Rust server
 
 The server speaks the [native worker protocol](../docs/native-stdin.md).
 By default it reuses one local engine, a local Qwen tokenizer and the bundled chat UI.
@@ -14,14 +14,14 @@ worker, tokenizer and model switch.
 ## CLI and profiles
 
 The CLI and server share the `tarnik-launch` resolver and TOML profiles.
-[Tarnik Studio](https://github.com/tarnik-ai/tarnik-studio) is a separate desktop
+[Tarnik AI Studio](https://github.com/tarnik-ai/tarnik-studio) is a separate desktop
 application. This workspace contains no desktop GUI or Slint dependency.
-The source launcher installs `tarnik` and the `qwen4` compatibility alias. Run
-`python3 tools/scaffold.py --install-shim` with your installation's interpreter.
-Add `~/.local/bin` to PATH on Linux and macOS, or `%USERPROFILE%\.qwen4_fast\bin`
-on Windows. To add `preview`, `profiles`, `import` and `hardware`, build in the
-standard release directory. On Linux SM86 use the [paired build](../tools/tarnik-linux-sm86.sh)
-instead of replacing individual executables.
+For Linux SM86, build and then run `bash tools/tarnik-linux-sm86.sh install`.
+The versioned user installation includes `tarnik`, the permanent `qwen4` alias,
+`tarnik_iq`, the server, profiles and Python tools. See the [upgrade and rollback guide](../README.md#install-the-cli-from-main).
+For other source builds, run `python3 tools/scaffold.py --install-shim` with the project interpreter.
+Add `~/.local/bin` to PATH on Linux and macOS. On Windows add the `bin` directory
+under `%USERPROFILE%\.tarnik` or the existing `%USERPROFILE%\.qwen4_fast`.
 
 ```sh
 cargo build --manifest-path rust/Cargo.toml --locked --release -p tarnik-cli -p tarnik-server
@@ -50,7 +50,7 @@ server=rust/target/release/tarnik-server
 
 Cargo builds the server only. For [CPU checks without a device or weights](#reproduce-on-linux-without-a-gpu), run `bash rust/check.sh` on Linux.
 
-The following CUDA IQ preview needs a native `qwen4_fast_iq` executable
+The following CUDA IQ preview needs a native `tarnik_iq` or legacy `qwen4_fast_iq` executable
 (`.exe` on Windows) in the repository root and the `models/tokenizer-compat/`
 directory. On Apple Silicon use the Metal executable and `--track metal`.
 Built-in launch plans can query device information.
@@ -118,7 +118,7 @@ tarnik stop --port 18080
 A user can run one managed daemon at a time. Stop it before switching ports.
 Use ports 1–65535 for background commands. Foreground servers still accept
 port 0 for an OS-assigned port. `tarnik chat --rust` and `tarnik opencode --rust`
-use the same daemon. The launcher writes `~/.qwen4_fast/server.log` and opens the browser for
+use the same daemon. The launcher writes `server.log` in `~/.tarnik` or the existing `~/.qwen4_fast` and opens the browser for
 `chat`. For a foreground Qwen session, pass `--open` to launch the desktop
 browser after the worker is ready. It uses the bound port, including any
 fallback selected by `--auto-port`. On Linux this requires a graphical

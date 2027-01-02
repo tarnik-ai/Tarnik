@@ -4,7 +4,7 @@ The engines target Qwen4-35B-A3B with 40 layers, hidden size 2,048, vocabulary s
 
 | Engine | Release build targets | Main model and DFlash2 | Separate PLE table | Native KV modes |
 | --- | --- | --- | --- | --- |
-| CUDA IQ · `qwen4_fast_iq` | Linux and Windows x86-64, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120` | Q4IQ v1 or [compatible GGUF v3](gguf-trunk.md) main model. Q4IQ draft in Q4_0 or Q8_0. | GGUF IQ4_NL, Q8_0 or BF16. `--ple-io ram` or `direct`. | `auto`, `bf16`, `int8`, `int4`, experimental `k8v4` |
+| CUDA IQ · `tarnik_iq` (legacy `qwen4_fast_iq`) | Linux and Windows x86-64, `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120` | Q4IQ v1 or [compatible GGUF v3](gguf-trunk.md) main model. Q4IQ draft in Q4_0 or Q8_0. | GGUF IQ4_NL, Q8_0 or BF16. `--ple-io ram` or `direct`. | `auto`, `bf16`, `int8`, `int4`, experimental `k8v4` |
 | CUDA NVFP4 · `qwen4_fast` | Linux and Windows x86-64, `sm_120a` for [compute capability 12.0](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html) | Q4B v1 main and draft bundles. Both required even in `nospec`. `--fp4` and `--fp6` select execution modes on the same bundles. | FP8 in `--ple-dir` with 128 logical shards across one or more `.safetensors` files. | `auto`, `bf16`, `fp8`, `int4` |
 | Metal · `qwen4_fast_metal` | Apple Silicon, arm64, Metal 3.1 | Q4IQ main and draft. Output head kernels cover Q6_K, Q8_0, Q4_K, Q5_K or IQ4_XS. | IQ4_NL GGUF only. | `auto`, `bf16`, `int8`, `int4` |
 

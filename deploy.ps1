@@ -15,7 +15,7 @@
     3. Syncs launcher scripts to the installed release tag (serve.py, scaffold.py, download_weights.py, chat_ui.html).
     4. Collects your client/harness, project folder, and phone QR choices (~8s)
        and installs missing CLI tools before the big weight download.
-    5. Downloads weights into a shared cache (~/.qwen4_fast/models) with true GiB / MB/s / ETA
+    5. Downloads weights into a shared cache (~/.tarnik/models or existing ~/.qwen4_fast/models) with true GiB / MB/s / ETA
        and automatic resume (never downloads twice even if re-run or re-cloned).
 #>
 
@@ -195,7 +195,13 @@ function Backup-AndSwapFile([string]$SrcFile, [string]$DestFile) {
 }
 
 function Install-ReleaseFiles([string]$StageDir, [string]$Tag) {
-    $files = @("qwen4_fast_iq.exe", "qwen4_fast.exe", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
+    $iq = if (Test-Path -LiteralPath (Join-Path $StageDir "tarnik_iq.exe")) { "tarnik_iq.exe" } else { "qwen4_fast_iq.exe" }
+    $files = @($iq, "qwen4_fast.exe", "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll")
+    # Pinned launchers use the historical filename. Keep both entry points in sync on downgrade.
+    if ($iq -eq "qwen4_fast_iq.exe" -and (Test-Path -LiteralPath (Join-Path $InstallDir "tarnik_iq.exe"))) {
+        [IO.File]::Copy((Join-Path $StageDir $iq), (Join-Path $StageDir "tarnik_iq.exe"))
+        $files += "tarnik_iq.exe"
+    }
     $versionPath = Join-Path $StageDir "VERSION"
     if ((Test-Path -LiteralPath $versionPath) -and $Tag.StartsWith("v") -and
         ("v" + [IO.File]::ReadAllText($versionPath).Trim()) -cne $Tag) {
@@ -281,13 +287,17 @@ function Sync-ReleaseLaunchers([string]$Tag) {
 $RepoOwner    = if ($env:QWEN4_REPO_OWNER) { $env:QWEN4_REPO_OWNER } else { "tarnik-ai" }
 $RepoName     = if ($env:QWEN4_REPO_NAME)  { $env:QWEN4_REPO_NAME }  else { "Tarnik" }
 $HfRepo       = if ($env:QWEN4_HF_REPO)    { $env:QWEN4_HF_REPO }    else { "chenwainuo/Qwen4-35B-A3B-qwen4_fast" }
-$InstallDir   = if ($env:QWEN4_DIR)        { $env:QWEN4_DIR }        else { Join-Path $HOME "qwen4_fast" }
+$StateDir = Join-Path $HOME ".qwen4_fast"
+if (-not (Test-Path -LiteralPath $StateDir)) { $StateDir = Join-Path $HOME ".tarnik" }
+$InstallDir = if ($env:QWEN4_DIR) { $env:QWEN4_DIR }
+              elseif (Test-Path -LiteralPath (Join-Path $HOME "qwen4_fast")) { Join-Path $HOME "qwen4_fast" }
+              else { Join-Path $StateDir "source" }
 $Port         = if ($env:QWEN4_PORT)       { $env:QWEN4_PORT }       else { "8080" }
 $PinnedTag    = if ($env:QWEN4_RELEASE_TAG) { $env:QWEN4_RELEASE_TAG.Trim() } else { "" }
 $ForceUpgrade = ($env:QWEN4_FORCE_BINARY_UPDATE -eq "1") -or ($CliArgs -contains "--force-upgrade") -or ($CliArgs -contains "-ForceUpgrade")
 
 Write-Host ""
-Write-Host "=== Tarnik Windows Setup ===" -ForegroundColor Green
+Write-Host "=== Tarnik AI Inference Engine Windows Setup ===" -ForegroundColor Green
 
 function Select-VisibleGpu {
     param([string[]]$Rows, $Mask)
@@ -413,7 +423,6 @@ if (-not $Py) {
 }
 
 # 4. Locate persisted binary version and setup choices file.
-$StateDir = Join-Path $HOME ".qwen4_fast"
 New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
 $StateFile = Join-Path $StateDir "state.json"
 $ChoicesFile = Join-Path $StateDir "pending_choices.json"
@@ -429,6 +438,8 @@ if ($LASTEXITCODE -ne 0) {
     Assert-Ok "Checking tokenizer inference"
 }
 
+if ($Track -ne "nvfp4" -and ((Test-Path -LiteralPath (Join-Path $InstallDir "tarnik_iq.exe")) -or
+    -not (Test-Path -LiteralPath (Join-Path $InstallDir "qwen4_fast_iq.exe")))) { $BinName = "tarnik_iq.exe" }
 $BinPath = Join-Path $InstallDir $BinName
 $InstalledTag = Read-StateBinaryTag $StateFile
 $ReleaseInfo = Resolve-LatestRelease -Owner $RepoOwner -Name $RepoName -PinnedTag $PinnedTag
@@ -494,6 +505,9 @@ if ($NeedDownload) {
             New-Item -ItemType Directory -Path $stageDir | Out-Null
             Expand-Archive -LiteralPath $zipPath -DestinationPath $stageDir
             Install-ReleaseFiles -StageDir $stageDir -Tag $ReleaseInfo.Tag
+            if ($Track -ne "nvfp4") {
+                $BinName = if (Test-Path -LiteralPath (Join-Path $InstallDir "tarnik_iq.exe")) { "tarnik_iq.exe" } else { "qwen4_fast_iq.exe" }
+            }
             $downloaded = $true
             Write-Host "  Ready: $BinName ($($ReleaseInfo.Tag))" -ForegroundColor Green
         } finally {
@@ -527,11 +541,12 @@ if ($NeedDownload) {
             $stamp = [IO.Path]::GetTempFileName()
             try {
                 [IO.File]::WriteAllText($stamp, ('#define QWEN4_BUILD_VERSION "tarnik-' + $version + '-' + $revision + '"'))
+                if ($Track -ne "nvfp4") { $BinName = "tarnik_iq.exe"; $BinPath = Join-Path $InstallDir $BinName }
                 Write-Host "  Compiling $BinName locally for sm_$SmNum..."
                 if ($Track -eq "nvfp4") {
                     & nvcc -include $stamp -O3 -std=c++17 -Icsrc "-gencode=arch=compute_120a,code=sm_120a" --use_fast_math csrc\engine.cu -o qwen4_fast.exe.new -lcudart -lcublasLt
                 } else {
-                    & nvcc -include $stamp -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -o qwen4_fast_iq.exe.new
+                    & nvcc -include $stamp -O3 -std=c++17 -Icsrc --use_fast_math "-gencode=arch=compute_$SmNum,code=sm_$SmNum" csrc\engine_iq.cu -lcublas -o tarnik_iq.exe.new
                 }
                 Assert-Ok "Compiling $BinName"
                 Backup-AndSwapFile -SrcFile "$BinPath.new" -DestFile $BinPath

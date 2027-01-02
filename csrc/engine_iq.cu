@@ -1,4 +1,4 @@
-// qwen4_fast_iq: Multi-Arch C++17 + CUDA Engine for Qwen4-35B-A3B GSQ-RCO / GGUF
+// Tarnik AI Inference Engine (tarnik_iq): Multi-Arch C++17 + CUDA for Qwen4-35B-A3B GSQ-RCO / GGUF
 // Targets Ampere (sm_86 RTX 3090 24GB), Ada (sm_89 RTX 4070 12GB / 4090 24GB), and Blackwell (sm_120 RTX 5090 32GB).
 // Tarnik modification: optionally plan KV, initial and adaptive expert residency, and load RAM PLE in Rust.
 // Tarnik modification: align decode and prefill positions after a final image or video grid.
@@ -13,7 +13,7 @@
 //     -gencode arch=compute_86,code=sm_86 \
 //     -gencode arch=compute_89,code=sm_89 \
 //     -gencode arch=compute_120,code=sm_120 \
-//     csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
+//     csrc/engine_iq.cu -lcublas -o tarnik_iq
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>

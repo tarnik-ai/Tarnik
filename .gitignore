@@ -8,6 +8,8 @@ logs/
 !profiles/expert_profile_q4ep.bin
 qwen4_fast
 qwen4_fast_iq
+tarnik_iq
+tarnik_iq.exe
 qwen4_fast_metal
 csrc/metal/shaders_embedded.hpp
 *.o

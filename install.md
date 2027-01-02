@@ -2,9 +2,9 @@
 
 <!-- Tarnik modification: identify the Unsloth F16 vision projector. -->
 
-请帮我安装并验证 [Tarnik](https://github.com/tarnik-ai/Tarnik)（独立公开项目，源自 qwen4_fast）。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
+请帮我安装并验证 [Tarnik AI Inference Engine](https://github.com/tarnik-ai/Tarnik)（独立公开项目，源自 qwen4_fast）。以下步骤适用于 Linux、NVIDIA CUDA 和 IQ3_XXS。先了解我的环境，再实际执行安装和测试。
 
-本文使用 Tarnik 0.7.0 主线测试版源码。请记录 `git rev-parse HEAD` 的结果，便于核对构建和回退。Linux SM86 优先构建 [Rust 服务端和 Rust Host](rust/README.md)。Python 回退路径可复用现有模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
+本文使用 Tarnik AI Inference Engine 0.7.1 源码。请记录 `git rev-parse HEAD` 的结果，便于核对构建和回退。Linux SM86 优先构建 [Rust 服务端和 Rust Host](rust/README.md)。Python 回退路径可复用现有模型。试用已发布的灰度版时，请按[版本核对与回退说明](docs/releases/0.5.0/RELEASE-READINESS.md)使用同一标签的源码和引擎，保留已有模型和自定义脚本。CUDA IQ 的 INT8 窗口达到 65536 token 时默认启用 [KV Streaming](docs/kv-gray-i.md)。如需原生全显存 KV，显式设置 `--kv-resident 0`。
 
 ## 1. 先问我
 
@@ -34,7 +34,7 @@ python3 -m venv .venv
 
 ## 3. 按部署机的 CPU 和 GPU 重新构建
 
-首次部署、更新引擎源码或头文件、迁移到另一台主机或无法确认现有二进制的目标架构时，从当前 Tarnik 源码重新编译 `qwen4_fast_iq`。在实际运行服务的机器和环境里检测硬件。虚拟机以客体可见的指令集为准。先备份已有的自定义二进制，保留回退路径。
+首次部署、更新引擎源码或头文件、迁移到另一台主机或无法确认现有二进制的目标架构时，从当前 Tarnik 源码重新编译 `tarnik_iq`。在实际运行服务的机器和环境里检测硬件。虚拟机以客体可见的指令集为准。先备份已有的自定义二进制，保留回退路径。
 
 ```bash
 LC_ALL=C lscpu
@@ -48,7 +48,7 @@ nvcc --list-gpu-code
 - **CPU**：在 x86-64 上检查 `Flags` 是否同时含有 `avx2`、`fma`、`f16c`。如果要用 CPU 视觉且三项齐全，启用下面的优化编译行。缺少任一项、检测结果不确定或需要分发给未知硬件时，保留空数组，使用通用编译。强行启用可能导致 `Illegal instruction`。
 - **编译器**：若默认 C++ 编译器与 CUDA 不兼容，给 nvcc 添加 `-ccbin` 指定本机已安装的兼容版本。
 
-Linux SM86 机器有支持 Rust 2024 的工具链及 Cargo 时，在仓库根目录执行 `bash tools/tarnik-linux-sm86.sh build`，需要时设置 `NVCC` 与 `CCBIN`。主线构建通过后，`tarnik` 的 IQ 命令和 `run-*.sh` 默认使用 `rust/target/release/` 的配套程序。`bash deploy.sh --build-from-source` 在相同条件下也会选择这条路径。用 `run-*.sh` 启动 Rust 时请勿设置 `QWEN4_PYTHON`。它显式选择 Python 回退路径。通过 `rust/target/release/qwen4_fast_iq --version` 核对版本号和提交短哈希。主线脚本会校验三个可执行文件的 SHA-256，遇到旧版标记或文件不匹配时请重新运行构建命令。
+Linux SM86 机器有支持 Rust 2024 的工具链及 Cargo 时，在仓库根目录执行 `bash tools/tarnik-linux-sm86.sh build`，需要时设置 `NVCC` 与 `CCBIN`。主线构建通过后，`tarnik` 的 IQ 命令和 `run-*.sh` 默认使用 `rust/target/release/` 的配套程序。`bash deploy.sh --build-from-source` 在相同条件下也会选择这条路径。用 `run-*.sh` 启动 Rust 时请勿设置 `QWEN4_PYTHON`。它显式选择 Python 回退路径。通过 `rust/target/release/tarnik_iq --version` 核对版本号和提交短哈希。主线脚本会校验三个可执行文件的 SHA-256，遇到旧版标记或文件不匹配时请重新运行构建命令。
 
 其他架构或需要 Python 与原生引擎回退时，使用以下 Bash 命令。先按检测结果设置 `GPU_ARCH`，例如 `export GPU_ARCH=sm_86`。满足上述 CPU 条件时，取消第二个 `cpu_flags` 赋值前的注释。
 
@@ -61,24 +61,28 @@ cpu_flags=()
 stamp=$(bash tools/build_version.sh)
 nvcc -O3 -std=c++17 --use_fast_math -Icsrc -arch="$GPU_ARCH" \
   -DQWEN4_BUILD_VERSION="\"$stamp\"" \
-  "${cpu_flags[@]}" csrc/engine_iq.cu -lcublas -o qwen4_fast_iq
-./qwen4_fast_iq --version
+  "${cpu_flags[@]}" csrc/engine_iq.cu -lcublas -o tarnik_iq
+./tarnik_iq --version
 ```
 
-交付时记录 CPU 型号、检测到的指令集、GPU 型号、目标架构、CUDA 版本和实际编译命令。确认推理进程版本，Rust Host 版本以 `-rust-host` 结尾。回退时先停止自己的实例，再用 `tarnik serve --python` 或给示例脚本指定 `QWEN4_PYTHON=./.venv/bin/python`，此时需要根目录的 `./qwen4_fast_iq`。更新后只重启已获准管理的服务。前台服务用 Ctrl+C 停止。需要从另一终端停止已确认的本机实例时，执行 `tarnik stop --port 8080`，端口按实际配置替换。若 PID 与健康接口不符或无法确认身份，先核对端口和进程，勿强制终止。
+交付时记录 CPU 型号、检测到的指令集、GPU 型号、目标架构、CUDA 版本和实际编译命令。确认推理进程版本，Rust Host 版本以 `-rust-host` 结尾。回退时先停止自己的实例，再用 `tarnik serve --python` 或给示例脚本指定 `QWEN4_PYTHON=./.venv/bin/python`，此时需要根目录的 `./tarnik_iq`。更新后只重启已获准管理的服务。前台服务用 Ctrl+C 停止。需要从另一终端停止已确认的本机实例时，执行 `tarnik stop --port 8080`，端口按实际配置替换。若 PID 与健康接口不符或无法确认身份，先核对端口和进程，勿强制终止。
 
 ### 安装和移除用户命令
 
 首次手动编译或从旧版升级后，在仓库根目录执行以下命令。`deploy.sh` 已包含安装入口的步骤。
 
 ```bash
-"${QWEN4_PYTHON:-./.venv/bin/python}" tools/scaffold.py --install-shim
+bash tools/tarnik-linux-sm86.sh install
 export PATH="$HOME/.local/bin:$PATH"
 tarnik --version
 tarnik --help
 ```
 
-安装器同时写入 `~/.local/bin/tarnik` 和兼容入口 `~/.local/bin/qwen4`。文件内容有变化时会先备份，遇到符号链接会停止。卸载时先用 `tarnik stop` 停止自己的后台服务，核实两个脚本指向当前安装后再移除。若有同名旧命令，从对应的 `.bak` 或带编号的备份恢复，并确认执行权限。保留 `~/.qwen4_fast` 下的模型与用户配置。
+以上安装命令适用于 Linux SM86。`~/.local/bin/{tarnik,qwen4,tarnik_iq}` 通过 `~/.local/lib/tarnik/current` 指向同一版本。版本目录名包含版本、提交短哈希和内容摘要。运行管理命令仍需 Python 3，可用 `QWEN4_PYTHON` 指定解释器。源码目录可移动。其他构建可用项目的 Python 执行 `tools/scaffold.py --install-shim` 并保留源码目录。旧版 `qwen4_fast_iq` 仍可使用。
+
+升级前运行 `tarnik stop`，在新源码中依次执行 `build` 和 `install`，再按原参数启动。需要返回上次独立安装时，先停服，再执行 `python3 ~/.local/lib/tarnik/current/tools/install_runtime.py --rollback`，然后重新启动。首次安装会把识别出的旧命令保存在 `~/.local/lib/tarnik/*.before-install`。卸载时只移除核实过的三个命令链接，按需恢复旧脚本。
+
+新用户的数据目录为 `~/.tarnik/`。若已有 `~/.qwen4_fast/` 则继续使用旧目录，即使两者同时存在也优先旧目录。不要复制、重命名或删除权重。运行 `tarnik doctor` 核实数据目录、模型根目录、权重缓存和主模型真实路径。缺少 `.complete.json` 时仅能检查核心文件是否存在，无法对照清单校验大小。
 
 ## 4. 复用或下载模型
 

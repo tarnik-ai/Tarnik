@@ -1,9 +1,15 @@
 # Tarnik Changelog / 更新记录
 
-## Tarnik Community 0.7.0 · main · Unreleased / 尚未发布
+## Tarnik AI Inference Engine 0.7.1 · 2027-01-02
 
-- Use `tarnik` for launch previews, serving, background processes and client setup. Run `python3 tools/scaffold.py --install-shim` in the project environment to install both `tarnik` and the `qwen4` alias. Existing engine names, `QWEN4_*` settings and model directories still work.
-- 统一使用 `tarnik` 预览配置、启动服务、管理后台进程和连接客户端。在项目环境运行 `python3 tools/scaffold.py --install-shim`，同时安装 `tarnik` 和兼容别名 `qwen4`。原有引擎文件名、`QWEN4_*` 设置和模型目录继续有效。
+[Release / 发布页](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1) · [Changes since 0.6.1 / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.6.1...v0.7.1)
+
+Validated on Linux with an RTX 3080 Ti. Windows, Metal, Blackwell, dual-GPU, SM75 and SM70 were not tested for this release. Source builds require the matching toolkit and model files.
+
+已在 Linux RTX 3080 Ti 验证。Windows、Metal、Blackwell、双 GPU、SM75 和 SM70 未在本次发布中实测。源码构建需要匹配的工具链和模型文件。
+
+- On Linux SM86, use `bash tools/tarnik-linux-sm86.sh install` after building. The versioned installation includes the CLI, server, `tarnik_iq`, profiles and Python tools. Keep using `qwen4`, `QWEN4_*` and older `qwen4_fast_iq` packages. `tarnik doctor` shows the cache and the actual model location. Existing `~/.qwen4_fast` data takes precedence over the new `~/.tarnik` default.
+- Linux SM86 构建后运行 `bash tools/tarnik-linux-sm86.sh install`，按版本独立安装 CLI、服务端、`tarnik_iq`、配置和 Python 工具。永久保留 `qwen4` 命令，兼容 `QWEN4_*` 和旧 `qwen4_fast_iq` 包。`tarnik doctor` 分别显示缓存和主模型实际位置。新用户使用 `~/.tarnik`，已有 `~/.qwen4_fast` 时优先沿用。
 
 - The Linux SM86 source helper selects the Rust server and Rust Host for IQ after a successful build. CUDA workers linked with the Linux Rust Host now use Rust for the stdin request loop, delta prompt state and hybrid suffix index. Rust also owns IQ text snapshots and growing host KV mappings. CUDA kernels and the native build remain available. Use `tarnik serve --python` with the original engine to roll back.
 - Linux SM86 源码脚本构建成功后，IQ 默认使用 Rust 服务端与 Rust Host。链接 Linux Rust Host 的 CUDA 推理进程由 Rust 处理标准输入请求循环、增量提示和混合解码后缀索引。IQ 的文本快照及按需增长的 KV 主存映射也由 Rust 管理。保留 CUDA 内核和原生构建，配合原生引擎使用 `tarnik serve --python` 可回退。
