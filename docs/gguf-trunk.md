@@ -60,12 +60,12 @@ CUDA_VISIBLE_DEVICES=-1 rust/target/release/tarnik-server \
   --dry-run --validate-models
 ```
 
-Both the native and Rust Host CPU readers loaded all 834 runtime entries. GPU generation remains unverified. The loader accepts extra outer dimensions of size one, but each layer's expert gate and up projections must share a quantization type. This holds for all 40 trunk layers in the tested file. **Bartowski IQ3_XXS** violates this requirement in 11 layers.
+Both the native and Rust Host CPU readers loaded all 834 runtime entries. On Linux RTX 3080 Ti, this file passed limited text and image smoke tests with CUDA IQ 0.7.2, using the Qwen4 F16 projector, IQ4_NL PLE and DFlash2. This is not full model or quality validation. The loader accepts extra outer dimensions of size one, but each layer's expert gate and up projections must share a quantization type. This holds for all 40 trunk layers in the tested file. **Bartowski IQ3_XXS** violates this requirement in 11 layers.
 
 ### 中文使用说明
 
 - **Bartowski IQ4_XS** 使用上方 TOML 配置和 `ud_iq4_xs`。配置默认使用外置 BF16 表，RTX 3080 Ti 文本测试使用外置 Q8_0 表。六道题在三种贪心解码模式下逐题输出一致，未评测回答质量和视觉效果。
-- **lavendercomputing GSQ-RCO IQ3_XXS** 使用上面的 `iq3_xxs` 预检命令。请按 SHA-256 区分同名新旧文件。已验证版本的 40 层专家 Gate 和 Up 类型逐层一致，两套 CPU 读取器均读完 834 个运行时条目，GPU 生成尚未验证。Bartowski IQ3_XXS 有 11 层不满足这一要求。
+- **lavendercomputing GSQ-RCO IQ3_XXS** 使用上面的 `iq3_xxs` 预检命令。请按 SHA-256 区分同名新旧文件。已验证版本的 40 层专家 Gate 和 Up 类型逐层一致，两套 CPU 读取器均读完 834 个运行时条目，已在 Linux RTX 3080 Ti 使用 CUDA IQ 0.7.2、Qwen4 F16 投影、IQ4_NL PLE 和 DFlash2 通过有限图文冒烟，尚未完成完整模型或质量验收。Bartowski IQ3_XXS 有 11 层不满足这一要求。
 - 两种配置均需外置 n-gram 表。内置启动器即使使用 `nospec` 也会传入 Qwen4 DFlash2 文件。当前 CUDA IQ 推理进程跳过内嵌 MTP 层。纯文本用 `--no-vision`，需要视觉时选用 Bartowski 的 Venus F16 投影。BF16 投影可能通过文件头预检，但实际加载会失败。
 
 ## What changes at startup

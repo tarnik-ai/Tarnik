@@ -1,5 +1,7 @@
 <div align="center">
 
+[English](../../README.md) · **简体中文**
+
 # Tarnik AI Inference Engine
 
 本仓库提供本地推理引擎、命令行、HTTP API 和内置聊天页。[Tarnik AI Studio](https://github.com/tarnik-ai/tarnik-studio) 是独立的桌面管理与交互应用。Tarnik AI Benchmark（代号 Trident）是评测平台和网站。
@@ -12,7 +14,7 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 [历史基准](../BENCHMARKS.md)
 [![Hugging Face Weights](https://img.shields.io/badge/weights-Hugging%20Face-f59e0b)](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast)
 
-[快速开始](#快速开始) · [实测速度](#实测速度) · [精度与 KLD](#精度与-kld) · [编程工具与第三方 UI](#编程工具与第三方-ui) · [硬件指南](#硬件指南) · [文档](#文档) · [English](../../README.md)
+[快速开始](#快速开始) · [模型下载](#模型与量化下载) · [n-gram](#n-gram-下载与选择) · [显卡支持](#gpu-架构与显卡系列) · [实测速度](#实测速度) · [精度与 KLD](#精度与-kld) · [编程工具与第三方 UI](#编程工具与第三方-ui) · [硬件指南](#硬件指南) · [文档](#文档)
 
 </div>
 
@@ -20,14 +22,14 @@ Tarnik 保留了 qwen4_fast 的命令和缓存路径。主线 Linux SM86 源码�
 
 ## 快速开始
 
-- **[0.7.2 源码版](../../CHANGELOG.md)** 修复 CUDA IQ 加载视觉投影时显存不足的问题。使用 GPU 视觉时，引擎先加载视觉模块，再分配专家权重。使用 CPU 视觉时，给 Rust 启动器传入 `--mmproj 路径 --vision-cpu`，编码器权重只占用系统内存。参见[启动预览](../../rust/README.md#build-and-preview)。
+- **[0.7.2 源码版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.2)** 修复 CUDA IQ 加载视觉投影时显存不足的问题。使用 GPU 视觉时，引擎先加载视觉模块，再分配专家权重。使用 CPU 视觉时，给 Rust 启动器传入 `--mmproj 路径 --vision-cpu`，编码器权重只占用系统内存。参见[启动预览](../../rust/README.md#build-and-preview)。
 - **[0.7.1 正式版](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.1)** 统一使用 `tarnik`，保留 `qwen4` 别名。Linux SM86 升级时请运行 `bash tools/tarnik-linux-sm86.sh build`，再按下文安装命令。每个用户只管理一个后台服务，切换端口或服务端前请执行 `tarnik stop`。
 - **正式版 [0.6.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.1)** 新增 `--cors`、Responses 和 Messages 图像输入、[生成中实时遥测](../api-telemetry.md#live-generation)及 [CUDA IQ 可选缓存模式](../native-stdin.md)。请用同一提交构建服务端和推理进程。参见[实测结果和限制](../../upstream-assets-research-report.md#工作区实施与验收)。
-- **上一版 [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0)** 新增 Rust 命令行、TOML 配置和 [Agent-Venus 直读说明](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)。Bartowski IQ4_XS 已通过 GPU 文本生成测试，lavendercomputing GSQ-RCO IQ3_XXS 已通过 CPU 加载验证。详见[双语更新记录](../../CHANGELOG.md)。
+- **上一版 [0.6.0](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.6.0)** 新增 Rust 命令行、TOML 配置和 [Agent-Venus 直读说明](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq)。详见[双语更新记录](../../CHANGELOG.md)。
 - **历史版 [0.5.1](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.5.1)** 保留源码和 Windows 安装包。升级前请保留旧版目录和配置，回退时用原来的推理进程和服务端重新启动。
 - **[0.5.0-rc.2 灰度候选](../releases/0.5.0/RELEASE-READINESS.md)** 对应 `f75adc0`，沿用 Python 服务端与原生引擎。等[发布页](https://github.com/tarnik-ai/Tarnik/releases)提供同一标签的归档与校验文件后，再按灰度说明安装或回退。该候选不含 Rust 预览。
 
-0.7.1 提供源码、[Linux SM86 构建启动脚本](https://github.com/tarnik-ai/Tarnik/blob/v0.7.1/tools/tarnik-linux-sm86.sh)和校验文件。请在新目录中按发布页步骤[从源码构建](../../install.md)，推理进程与可选 Rust 组件使用同一标签，可复用已有模型。参阅[实例遥测说明](../api-telemetry.md)。
+0.7.2 提供源码、[Linux SM86 构建启动脚本](https://github.com/tarnik-ai/Tarnik/blob/v0.7.2/tools/tarnik-linux-sm86.sh)和校验文件。请按[安装说明](../../install.md)从同一标签构建，复用已有模型。
 
 **从 0.6.0 升级前**，若要监听非回环地址或允许网页跨域访问，请先设置 `QWEN4_API_KEY`。
 
@@ -203,6 +205,42 @@ IQ3 等低比特模型在部分任务中可能反复思考并耗尽输出额度�
 - **第三方桌面/网页 UI：** 直接填写 `http://127.0.0.1:8080/v1`、密钥 `local`、模型 `qwen4-35b-a3b` 即可连接 **Strata Desktop**、**Unsloth Studio**、**Cherry Studio**、**Open WebUI**、**Chatbox** 等任意 OpenAI/Anthropic 客户端（先停止客户端自带本地模型以释放显存）。详见 **[`docs/THIRD_PARTY_UIS.md`](../THIRD_PARTY_UIS.md)**。
 
 ---
+
+## 模型与量化下载
+
+点击模型名查看 Hugging Face 模型卡，点击量化名下载主模型 GGUF。分片模型使用第一片作为入口，另需下表中的 n-gram 文件。
+
+| 模型与发布者 | 量化下载 | bpw | 验证情况 |
+|---|---|---:|---|
+| [Qwen4-35B-A3B · ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | [GSQ-RCO IQ3_XXS](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf) | 3.25 | [RTX 3080 Ti GPU 生成对照](../../benchmarks/gguf-live-sm86/README.md)。 |
+| [Qwen4-35B-A3B · ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) | [GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf) | 3.50 | 支持该专家格式，此文件待实测。 |
+| [Qwen4-35B-A3B · Unsloth](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | [Unsloth Dynamic 3.5 UD-IQ4_XS](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf) | ≈4.57 | 支持。[启动示例](../../run-UD-IQ4_XS-128k-pf8192-ngram-bf16-direct-live-gguf.sh) |
+| [Swift Qwen4-35B-A3B · ukisai](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) | [GSQ-RCO IQ3_XXS](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf) | 3.25 | [RTX 3080 Ti 文本和图像重放](../../benchmarks/iq-vision-prefix-sm86/README.md) |
+| [Swift Qwen4-35B-A3B · ukisai](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF) | [GSQ-RCO IQ3_S](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf) | 3.50 | 该文件待实测。 |
+| [Agent-Venus-35BA3B · Bartowski](https://huggingface.co/bartowski/Agent-Venus-35BA3B-GGUF) | [llama.cpp iMatrix IQ4_XS](https://huggingface.co/bartowski/Agent-Venus-35BA3B-GGUF/resolve/main/Agent-Venus-35BA3B-IQ4_XS.gguf) | 4.47 | [GPU 文本生成](../gguf-trunk.md#agent-venus-iq4_xs-on-cuda-iq) |
+| [Agent-Venus-35BA3B · lavendercomputing](https://huggingface.co/lavendercomputing/Agent-Venus-35BA3B-GSQ-RCO-GGUF) | [GSQ-RCO IQ3_XXS](https://huggingface.co/lavendercomputing/Agent-Venus-35BA3B-GSQ-RCO-GGUF/resolve/e486aa4288c67f6004123e41109c1c0d4a444c5f/Agent-Venus-35BA3B-GSQ-RCO-IQ3_XXS.gguf) | 3.25 | [指定版本](../gguf-trunk.md#agent-venus-gsq-rco-iq3_xxs)通过 RTX 3080 Ti 文本及红蓝图识别冒烟测试。 |
+
+**bpw** 表示每个权重平均占用的位数。GSQ-RCO 使用发布者口径。Bartowski 标注主体为 4.47、整文件为 4.57。Unsloth 约 4.57，按本地主模型 GGUF 第一片的张量字节数和权重数估算。各家计入的张量不同，不能据此直接推算总显存。
+
+### n-gram 下载与选择
+
+CUDA IQ 将 n-gram 表（PLE）与主模型分开加载。用 `--ple 路径` 指定一份匹配的表。`--ple-io ram` 将表载入内存，`--ple-io direct` 从磁盘按需读取，适合内存有限且有高速 NVMe 的机器。
+
+| n-gram 下载 | bpw | 文件大小 | 适用情况 |
+|---|---:|---:|---|
+| [IQ4_NL](https://huggingface.co/chenwainuo/Qwen4-35B-A3B-qwen4_fast/resolve/main/iq3_xxs/Qwen4-35B-A3B-ngram-IQ4_NL.gguf) | 4.50 | 11.52 GB | 体积最小。0.7.2 的 Venus 图文测试使用此表。 |
+| [Q8_0](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf) | 8.50 | 21.76 GB | Bartowski Venus IQ4_XS 的 GPU 文本测试使用此表。 |
+| [BF16](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main/ngram/Qwen4-35B-A3B-ngram-BF16.gguf) | 16 | 40.96 GB | Swift 和 Unsloth 启动示例使用此表，建议配合 `direct`。 |
+
+文件大小按十进制 GB 计算。Swift 第二片为 BF16 表，Unsloth UD-IQ4_XS 第二片为 IQ4_NL 表。若已有匹配的表，可直接指定路径。Venus 需要外部表，Bartowski 内嵌的 Q4_0 表不兼容。
+
+### 文件兼容性
+
+Bartowski 的 Venus IQ3_XXS 有 11 层 Gate/Up 类型不兼容，不能等同于已测的 lavendercomputing 文件。CUDA IQ 可读取兼容的 GGUF v3 或 Q4IQ，专家格式包括 IQ3_S；详见[文件要求](../gguf-trunk.md)和[原生兼容表](../native-compatibility.md)。视觉需要兼容的 F16/F32 投影文件，CUDA IQ 不支持 BF16 投影。
+
+### GPU 架构与显卡系列
+
+CUDA IQ 构建目标包括 Ampere（sm_80/86：A100、RTX 30）、Ada（sm_89：RTX 40）、Hopper（sm_90：H100）及 Blackwell（sm_120：RTX 50）；构建目标不代表每张显卡都经过实测。0.7.2 已在 Linux RTX 3080 Ti 验证；Windows、Metal、Blackwell、双 GPU、SM75 和 SM70 本次未复测。Apple Silicon 有独立的 Metal 引擎，详见[兼容表](../native-compatibility.md)。本版本提供源码和 Linux SM86 构建脚本，不包含预编译引擎。
 
 ## 硬件指南
 

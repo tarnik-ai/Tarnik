@@ -5,6 +5,12 @@ Versions use `MAJOR.MINOR.PATCH`: incompatible changes increase MAJOR, compatibl
 
 ## Tarnik AI Inference Engine 0.7.2 · 2027-01-02
 
+[Release / 发布页](https://github.com/tarnik-ai/Tarnik/releases/tag/v0.7.2) · [Changes / 完整差异](https://github.com/tarnik-ai/Tarnik/compare/v0.7.1...v0.7.2)
+
+Linux RTX 3080 Ti · Agent-Venus-35BA3B (lavendercomputing GSQ-RCO IQ3_XXS) · 128K INT8 KV · 192 MiB reserve. Text generation passed. CUDA and CPU vision identified red and blue images with the Qwen4 F16 projector. See [model downloads and validation](README.md#model-quantization-and-hardware-support).
+
+Linux RTX 3080 Ti 实测使用 lavendercomputing 的 Agent-Venus-35BA3B GSQ-RCO IQ3_XXS，128K INT8 KV，预留 192 MiB。文本生成通过，配合 Qwen4 F16 投影，CUDA 和 CPU 视觉均正确识别红蓝图。详见[模型下载与验证范围](docs/lang/README.zh-CN.md#模型与量化下载)。
+
 - CUDA IQ now loads the vision encoder before placing experts. GPU vision uses the remaining VRAM after loading the projector. CPU vision keeps the encoder in system RAM. Both modes preserve the configured runtime reserve. Rust launch previews report the encoder device and estimated startup VRAM. See [vision settings](rust/README.md#build-and-preview).
 - 修复 CUDA IQ 在显存紧张时加载 F16 视觉投影失败的问题。引擎先加载视觉模块，再根据剩余显存放置专家。CPU 视觉将编码器放在系统内存，两种模式均保留用户设置的运行时显存余量。Rust 启动预览显示编码设备和预计启动显存开销。参见[视觉设置](rust/README.md#build-and-preview)。
 
